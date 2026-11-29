@@ -323,6 +323,7 @@ internal fun RemoteApp(
 ) {
     val actionHaptic = rememberActionHaptic()
     val permanentDirectory = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600
+    val context = androidx.compose.ui.platform.LocalContext.current
     val modelLifecycle = LocalLifecycleOwner.current
     DisposableEffect(model, modelLifecycle) {
         model.setFeedbackVisible(modelLifecycle.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
@@ -354,7 +355,8 @@ internal fun RemoteApp(
     var newSessionHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var draftOrigin by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     var firstDraftSend by remember { mutableStateOf<FirstDraftSend?>(null) }
-    val sessionDrafts = rememberSaveable(saver = SessionDraftStore.Saver) { SessionDraftStore() }
+    val lastNewSessionAgent = remember(context) { LastNewSessionAgentStore(context) }
+    val sessionDrafts = rememberSaveable(saver = SessionDraftStore.Saver) { SessionDraftStore(lastNewSessionAgent.load()) }
     fun closeSessionDraft() {
         val draft = sessionDrafts.draft(state.hostId)
         newSessionOpen = false
@@ -398,6 +400,8 @@ internal fun RemoteApp(
                     onLoadConfiguration = model::loadSessionConfiguration, onSaveConfiguration = model::saveSessionConfiguration) { kind, cwd, text, origin, fieldOrigin ->
                     val submission = model.sendFirstSessionMessage(kind, cwd, text, newSessionHostId)
                     if (submission != null) {
+                        sessionDrafts.rememberCreatedAgent(kind)
+                        lastNewSessionAgent.save(kind)
                         draftOrigin = origin
                         val command = submission.commandId
                         firstDraftSend = command?.let(model::submittedSend)?.let { FirstDraftSend(state.hostId, it, fieldOrigin) }
@@ -495,7 +499,6 @@ internal fun RemoteApp(
             },
         ) { rootHomeContent() }
     }
-    val context = androidx.compose.ui.platform.LocalContext.current
     // session.activated（spec §8）：只证明进程已拉起；会话真正上线后 runtime.online 会接管 UI。
     LaunchedEffect(state.sessionActivation) {
         state.sessionActivation?.let { activation ->

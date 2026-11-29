@@ -1,5 +1,6 @@
 package com.orbising.orbis
 
+import android.content.Context
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
@@ -43,19 +44,57 @@ internal class LocalSessionDraft(agent: String = "codex", cwd: String = "", text
     val editing = mutableStateOf(TextFieldValue(text, selection = TextRange(text.length)))
 }
 
+/** Persists the last successfully created new-session type across app restarts. */
+internal class LastNewSessionAgentStore(context: Context) {
+    private val preferences = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+
+    fun load(): String = preferences.getString(KEY_AGENT, null)
+        ?.takeIf(::isVisibleNewSessionAgent) ?: "codex"
+
+    fun save(agent: String) {
+        if (isVisibleNewSessionAgent(agent)) preferences.edit().putString(KEY_AGENT, agent).apply()
+    }
+
+    private companion object {
+        const val PREFERENCES = "orbis_new_session"
+        const val KEY_AGENT = "last_agent"
+    }
+}
+
+private const val SESSION_DRAFT_SAVER_MARKER = "__session_draft_store_v2__"
+
 /** Lives above the inline card, so closing it and switching computers keep separate drafts. */
-internal class SessionDraftStore {
+internal class SessionDraftStore(initialAgent: String = "codex") {
     private val rows = mutableMapOf<String, LocalSessionDraft>()
-    fun draft(host: String?) = rows.getOrPut(host.orEmpty()) { LocalSessionDraft() }
+    private var defaultAgent = initialAgent.takeIf(::isVisibleNewSessionAgent) ?: "codex"
+
+    fun draft(host: String?) = rows.getOrPut(host.orEmpty()) { LocalSessionDraft(defaultAgent) }
+
+    /** Make a future new draft use the type that was just created. */
+    fun rememberCreatedAgent(agent: String) {
+        if (isVisibleNewSessionAgent(agent)) defaultAgent = agent
+    }
+
     companion object {
         val Saver = listSaver<SessionDraftStore, String>(
-            save = { store -> store.rows.flatMap { (host, row) -> listOf(host, row.agent.value, row.cwd.value, row.text.value) } },
-            restore = { values -> SessionDraftStore().apply { values.chunked(4).forEach { row ->
-                rows[row[0]] = LocalSessionDraft(row[1], row[2], row[3])
-            } } },
+            save = { store -> listOf(SESSION_DRAFT_SAVER_MARKER, store.defaultAgent) +
+                store.rows.flatMap { (host, row) -> listOf(host, row.agent.value, row.cwd.value, row.text.value) } },
+            restore = { values ->
+                val versioned = values.firstOrNull() == SESSION_DRAFT_SAVER_MARKER
+                val offset = if (versioned) 2 else 0
+                SessionDraftStore(if (versioned) values.getOrNull(1).orEmpty() else "codex").apply {
+                    values.drop(offset).chunked(4).forEach { row ->
+                        if (row.size == 4) rows[row[0]] = LocalSessionDraft(row[1], row[2], row[3])
+                    }
+                }
+            },
         )
     }
 }
+
+/** Only these agents are offered by the compact new-session chooser. */
+private fun isVisibleNewSessionAgent(agent: String): Boolean =
+    agent == "codex" || agent == "codexDesktop" || agent == "claude" || agent == KIMI_CODE_KIND
 
 /** Local draft only: starting explicitly creates a session, with an optional first message. */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -83,7 +122,6 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
     var fieldBounds by remember { mutableStateOf(Rect.Zero) }
     val focus = remember { FocusRequester() }
     var configurationPanel by remember { mutableStateOf<String?>(null) }
-    var advancedOpen by rememberSaveable { mutableStateOf(false) }
     var permissionCategory by remember { mutableStateOf<String?>(null) }
     var proposedPermissions by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     val config = state.sessionConfiguration.takeIf { it.agentKind == kind && it.cwd == cwd }
@@ -101,7 +139,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
     // Only launchableAgents may disable a new-session choice; a missing field is an unknown
     // capability and must keep the choice usable until the Host returns a definite answer.
     val supported = state.launchableAgents
-    val kinds = listOf("codex", "claude", "dsh", "pi") + listOfNotNull(KIMI_CODE_KIND.takeIf { state.kimiCodeSupported && supported?.contains(it) == true })
+    val kinds = listOf("codex", "claude") + listOfNotNull(KIMI_CODE_KIND.takeIf { state.kimiCodeSupported && supported?.contains(it) == true })
     val family = agentFamily(kind)
     /** Both native entries of a family can start here, so its version is a real choice (Codex terminal / desktop, DeepSeek Web / Desktop). */
     fun versionsAvailable(of: String) = agentVariants(of).size > 1 && agentVariants(of).all { supported?.contains(it) == true }
@@ -116,7 +154,6 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
         } else {
             appearance.animateTo(0f, tween(InteractionMotion.duration(InteractionMotion.State)))
             pressed = true
-            advancedOpen = false
         }
     }
     LaunchedEffect(open, presetCwd, state.hostId) {
@@ -129,7 +166,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
     }
     LaunchedEffect(state.sessionBrowse?.path) { if (cwd.isBlank()) cwd = state.sessionBrowse?.path.orEmpty() }
     LaunchedEffect(supported, state.kimiCodeSupported) { if (supported != null && kind !in supported || kind == KIMI_CODE_KIND && !state.kimiCodeSupported)
-        kind = (listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi") + kinds.filter { it == KIMI_CODE_KIND }).firstOrNull { supported?.contains(it) == true } ?: "pi"
+        kind = (listOf("codex", "codexDesktop", "claude") + kinds.filter { it == KIMI_CODE_KIND }).firstOrNull { supported?.contains(it) == true } ?: "codex"
     }
     AgentTheme(agentBrand(kind)) {
         NeumorphSurface(Modifier.fillMaxWidth().testTag("session-draft").onGloballyPositioned { bounds = it.boundsInWindow() },
@@ -200,31 +237,22 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                     Icon(OrbisSymbols.KeyboardArrowDown, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (state.sessionConfigurationSupported && kind != KIMI_CODE_KIND) {
-                    NeumorphTextButton(
-                        text = L10n.tr(if (advancedOpen) "收起高级设置" else "高级设置"),
-                        onClick = { advancedOpen = !advancedOpen },
-                        modifier = Modifier.fillMaxWidth().testTag("draft-advanced-settings"),
-                    )
-                    if (advancedOpen) {
-                        val permissionSummary = config?.snapshot?.catalog?.permissions?.mapNotNull { setting ->
-                            setting.options.firstOrNull { it.value == config.values.permissions[setting.id] }?.label
-                        }?.takeIf { it.isNotEmpty() }?.joinToString(" · ") { L10n.hostText(it) } ?: L10n.tr("电脑端默认")
-                        val thinking = config?.model?.thinking?.firstOrNull { it.value == config.values.thinking }?.label
-                            ?.let(L10n::hostText) ?: config?.values?.thinking ?: L10n.tr("默认深度")
-                        // S55 / SC79: permissions never claim width from the model or thinking value.
-                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            DraftConfigurationButton(L10n.tr("模型"), config?.model?.label ?: L10n.tr(if (config?.snapshot == null) "模型" else "电脑端默认"),
-                                panel = "model", enabled = config?.snapshot?.catalog?.models?.isNotEmpty() == true && config.requestId == null,
-                                modifier = Modifier.fillMaxWidth(), onClick = { configurationPanel = "model" })
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                DraftConfigurationButton(L10n.tr("思考深度"), thinking, panel = "thinking",
-                                    enabled = config?.model?.thinking?.isNotEmpty() == true && config.requestId == null,
-                                    modifier = Modifier.weight(1f), onClick = { configurationPanel = "thinking" })
-                                DraftConfigurationButton(L10n.tr("权限"), null, panel = "permissions", accessibilityValue = permissionSummary,
-                                    enabled = config?.snapshot != null && config.requestId == null, modifier = Modifier.weight(1f),
-                                    onClick = { proposedPermissions = config?.values?.permissions.orEmpty(); configurationPanel = "permissions" })
-                            }
-                        }
+                    val permissionSummary = config?.snapshot?.catalog?.permissions?.mapNotNull { setting ->
+                        setting.options.firstOrNull { it.value == config.values.permissions[setting.id] }?.label
+                    }?.takeIf { it.isNotEmpty() }?.joinToString(" · ") { L10n.hostText(it) } ?: L10n.tr("电脑端默认")
+                    val thinking = config?.model?.thinking?.firstOrNull { it.value == config.values.thinking }?.label
+                        ?.let(L10n::hostText) ?: config?.values?.thinking ?: L10n.tr("默认深度")
+                    // Keep the choices visible without a separate advanced-settings step.
+                    Row(Modifier.fillMaxWidth().testTag("draft-configuration-row"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DraftConfigurationButton(L10n.tr("模型"), config?.model?.label ?: L10n.tr(if (config?.snapshot == null) "模型" else "电脑端默认"),
+                            panel = "model", enabled = config?.snapshot?.catalog?.models?.isNotEmpty() == true && config.requestId == null,
+                            modifier = Modifier.weight(1.25f), onClick = { configurationPanel = "model" })
+                        DraftConfigurationButton(L10n.tr("思考深度"), thinking, panel = "thinking",
+                            enabled = config?.model?.thinking?.isNotEmpty() == true && config.requestId == null,
+                            modifier = Modifier.weight(1f), onClick = { configurationPanel = "thinking" })
+                        DraftConfigurationButton(L10n.tr("权限"), null, panel = "permissions", accessibilityValue = permissionSummary,
+                            enabled = config?.snapshot != null && config.requestId == null, modifier = Modifier.weight(1f),
+                            onClick = { proposedPermissions = config?.values?.permissions.orEmpty(); configurationPanel = "permissions" })
                     }
                 } else if (!state.sessionConfigurationSupported) {
                     StatusWithInfo(L10n.tr("电脑端默认"), L10n.tr("升级电脑端后可在此选择模型、思考深度和权限"))
