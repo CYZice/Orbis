@@ -1652,6 +1652,9 @@ internal fun ChatScreen(
         conversation.messages.isEmpty() && sourceRead?.phase?.active != true }?.error
     val refreshTasksPending = sourceRead?.phase?.active == true
     val displayReadPending = refreshTasksPending || firstRead?.phase?.active == true
+    // Cached messages are already useful to read. Remote reconciliation stays in the background
+    // and must not turn a warm chat back into a loading screen.
+    val chatLoadIndicatorPending = displayReadPending && projection?.items.orEmpty().isEmpty()
     val historyState = state.sessionHistory[runtimeId]
     val historyRead = state.historyReadForWindow(runtimeId)
     val rangeError = state.sessionRangeFailures[sessionRangeFailureKey(runtimeId, "catchup")]
@@ -2271,7 +2274,7 @@ internal fun ChatScreen(
                         ChatRuntimeStatus(
                             status = runtime?.presentationStatus ?: launch?.status ?: "error",
                             title = runtime?.presentationTitle,
-                            isChatSyncing = displayReadPending,
+                            isChatSyncing = chatLoadIndicatorPending,
                             modelLabel = sessionModel.model,
                             thinkingLevel = sessionModel.thinking,
                             showStatusLabel = !compactConfiguration,
@@ -2591,7 +2594,7 @@ internal fun ChatScreen(
                     Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-                            if (displayReadPending || historyRead?.phase?.active == true)
+                            if (chatLoadIndicatorPending || historyRead?.phase?.active == true)
                                 CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                         }
                         when {

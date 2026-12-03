@@ -105,6 +105,9 @@ internal class HostStores(private val application: Application) {
 /** 首屏本地读取的三种结果：有数据 / 完全没有本地缓存（新会话）/ 有缓存但缺一段。 */
 internal enum class FirstPageOutcome { LOADED, NO_LOCAL_CACHE, GAP }
 
+/** Keep startup warmup small: the selected session and two recent sessions are enough for personal use. */
+private const val SESSION_CACHE_WARM_LIMIT = 3
+
 /**
  * 只有"有缓存但缺一段"才是真的缺口。
  *
@@ -513,6 +516,12 @@ internal class HostConnection(
                 downloads = restored.downloads + current.downloads, uploads = restored.uploads + current.uploads) }
             cacheReady = true
             scheduleSessionCatalogSave()
+            // Warm only a few local previews. This is deliberately independent from the network
+            // connection: a cold chat entry can render from SQLite while the Host is still
+            // completing its handshake and source reconciliation.
+            scope.launch(Dispatchers.IO) {
+                warmCachedSessionGraphs(device, restored.sessions.values.toList(), lastSessionToRestore?.sessionId)
+            }
             connect(device)
         }
         // 掉线重连 / APP 重启后回到上次打开的会话（spec 第 16 行、§14 B7）。
@@ -1254,7 +1263,10 @@ internal class HostConnection(
             val selected = latest.cancelForegroundSessionSyncs(runtimeId).let {
                 if (it.selectedRuntimeId != runtimeId) it.clearInteractionOutcome(it.selectedRuntimeId) else it
             }
-            selected.copy(
+            val cached = if (runtimeId != null && candidateGraph != null && candidateGraph.entries.isNotEmpty())
+                selected.seedCachedSessionView(runtimeId, candidateGraph, cachedFirstPage = true)
+            else selected
+            cached.copy(
                 sessionActivateTargets = emptyMap(),
                 activatedSessionToOpen = null,
                 selectedRuntimeId = runtimeId,
@@ -3479,18 +3491,69 @@ internal class HostConnection(
     ): SessionGraph? {
         val sessionId = runtime.sessionId ?: return null
         prepareSessionCache(pairedDevice, sessionId, runtime.agentKind)
+        return readLocalGraph(pairedDevice, sessionId, runtime.sessionLeafId)
+    }
+
+    /** Reads the bounded local preview without requiring a live Runtime. */
+    private fun readLocalGraph(
+        pairedDevice: DeviceCredential,
+        sessionId: String,
+        runtimeLeafId: String? = null,
+    ): SessionGraph? {
         return synchronized(sessionGraphStore) {
             val observedLeaf = sessionGraphStore.latestLeaf(pairedDevice, sessionId)
             var graph = SessionGraph(sessionId, cacheEpoch = sessionGraphStore.cacheEpoch(pairedDevice, sessionId))
-            for (leaf in listOfNotNull(runtime.sessionLeafId, observedLeaf).distinct()) {
+            for (leaf in listOfNotNull(runtimeLeafId, observedLeaf).distinct()) {
                 val range = sessionGraphStore.readBranch(pairedDevice, sessionId, leaf, maxEntries = previewPageSize)
                 graph = graph.merge(SessionGraphSnapshot(sessionId, "local", SessionBranchCursor(leaf), "prepend", range.entries))
             }
             graph = graph.merge(SessionGraphSnapshot(sessionId, "local", SessionBranchCursor(), "prepend", emptyList(),
                 turnTimings = sessionGraphStore.readTurnTimings(pairedDevice, sessionId)))
             graph = sessionGraphStore.withCacheVersions(pairedDevice, graph)
-            graph.takeIf { it.entries.isNotEmpty() || it.cacheEpoch != null && runtime.sessionLeafId == null }?.let {
+            graph.takeIf { it.entries.isNotEmpty() || it.cacheEpoch != null && runtimeLeafId == null }?.let {
                 if (it.cursor.leafId == null) it.copy(cursor = SessionBranchCursor(observedLeaf)) else it
+            }
+        }
+    }
+
+    /**
+     * Preloads only local data for the last and most recently changed sessions. No remote sync is
+     * started here; the normal selected-Runtime path still owns source reconciliation.
+     */
+    private suspend fun warmCachedSessionGraphs(
+        pairedDevice: DeviceCredential,
+        catalog: List<SessionCatalogEntry>,
+        lastSessionId: String?,
+    ) {
+        val byId = catalog.associateBy(SessionCatalogEntry::sessionId)
+        val candidates = buildList {
+            lastSessionId?.let { byId[it] ?: SessionCatalogEntry(it) }?.let(::add)
+            catalog.asSequence()
+                .filter { it.hasHistoryCache || it.sessionId == lastSessionId }
+                .sortedByDescending { it.recencyAt ?: it.modifiedAt }
+                .forEach { entry -> if (none { it.sessionId == entry.sessionId }) add(entry) }
+        }.take(SESSION_CACHE_WARM_LIMIT)
+        for (entry in candidates) {
+            if (device != pairedDevice || !shouldConnect) return
+            runCatching {
+                prepareSessionCache(pairedDevice, entry.sessionId, entry.agentKind)
+                val graph = readLocalGraph(pairedDevice, entry.sessionId) ?: return@runCatching
+                updateState { current ->
+                    if (device != pairedDevice) current else {
+                        val next = current.copy(
+                            sessionGraphs = current.sessionGraphs + (entry.sessionId to graph),
+                            sessions = current.sessions + (entry.sessionId to
+                                (current.sessions[entry.sessionId] ?: entry).withHistoryCache(current.sessions[entry.sessionId]?.hostname)),
+                        )
+                        val selected = next.selectedRuntimeId?.let(next.runtimes::get)
+                            ?.takeIf { it.sessionId == entry.sessionId }
+                        if (selected != null && next.conversations[selected.runtimeId]?.hasLiveSnapshot != true)
+                            next.seedCachedSessionView(selected.runtimeId, graph, cachedFirstPage = true)
+                        else next
+                    }
+                }
+            }.onFailure { error ->
+                Log.w(RELOAD_TRACE_TAG, "session.cache_warm_failed sessionId=${entry.sessionId}", error)
             }
         }
     }
