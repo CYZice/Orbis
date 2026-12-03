@@ -32,7 +32,7 @@ class DesignAlignmentInstrumentedTest {
         val providers = listOf("codex","claude","dsh","pi").associateWith { kind -> listOf(
             AgentProvider("$kind-local",kind,"本机配置",true,kind=="pi",official=true,subscriptionSupported=kind=="codex"),
             AgentProvider("$kind-relay",kind,"relay-b",false,kind=="pi")) }
-        return ready().copy(deviceId = "fixture-device", path = "relay", pathRttMs = 12, relayTransportKind = RelayTransportKind.QUIC,
+        return ready().copy(deviceId = "fixture-device", path = "relay", pathRttMs = 12,
             runtimes = rows.withIndex().associate { (i,row) -> "visual-$i" to RuntimeSummary("visual-$i",row.second,row.third,
                 if (i==0) "running" else "idle", "session-$i",agentKind=row.first,sessionName=row.second) },
             sessions = rows.withIndex().associate { (i,row) -> "session-$i" to SessionCatalogEntry("session-$i",name=row.second,
@@ -55,20 +55,45 @@ class DesignAlignmentInstrumentedTest {
         }
     }
 
-    @Test fun protocolSelectionRequiresAnExplicitApplyAndRespectsOfflineDisablement() {
-        val choices = mutableListOf<RelayTransportMode>()
-        val enabled = mutableStateOf(true)
-        compose.setContent { OrbisTheme { ProtocolChoiceSheet(RelayTransportMode.AUTO, enabled.value, {}) { choices += it } } }
-        compose.onNodeWithTag("protocol-apply").assertIsNotEnabled()
-        compose.onNodeWithTag("relay-mode-QUIC").performClick()
-        compose.runOnIdle { assertTrue(choices.isEmpty()) }
-        compose.onNodeWithTag("protocol-apply").assertIsEnabled()
-        compose.runOnIdle { enabled.value = false }
-        compose.onNodeWithTag("protocol-apply").assertIsNotEnabled()
-        compose.runOnIdle { enabled.value = true }
-        compose.onNodeWithTag("protocol-apply").performClick()
-        compose.runOnIdle { assertEquals(listOf(RelayTransportMode.QUIC),choices) }
+    @Test fun openCodeDraftRequiresAdvertisedReadyService() {
+        val baseline = ready()
+        val state = mutableStateOf(baseline)
+        val selections = mutableListOf<String>()
+        compose.setContent { OrbisTheme {
+            SessionDraftCard(state.value, true, "/Projects/orbis", {}, {}, {}) { kind, _, _, _, _ ->
+                selections += kind; true
+            }
+        } }
+        val picker = compose.onNodeWithTag("draft-agent-opencode")
+        val status = compose.onNodeWithTag("draft-opencode-unavailable")
+        val send = compose.onNodeWithTag("draft-send")
+        picker.assertDoesNotExist()
+        compose.runOnIdle { state.value = baseline.copy(openCodeAvailability = OpenCodeAvailability(false, "unsupported_version")) }
+        status.assertDoesNotExist()
+        send.assertIsEnabled()
+        picker.assertIsEnabled().performClick()
+        picker.assertIsSelected()
+        status.assertIsDisplayed()
+        send.assertIsNotEnabled()
+        capture("opencode-incompatible")
+        compose.onNodeWithTag("draft-agent-codex").performClick()
+        status.assertDoesNotExist()
+        send.assertIsEnabled()
+        picker.performClick()
+        compose.runOnIdle {
+            state.value = baseline.copy(
+                openCodeAvailability = OpenCodeAvailability(true, null),
+                launchableAgents = baseline.launchableAgents.orEmpty() + "opencode",
+            )
+        }
+        status.assertDoesNotExist()
+        picker.assertIsEnabled()
+        send.assertIsEnabled()
+        capture("opencode-ready")
+        send.performClick()
+        compose.runOnIdle { assertEquals(listOf("opencode"), selections) }
     }
+
 
     /** S49 / SC70: the same card starts empty, switches its action for text, and keeps launch gates. */
     @Test fun emptyDraftOffersStartAndSubmitsWithoutText() {
@@ -151,7 +176,6 @@ class DesignAlignmentInstrumentedTest {
             compose.onNodeWithTag("home-tab-settings").performClick()
             compose.onNodeWithTag("permanent-directory").assertIsDisplayed()
             compose.onNodeWithTag("home-tab-settings").assertIsSelected()
-            compose.onNodeWithTag("settings-protocol").assertExists()
             capture("tablet-root")
         } finally { compose.runOnIdle { owner.clear() }; app.dispose() }
     }
@@ -210,7 +234,7 @@ class DesignAlignmentInstrumentedTest {
         compose.onNodeWithTag("draft-agent-codex").assertIsEnabled().performClick()
         compose.onNodeWithText("Codex").assertIsDisplayed()
         compose.onNodeWithTag("draft-codex-version").assert(SemanticsMatcher.expectValue(
-            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex 桌面版"))
+            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex Desktop"))
         compose.onNode(hasSetTextAction()).performTextInput("首句")
         compose.onNodeWithTag("draft-send").assertIsEnabled().performClick()
         compose.runOnIdle { assertEquals("codexDesktop",submitted) }
@@ -227,13 +251,13 @@ class DesignAlignmentInstrumentedTest {
         compose.onNodeWithText("Codex").assertIsDisplayed()
         compose.onNodeWithTag("draft-codex-mode-icon", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("draft-codex-version").assert(SemanticsMatcher.expectValue(
-            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex 终端版"))
+            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex CLI"))
         compose.onNodeWithTag("draft-codex-version").performClick()
-        compose.onAllNodesWithText("Codex 终端版").onLast().assertIsDisplayed()
-        compose.onNodeWithText("Codex 桌面版").assertIsDisplayed().performClick()
+        compose.onAllNodesWithText("Codex CLI").onLast().assertIsDisplayed()
+        compose.onNodeWithText("Codex Desktop").assertIsDisplayed().performClick()
         compose.onNodeWithText("Codex").assertIsDisplayed()
         compose.onNodeWithTag("draft-codex-version").assert(SemanticsMatcher.expectValue(
-            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex 桌面版"))
+            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex Desktop"))
         capture("draft-codex-desktop-compact")
         compose.onNode(hasSetTextAction()).performTextInput("首句")
         compose.onNodeWithTag("draft-send").performClick()
@@ -288,6 +312,9 @@ class DesignAlignmentInstrumentedTest {
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main)
         val pairing = HostPairing("design-host", "workstation", "pub", "root", relayUrl = "wss://relay.example", deviceId = "fixture-device", credential = "fixture")
         val connection = HostConnection(app, scope, pairing, HostStores(app), { X25519KeyPair.generate() }, {})
+        val mutable = HostConnection::class.java.getDeclaredField("mutableState").apply { isAccessible = true }
+            .get(connection) as kotlinx.coroutines.flow.MutableStateFlow<RemoteState>
+        mutable.value = ready()
         val drafts = SessionDraftStore()
         try {
             compose.setContent { OrbisTheme {
@@ -301,18 +328,16 @@ class DesignAlignmentInstrumentedTest {
             compose.runOnIdle {
                 assertTrue(connection.state.value.sessionActivateRequests.isEmpty())
                 assertNull(connection.state.value.launchPage)
-                assertEquals("斜杠命令只能从当前会话提供的菜单中选择",connection.state.value.error)
+                assertEquals("斜杠命令只能从当前会话提供的菜单中选择",connection.state.value.sessionConfiguration.launchError)
                 assertNull(connection.sendFirstSessionMessage("codex","/Projects/orbis","x".repeat(100_001),"design-host"))
                 assertTrue(connection.state.value.sessionActivateRequests.isEmpty())
-                assertTrue(connection.state.value.error.orEmpty().contains("100000"))
+                assertTrue(connection.state.value.sessionConfiguration.launchError.orEmpty().contains("100000"))
                 // Isolated in-memory ledger fixture: one free slot cannot own both activate and first send.
-                val mutable = HostConnection::class.java.getDeclaredField("mutableState").apply { isAccessible = true }
-                    .get(connection) as kotlinx.coroutines.flow.MutableStateFlow<RemoteState>
                 mutable.value = ready().copy(ledger=OperationLedger(capacity=1))
                 assertNull(connection.sendFirstSessionMessage("codex","/Projects/orbis","valid first message","design-host"))
                 assertTrue(connection.state.value.sessionActivateRequests.isEmpty())
                 assertNull(connection.state.value.launchPage)
-                assertEquals("待发送的消息过多，请稍后重试",connection.state.value.error)
+                assertEquals("待发送的消息过多，请稍后重试",connection.state.value.sessionConfiguration.launchError)
             }
         } finally { scope.coroutineContext[kotlinx.coroutines.Job]?.cancel(); app.dispose() }
     }
@@ -348,19 +373,16 @@ class DesignAlignmentInstrumentedTest {
         val width = mutableStateOf(358)
         compose.setContent { OrbisTheme {
             density=androidx.compose.ui.platform.LocalDensity.current
-            Box(Modifier.width(width.value.dp).height(812.dp)) { DesignSettingsScreen(visualReady(),{},true,{}) }
+            Box(Modifier.width(width.value.dp).height(812.dp)) { DesignSettingsScreen(visualReady(), {}, true, onOpenAgent = {}) }
         } }
         for (value in listOf(358,320)) {
             compose.runOnIdle { width.value=value }
+            compose.onNodeWithTag("settings-connection-group").performScrollTo()
             val connection=compose.onNodeWithTag("settings-connection-group").fetchSemanticsNode().boundsInRoot
             assertEquals(120f,with(density!!) { connection.height.toDp().value },0.6f)
-            compose.onNodeWithTag("settings-language").performScrollTo()
+            compose.onNodeWithTag("settings-language-group").performScrollTo()
             val language=compose.onNodeWithTag("settings-language-group").fetchSemanticsNode().boundsInRoot
             assertEquals(64f,with(density!!) { language.height.toDp().value },0.6f)
-            compose.onNodeWithTag("settings-protocol").performScrollTo().performClick()
-            compose.onNodeWithTag("relay-mode-WS").assertIsDisplayed()
-            compose.onNodeWithTag("protocol-apply").assertIsNotEnabled()
-            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
             compose.waitForIdle()
             compose.waitUntil(2_000) { compose.onAllNodesWithTag("orbis-choice-sheet").fetchSemanticsNodes().isEmpty() }
             capture("settings-density-$value")
@@ -371,7 +393,7 @@ class DesignAlignmentInstrumentedTest {
         val oldMode = AppAppearance.mode; val oldMaterial = AppAppearance.material
         try {
             compose.runOnIdle { AppAppearance.selectMode(OrbisAppearanceMode.Light); AppAppearance.selectMaterial(OrbisMaterial.Mist) }
-            compose.setContent { OrbisTheme { DesignSettingsScreen(ready(),{},true,{}) } }
+            compose.setContent { OrbisTheme { DesignSettingsScreen(ready(), {}, true, onOpenAgent = {}) } }
             capture("settings-mist-light")
             compose.onNodeWithTag("appearance-dark").performScrollTo().performClick()
             compose.runOnIdle { assertEquals(OrbisAppearanceMode.Dark,AppAppearance.mode) }
@@ -383,7 +405,6 @@ class DesignAlignmentInstrumentedTest {
             capture("settings-sage-light")
             compose.onNodeWithTag("appearance-system").performScrollTo().performClick()
             compose.runOnIdle { assertEquals(OrbisAppearanceMode.System,AppAppearance.mode) }
-            compose.onNodeWithTag("settings-protocol").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("配对信息").assertDoesNotExist()
         } finally { compose.runOnIdle { AppAppearance.selectMode(oldMode); AppAppearance.selectMaterial(oldMaterial) } }
     }

@@ -12,6 +12,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -84,12 +85,28 @@ internal class LanTransport(
         }
     }
 
+    val importChannel: Any? get() = synchronized(lock) { attempt?.takeIf { it.channel != null && !closed }?.importChannel }
+
     val protocolVersion: Int get() = synchronized(lock) { attempt?.protocolVersion ?: INITIAL_WIRE_PROTOCOL_VERSION }
 
-    fun sendPayload(payload: JsonObject): Boolean = synchronized(lock) {
+    fun sendPayload(payload: JsonObject, importChannel: Any? = null): Boolean = synchronized(lock) {
+        if (importChannel != null && attempt?.importChannel !== importChannel) return false
         send("data", payload.withWireProtocolVersion(protocolVersion).toString().toByteArray(Charsets.UTF_8), "ctl")
     }
-    fun sendBinary(payload: ByteArray, channel: String): Boolean = send("bin", payload, channel)
+    fun sendFilePreview(payload: JsonObject): Boolean = synchronized(lock) {
+        val current = attempt ?: return false
+        // Opening commands need their own capability; ranges, completion and cancellation follow either.
+        if (nativeFilePreviewCommand(payload)) {
+            if (!current.allowsNativeFilePreview) return false
+        } else if (webFilePreviewCommand(payload)) {
+            if (!current.allowsFilePreview) return false
+        } else if (!current.allowsFilePreview && !current.allowsNativeFilePreview) return false
+        sendPayload(payload)
+    }
+    fun sendBinary(payload: ByteArray, channel: String, importChannel: Any? = null): Boolean = synchronized(lock) {
+        if (importChannel != null && attempt?.importChannel !== importChannel) return false
+        send("bin", payload, channel)
+    }
 
     private fun send(kind: String, payload: ByteArray, channel: String): Boolean = synchronized(lock) {
         val current = attempt ?: return false
@@ -111,6 +128,9 @@ internal class LanTransport(
         var failureReason: String? = null
         var socket: WebSocket? = null
         var channel: E2eChannel? = null
+        var importChannel: Any? = null
+        var allowsFilePreview = false
+        var allowsNativeFilePreview = false
         val ready = CompletableDeferred<Boolean>()
         val down = CompletableDeferred<Unit>()
         private val handshake = DeviceHandshake(pskRoot)
@@ -148,7 +168,18 @@ internal class LanTransport(
                         val crypto = checkNotNull(channel)
                         val bytes = crypto.open(envelope) ?: return
                         when (envelope.hdr.k) {
-                            "data" -> onPlaintext(bytes.toString(Charsets.UTF_8), envelope.hdr.ch)
+                            "data" -> {
+                                val text = bytes.toString(Charsets.UTF_8)
+                                if (envelope.hdr.ch == "ctl" && text.contains("device.ready")) {
+                                    val message = runCatching { E2eJson.json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                                    if (message?.get("type") == JsonPrimitive("device.ready")) {
+                                        importChannel = if (announcesImportTarget(message)) importChannel ?: Any() else null
+                                        allowsFilePreview = announcesFilePreview(message, deviceId)
+                                        allowsNativeFilePreview = announcesFilePreview(message, deviceId, ChatFilePreview.NATIVE_FEATURE)
+                                    }
+                                }
+                                onPlaintext(text, envelope.hdr.ch)
+                            }
                             "bin" -> onBinary(bytes)
                             "ping" -> sendFrame(crypto.seal("ping", hostId, deviceId, hostId, bytes, "ctl"))
                         }

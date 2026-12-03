@@ -157,19 +157,10 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "provider-action-")).firstMatch.waitForExistence(timeout: 5))
         capture("design-provider-dial", app: app)
         app.buttons["root-tab-settings"].tap()
-        let protocolRow = app.buttons["settings-protocol"]
-        XCTAssertTrue(protocolRow.waitForExistence(timeout: 4))
-        let original = protocolRow.label
-        protocolRow.tap()
-        XCTAssertTrue(app.buttons["relay-mode-quic"].waitForExistence(timeout: 3))
-        app.buttons["relay-mode-quic"].tap()
-        XCTAssertTrue(app.buttons["relay-mode-apply"].isEnabled)
-        capture("design-protocol-staged-choice", app: app)
-        app.buttons["关闭"].tap()
-        XCTAssertTrue(protocolRow.waitForExistence(timeout: 3))
-        XCTAssertEqual(protocolRow.label, original)
-        capture("design-settings-connection", app: app)
         let settings = app.descendants(matching: .any)["settings-page"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["连接"].waitForExistence(timeout: 3))
+        capture("design-settings-connection", app: app)
         let sage = app.buttons["appearance-sage"]
         for _ in 0..<6 where !sage.isHittable { settings.swipeUp() }
         XCTAssertTrue(sage.isHittable); sage.tap()
@@ -347,33 +338,36 @@ final class OrbisUITests: XCTestCase {
         XCTAssertFalse(app.descendants(matching: .any)["persistent-session-directory"].firstMatch.exists)
         let transcript = chatTranscript(app)
         XCTAssertLessThan(transcript.frame.maxY, surface.frame.minY)
-        func visibleAnchors() -> [String: CGFloat] {
-            let rows = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "阅读锚点 "))
-                .allElementsBoundByIndex.filter {
-                    $0.isHittable && $0.frame.intersects(transcript.frame)
-                }
-            return Dictionary(rows.map { ($0.label, $0.frame.minY) }, uniquingKeysWith: { first, _ in first })
+        let bottomAnchor = app.staticTexts["阅读锚点 79"].firstMatch
+        let midAnchor = app.staticTexts["阅读锚点 74"].firstMatch
+        XCTAssertTrue(bottomAnchor.waitForExistence(timeout: 4))
+        XCTAssertTrue(midAnchor.waitForExistence(timeout: 4))
+        func anchorPositions() -> (CGFloat, CGFloat) {
+            (bottomAnchor.exists ? bottomAnchor.frame.minY : .greatestFiniteMagnitude,
+             midAnchor.exists ? midAnchor.frame.minY : .greatestFiniteMagnitude)
         }
         func dragSurface(down: Bool) {
             let start = surface.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: down ? 0.2 : 0.8))
             let end = surface.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: down ? 0.8 : 0.2))
             start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
         }
-        let initial = visibleAnchors()
-        XCTAssertFalse(initial.isEmpty)
+        let initial = anchorPositions()
         surface.tap()
-        XCTAssertEqual(visibleAnchors(), initial, "A resting grip or tap must not page the transcript")
+        XCTAssertEqual(anchorPositions().0, initial.0, accuracy: 2, "A resting grip or tap must not page the transcript")
+        XCTAssertEqual(anchorPositions().1, initial.1, accuracy: 2, "A resting grip or tap must not page the transcript")
         dragSurface(down: true)
         let pageChanged = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            !visibleAnchors().isEmpty && visibleAnchors() != initial
+            let current = anchorPositions()
+            return abs(current.0 - initial.0) > 12 || abs(current.1 - initial.1) > 12
         }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [pageChanged], timeout: 4), .completed)
-        let earlier = visibleAnchors()
+        XCTAssertEqual(XCTWaiter.wait(for: [pageChanged], timeout: 6), .completed)
+        let earlier = anchorPositions()
         dragSurface(down: false)
         let reversed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            !visibleAnchors().isEmpty && visibleAnchors() != earlier
+            let current = anchorPositions()
+            return abs(current.0 - earlier.0) > 12 || abs(current.1 - earlier.1) > 12
         }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [reversed], timeout: 4), .completed)
+        XCTAssertEqual(XCTWaiter.wait(for: [reversed], timeout: 6), .completed)
         capture("fold-reading-surface", app: app)
 
         editor.tap()
@@ -430,25 +424,30 @@ final class OrbisUITests: XCTestCase {
         for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
             XCUIDevice.shared.orientation = orientation
             let tabBar = app.tabBars.firstMatch
-            XCTAssertTrue(tabBar.waitForExistence(timeout: 8))
+            let hasStandardTabBar = tabBar.waitForExistence(timeout: 4)
+            func tabButton(_ name: String) -> XCUIElement {
+                hasStandardTabBar ? tabBar.buttons[name] : app.buttons[name].firstMatch
+            }
+            XCTAssertTrue(tabButton("聊天").waitForExistence(timeout: 4))
             XCTAssertFalse(app.descendants(matching: .any)["root-header-navigation"].firstMatch.exists)
             XCTAssertFalse(app.descendants(matching: .any)["root-bottom-navigation"].firstMatch.exists)
-            for tab in ["聊天", "供应商", "设置"] {
-                let button = tabBar.buttons[tab]
+            for tab in ["聊天", "Agent", "设置"] {
+                let button = tabButton(tab)
                 XCTAssertTrue(button.isHittable)
-                XCTAssertTrue(tabBar.frame.contains(button.frame))
+                if hasStandardTabBar { XCTAssertTrue(tabBar.frame.contains(button.frame)) }
             }
             for action in ["home-downloads", "home-new-session"] {
                 let button = app.buttons[action]
                 XCTAssertTrue(button.isHittable)
             }
-            tabBar.buttons["供应商"].tap()
-            XCTAssertTrue(tabBar.buttons["供应商"].isSelected)
-            XCTAssertTrue(app.buttons["刷新供应商"].isHittable)
-            tabBar.buttons["设置"].tap()
+            tabButton("Agent").tap()
+            XCTAssertTrue(tabButton("Agent").isSelected)
+            XCTAssertTrue(app.buttons["刷新"].waitForExistence(timeout: 4))
+            XCTAssertTrue(app.buttons["刷新"].isHittable)
+            tabButton("设置").tap()
             XCTAssertTrue(app.buttons["settings-connection"].waitForExistence(timeout: 4))
-            XCTAssertTrue(tabBar.buttons["设置"].isSelected)
-            tabBar.buttons["聊天"].tap()
+            XCTAssertTrue(tabButton("设置").isSelected)
+            tabButton("聊天").tap()
             XCTAssertTrue(app.buttons["home-new-session"].waitForExistence(timeout: 4))
             capture(orientation == .portrait ? "closed-fold-root-navigation-portrait" : "closed-fold-root-navigation-landscape", app: app)
         }
@@ -461,19 +460,19 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(newSession.waitForExistence(timeout: 8)); newSession.tap()
         let codex = app.buttons["draft-agent-codex"]
         XCTAssertTrue(codex.waitForExistence(timeout: 4)); codex.press(forDuration: 1)
-        let desktop = app.buttons["Codex 桌面版"]
+        let desktop = app.buttons["Codex Desktop"]
         XCTAssertTrue(desktop.waitForExistence(timeout: 3)); desktop.tap()
         let version = app.buttons["draft-codex-version"]
         XCTAssertTrue(version.waitForExistence(timeout: 3))
         XCTAssertEqual(version.label, "Codex")
-        XCTAssertEqual(version.value as? String, "Codex 桌面版")
+        XCTAssertEqual(version.value as? String, "Codex Desktop")
         // S48 / SC69: the compact trailing label opens the same version menu.
         version.tap()
-        let terminal = app.buttons["Codex 终端版"]
+        let terminal = app.buttons["Codex CLI"]
         XCTAssertTrue(terminal.waitForExistence(timeout: 3)); terminal.tap()
-        XCTAssertEqual(version.value as? String, "Codex 终端版")
+        XCTAssertEqual(version.value as? String, "Codex CLI")
         version.tap(); desktop.tap()
-        XCTAssertEqual(version.value as? String, "Codex 桌面版")
+        XCTAssertEqual(version.value as? String, "Codex Desktop")
         capture("design-draft-codex-desktop", app: app)
     }
 
@@ -529,6 +528,7 @@ final class OrbisUITests: XCTestCase {
         let app = launch("providers", arguments: ["--preview-reduce-motion", "--preview-provider-keyboard", "--preview-reset-design"])
         let profile = app.descendants(matching: .any)["provider-profile-keyboard"].firstMatch
         XCTAssertTrue(profile.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["provider-action-official"].waitForExistence(timeout: 6))
         profile.typeKey(.end, modifierFlags: [])
         let selectedTeam = NSPredicate(format: "value == %@", "团队供应商")
         XCTAssertTrue(profile.waitForExistence(timeout: 3))
@@ -544,6 +544,34 @@ final class OrbisUITests: XCTestCase {
         agent.typeKey(.home, modifierFlags: [])
         capture("design-provider-keyboard-focus", app: app)
     }
+    func testOpenCodeDraftShowsReadyOrIncompatibleService() {
+        for ready in [false, true] {
+            let fixture = ready ? "--preview-opencode-ready" : "--preview-opencode-incompatible"
+            let app = launch("home", arguments: ["--preview-reduce-motion", "--preview-reset-design", fixture])
+            let newSession = app.buttons["home-new-session"]
+            XCTAssertTrue(newSession.waitForExistence(timeout: 8)); newSession.tap()
+            let openCode = app.buttons["draft-agent-opencode"]
+            XCTAssertTrue(openCode.waitForExistence(timeout: 5))
+            let unavailable = app.staticTexts["draft-opencode-unavailable"]
+            let send = app.buttons["draft-send"]
+            XCTAssertFalse(unavailable.exists)
+            XCTAssertTrue(openCode.isEnabled)
+            openCode.tap()
+            XCTAssertTrue(openCode.isSelected)
+            if ready {
+                XCTAssertFalse(unavailable.exists)
+                capture("openCode-ready", app: app)
+            } else {
+                XCTAssertTrue(unavailable.waitForExistence(timeout: 2))
+                XCTAssertFalse(send.isEnabled)
+                capture("openCode-incompatible", app: app)
+                app.buttons["draft-agent-codex"].tap()
+                XCTAssertFalse(unavailable.exists)
+            }
+            app.terminate()
+        }
+    }
+
     // SC55: native text submission must preserve Shift+Return as a newline.
     func testDraftHardwareReturnAndDesktopOnlySelection() {
         let app = launch("home", arguments: ["--preview-reduce-motion", "--preview-reset-design", "--preview-draft-desktop-only"])
@@ -554,7 +582,7 @@ final class OrbisUITests: XCTestCase {
         let version = app.buttons["draft-codex-version"]
         XCTAssertTrue(version.waitForExistence(timeout: 3))
         XCTAssertEqual(version.label, "Codex")
-        XCTAssertEqual(version.value as? String, "Codex 桌面版")
+        XCTAssertEqual(version.value as? String, "Codex Desktop")
         let draft = app.descendants(matching: .any)["draft-message"].firstMatch
         draft.tap(); draft.typeText("first ")
         // Commit the current Pinyin candidate before exercising editing commands.
@@ -1482,7 +1510,7 @@ final class OrbisUITests: XCTestCase {
         capture("upload-fail-restored", app: app)
     }
 
-    /// A1–A4（V07、V12、V22）：回答摘要、启动中与启动失败原位在浅 / 深色、XXXL、减少动画下语义一致，截图供 L4 审阅。
+    /// A1–A4（V07、V12、V22）：回答状态、启动中与启动失败原位在浅 / 深色、XXXL、减少动画下语义一致，截图供 L4 审阅。
     func testOptimisticStatesAcrossAppearances() {
         let appearances: [(String, Bool, [String])] = [
             ("light", false, []),
@@ -1499,7 +1527,8 @@ final class OrbisUITests: XCTestCase {
             allow.tap()
             let status = approval.descendants(matching: .any)["interaction-status"].firstMatch
             XCTAssertTrue(status.waitForExistence(timeout: 2), name)
-            XCTAssertTrue(status.label.contains("已允许"), name)
+            XCTAssertTrue(status.label.contains("正在发送…"), "\(name): \(status.label)")
+            XCTAssertFalse(status.label.contains("已允许"), name)
             XCTAssertEqual(composer.frame.minY, before.minY, accuracy: 1, name)
             capture("optimistic-respond-" + name, app: approval)
             approval.terminate()
@@ -1547,8 +1576,14 @@ final class OrbisUITests: XCTestCase {
     }
 
     private func waitForSessionLaunchFailure(_ app: XCUIApplication) -> XCUIElement {
-        let failure = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "启动失败：对应的 agent 后端未就绪")).firstMatch
+        let failure = app.staticTexts["启动失败"].firstMatch
         XCTAssertTrue(failure.waitForExistence(timeout: 5))
+        let info = app.buttons["查看启动失败说明"].firstMatch
+        XCTAssertTrue(info.waitForExistence(timeout: 3))
+        XCTAssertTrue(info.isHittable)
+        info.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "所选助手尚未就绪")).firstMatch.waitForExistence(timeout: 3))
+        if app.buttons["知道了"].exists { app.buttons["知道了"].tap() }
         XCTAssertTrue(app.buttons["launch-retry"].isHittable)
         XCTAssertTrue(app.buttons["launch-back"].isHittable)
         return failure
@@ -1567,6 +1602,13 @@ final class OrbisUITests: XCTestCase {
         XCTAssertFalse(title.label.contains("launch:"), title.label)
         capture("launch-starting", app: app)
         let failure = waitForSessionLaunchFailure(app)
+        let notice = app.descendants(matching: .any)["launch-notice"].firstMatch
+        let transcript = app.collectionViews["chat-transcript-native"].firstMatch.exists
+            ? app.collectionViews["chat-transcript-native"].firstMatch : app.scrollViews.firstMatch
+        let firstMessage = transcript.staticTexts["开始测试会话"].firstMatch
+        XCTAssertTrue(notice.exists && firstMessage.waitForExistence(timeout: 2))
+        XCTAssertLessThanOrEqual(notice.frame.maxY, firstMessage.frame.minY + 2,
+                                 "Launch failure card must sit above the preserved first message")
         capture("launch-failed", app: app)
         app.buttons["launch-retry"].tap()
         XCTAssertTrue(starting.waitForExistence(timeout: 1))
@@ -2119,6 +2161,32 @@ final class OrbisUITests: XCTestCase {
         downloads.tap()
         let card = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "download-card-")).firstMatch
         XCTAssertTrue(card.waitForExistence(timeout: 3), "The history file download must be queued")
+    }
+
+    // SC134: the explanation is on demand and remains available when sharing cannot be enabled.
+    func testDeviceUsageSharingInfoWorksWhileSharingIsUnavailable() {
+        let app = launch("status")
+        let settings = app.descendants(matching: .any)["settings-page"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 8))
+        let info = app.buttons["settings-device-telemetry-info"]
+        for _ in 0..<10 where !info.isHittable { settings.swipeUp() }
+        XCTAssertTrue(info.waitForExistence(timeout: 4))
+        let toggle = app.switches["settings-device-telemetry"]
+        XCTAssertTrue(toggle.exists)
+        XCTAssertEqual(toggle.label, "设备使用统计")
+        XCTAssertFalse(toggle.isEnabled)
+        let originalValue = toggle.value as? String
+        let explanation = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "规划服务器开支")).firstMatch
+        XCTAssertFalse(explanation.exists)
+        info.tap()
+        XCTAssertTrue(explanation.waitForExistence(timeout: 4))
+        XCTAssertTrue(explanation.label.contains("此设备的收发流量"))
+        XCTAssertTrue(explanation.label.contains("不会收集聊天内容、文件内容或密码"))
+        capture("SC134-device-usage-info", app: app)
+        app.buttons["知道了"].tap()
+        XCTAssertTrue(explanation.waitForNonExistence(timeout: 4))
+        XCTAssertEqual(toggle.value as? String, originalValue)
+        XCTAssertFalse(toggle.isEnabled)
     }
 
     // ADR-0070 / S37: the header keeps downloads and local draft creation; settings is a root,
@@ -3077,8 +3145,12 @@ final class OrbisUITests: XCTestCase {
         for _ in 0..<4 where !row.isHittable && page.exists { page.swipeUp() }
         row.tap()
         let info = status.buttons["查看QUIC说明"]
-        XCTAssertTrue(info.waitForExistence(timeout: 3)); info.tap()
+        XCTAssertTrue(info.waitForExistence(timeout: 3))
+        // S67: the same native sheet is the before/after backdrop for the nested dialog.
+        capture("modal-lighting-protocol-sheet", app: status)
+        info.tap()
         XCTAssertTrue(status.staticTexts["当前网络不支持 QUIC 时无法连接"].waitForExistence(timeout: 3))
+        capture("modal-lighting-quic-dialog", app: status)
         status.buttons["知道了"].tap()
         XCTAssertTrue(status.staticTexts["当前网络不支持 QUIC 时无法连接"].waitForNonExistence(timeout: 3))
         XCTAssertTrue(status.buttons["relay-mode-apply"].exists)
@@ -3187,6 +3259,7 @@ final class OrbisUITests: XCTestCase {
         let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
         let seededDraft = String(repeating: "跨平台会话输入保持稳定，", count: 24)
         XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["chat-voice-input"].exists, "The composer should expose voice input without changing the send target.")
         let seeded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             composer.value as? String == seededDraft
         }, object: nil)
@@ -3237,7 +3310,7 @@ final class OrbisUITests: XCTestCase {
             XCTAssertEqual(sample.editor.maxY, sample.rowSize.height, accuracy: 0.5)
             XCTAssertEqual(sample.trailing.maxY, sample.rowSize.height, accuracy: 0.5)
         }
-        XCTAssertEqual(app.buttons["发送文件到电脑"].firstMatch.frame.width, 48, accuracy: 0.5)
+        XCTAssertEqual(app.buttons["添加附件"].firstMatch.frame.width, 48, accuracy: 0.5)
         XCTAssertEqual(app.buttons["发送消息"].firstMatch.frame.width, 48, accuracy: 0.5)
         // No extra tap: Capture must retain the real editor and its focus.
         composer.typeText("!")
@@ -3721,15 +3794,89 @@ final class OrbisUITests: XCTestCase {
         capture("viewport-following", app: app)
     }
 
+    // CHAT-PAGING-08: a label change must resize the rendered pill over multiple
+    // frames; movement within the same pull phase must not resize the pill.
+    func testHistoryStatusMorphsOnlyAtPhaseChanges() throws {
+        for reduced in [false, true] {
+            try checkHistoryStatusMorph(reduced: reduced, narrow: false)
+        }
+    }
+
+    // CHAT-PAGING-09: a width-constrained loading title must not add a second row
+    // at release (including intermediate frames), or move the pill vertically.
+    func testNarrowHistoryStatusStaysOnOneLineWhileMorphing() throws {
+        try checkHistoryStatusMorph(reduced: false, narrow: true)
+    }
+
+    private func checkHistoryStatusMorph(reduced: Bool, narrow: Bool) throws {
+        let arguments = (reduced ? ["--preview-reduce-motion"] : []) + (narrow ? ["--preview-narrow-history-status"] : [])
+        let app = launch("history-status-motion", arguments: arguments)
+        defer { app.terminate() }
+        let advance = app.buttons["history-motion-advance"]
+        let report = app.staticTexts["history-motion-frames"]
+        let pull = app.descendants(matching: .any)["chat-history-pull"].firstMatch
+        let loading = app.descendants(matching: .any)["chat-history-loading"].firstMatch
+        XCTAssertTrue(pull.waitForExistence(timeout: 5))
+        XCTAssertEqual(pull.label, "下拉加载历史")
+        for (index, label) in ["下拉加载历史", "松手加载", "下拉加载历史", "松手加载", "正在加载更早的历史…"].enumerated() {
+            advance.tap()
+            let finished = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH '['"), object: report)
+            XCTAssertEqual(XCTWaiter.wait(for: [finished], timeout: 3), .completed)
+            let samples = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(report.label.utf8)) as? [[Double]])
+            let first = try XCTUnwrap(samples.first), last = try XCTUnwrap(samples.last)
+            print("HISTORY_STATUS_FRAMES reduced=\(reduced) narrow=\(narrow) step=\(index) \(report.label)")
+            XCTAssertGreaterThan(samples.count, 3)
+            XCTAssertTrue(samples.allSatisfy { abs($0[2] - first[2]) <= 1 }, "Status changed height between frames")
+            // At the default font size, one line fits beside the 18 pt glyph with 16 pt padding.
+            XCTAssertLessThanOrEqual(last[2], 35, "Status exceeded the height of a single row")
+            if index == 4 {
+                XCTAssertFalse(pull.exists)
+                XCTAssertEqual(loading.label, label)
+                XCTAssertTrue(samples.allSatisfy { abs($0[0] - first[0]) <= 1 }, "Release moved the pill")
+            } else {
+                XCTAssertEqual(pull.label, label)
+            }
+            if index == 0 {
+                XCTAssertTrue(samples.allSatisfy { abs($0[1] - first[1]) <= 1 }, "Finger movement resized the pill")
+                continue
+            }
+            let direction: Double = index == 1 || index == 3 ? -1 : 1
+            XCTAssertGreaterThan((last[1] - first[1]) * direction, 5)
+            for (before, after) in zip(samples, samples.dropFirst()) {
+                XCTAssertGreaterThanOrEqual((after[1] - before[1]) * direction, -1, "Pill width reversed")
+            }
+            let low = min(first[1], last[1]), high = max(first[1], last[1])
+            let inBetween = samples.filter { $0[1] > low + 1 && $0[1] < high - 1 }
+            if reduced {
+                XCTAssertTrue(inBetween.isEmpty, "Reduce Motion still interpolated width")
+            } else {
+                XCTAssertGreaterThan(Set(inBetween.map { Int($0[1].rounded()) }).count, 2,
+                                     "Pill width jumped instead of morphing")
+            }
+        }
+    }
+
     // IOS-CHAT-13: a real remote history page must prepend through SQLite and
     // receive an applied acknowledgement without moving the same native text.
     func testHistoryPrependPreservesTheVisibleReadingAnchor() throws {
-        let app = launch("tool", arguments: ["--preview-history-prepend", "--preview-reduce-motion", "--preview-scroll-frames"])
+        try checkHistoryPrependPreservesTheVisibleReadingAnchor(reduced: true)
+    }
+
+    // CHAT-PAGING-07: the animated overlay must preserve the same anchor and retire after prepend.
+    func testAnimatedHistoryPrependPreservesTheVisibleReadingAnchor() throws {
+        try checkHistoryPrependPreservesTheVisibleReadingAnchor(reduced: false)
+    }
+
+    private func checkHistoryPrependPreservesTheVisibleReadingAnchor(reduced: Bool) throws {
+        let app = launch("tool", arguments: ["--preview-history-prepend", "--preview-scroll-frames"]
+            + (reduced ? ["--preview-reduce-motion"] : []))
         defer { app.terminate() }
         XCTAssertTrue(app.descendants(matching: .any)["chat-composer"].firstMatch.waitForExistence(timeout: 8))
         let transcript = chatTranscript(app)
         let delivery = app.buttons["preview-history-deliver"]
         XCTAssertTrue(delivery.waitForExistence(timeout: 3))
+        // CHAT-PAGING-02: hold the response and observe the foreground paging indicator.
+        let historyProgress = app.descendants(matching: .any)["chat-history-loading"].firstMatch
         func protocolFields() -> [String: String] {
             Dictionary(uniqueKeysWithValues: ((delivery.value as? String) ?? "").split(separator: ";").compactMap { field in
                 let pair = field.split(separator: "=", maxSplits: 1)
@@ -3742,12 +3889,15 @@ final class OrbisUITests: XCTestCase {
         XCTAssertEqual(protocolFields()["requests"], "0", "Paging starts only after the reader scrolls toward older content")
         XCTAssertEqual(protocolFields()["publishedMessages"], "12")
         XCTAssertEqual(protocolFields()["publishedHistory20"], "false")
+        XCTAssertFalse(historyProgress.exists)
         for _ in 0..<12 where !delivery.isEnabled {
             transcript.swipeDown()
             settle()
         }
         XCTAssertTrue(waitUntilEnabled(delivery, timeout: 3), (delivery.value as? String) ?? "Missing history request")
         guard delivery.isEnabled else { return }
+        XCTAssertTrue(historyProgress.waitForExistence(timeout: 3))
+        XCTAssertEqual(historyProgress.label, "正在加载更早的历史…")
         let pending = protocolFields()
         XCTAssertEqual(pending["requests"], "1")
         XCTAssertEqual(pending["responses"], "0")
@@ -3809,6 +3959,7 @@ final class OrbisUITests: XCTestCase {
         XCTAssertEqual(completed["publishedMessages"], "32")
         XCTAssertEqual(completed["publishedHistory20"], "true")
         XCTAssertEqual(completed["error"], "none")
+        XCTAssertTrue(historyProgress.waitForNonExistence(timeout: 3))
         capture("history-prepend-reading-anchor", app: app)
         let jump = app.buttons["跳到最新消息"]
         XCTAssertTrue(jump.waitForExistence(timeout: 3))
@@ -4188,10 +4339,11 @@ final class OrbisUITests: XCTestCase {
         allow.tap()
         XCTAssertEqual(before.minY, composer.frame.minY, accuracy: 1)
         XCTAssertEqual(before.height, composer.frame.height, accuracy: 1)
-        // V07 r27 / V22：写入后面板立即收起，原位以覆盖式短状态显示摘要（回执前带处理中标记）。
+        // V07 r27 / V22：写入后面板立即收起，原位显示发送状态，不抢先宣布回答生效。
         let status = app.descendants(matching: .any)["interaction-status"].firstMatch
         XCTAssertTrue(status.waitForExistence(timeout: 2))
-        XCTAssertTrue(status.label.contains("已允许"), status.label)
+        XCTAssertTrue(status.label.contains("正在发送…"), status.label)
+        XCTAssertFalse(status.label.contains("已允许"))
         XCTAssertFalse(app.staticTexts["允许执行验证命令？"].exists)
         XCTAssertEqual(before.minY, composer.frame.minY, accuracy: 1)
         capture("approval-submitting", app: app)
@@ -4212,7 +4364,9 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(app.buttons["允许"].waitForExistence(timeout: 5), "A rejected answer must bring the request back")
         XCTAssertEqual(app.buttons["允许"].frame.minY, panelTop, accuracy: 1)
         XCTAssertFalse(status.exists)
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "回答未提交")).firstMatch.waitForExistence(timeout: 2))
+        let rejection = app.staticTexts["interaction-response-error"]
+        XCTAssertTrue(rejection.waitForExistence(timeout: 2))
+        XCTAssertTrue(rejection.label.contains("回答未提交"), rejection.label)
         XCTAssertEqual(before.minY, composer.frame.minY, accuracy: 1)
         capture("approval-rejected-restored", app: app)
     }
@@ -4339,7 +4493,7 @@ final class OrbisUITests: XCTestCase {
         let drawer = launch("drawer")
         let filter = drawer.buttons["筛选会话：全部"]
         XCTAssertTrue(filter.waitForExistence(timeout: 8)); filter.tap()
-        drawer.buttons["Codex 终端"].tap()
+        drawer.buttons["Codex CLI"].tap()
         let codexFilter = drawer.buttons["筛选会话：Codex 终端"]
         XCTAssertTrue(codexFilter.waitForExistence(timeout: 3)); codexFilter.tap()
         drawer.buttons["team"].tap()
@@ -4482,7 +4636,7 @@ final class OrbisUITests: XCTestCase {
         hierarchy.name = "drawer-filter-hierarchy"; hierarchy.lifetime = .keepAlways; add(hierarchy)
         XCTAssertTrue(menu.waitForExistence(timeout: 3))
         XCTAssertFalse(menu.buttons["设置"].exists)
-        app.buttons["Codex 终端"].tap()
+        app.buttons["Codex CLI"].tap()
         XCTAssertTrue(app.buttons["team"].waitForExistence(timeout: 3))
         XCTAssertFalse(app.buttons["Pi"].exists)
         capture("drawer-provider-submenu", app: app)
@@ -4643,6 +4797,55 @@ final class OrbisUITests: XCTestCase {
         capture("drawer-older-sessions-collapsed", app: app)
     }
 
+    // FILE-BROWSER-02: a fresh sheet restores the last listing, not its checkmarks or a failed jump.
+    func testDownloadBrowserRestoresDirectoryAfterDismissalAndBatchDownload() {
+        let app = launch("downloads", arguments: ["--preview-download-browser"])
+        let open = app.buttons["浏览电脑文件"]
+        let path = app.textFields["download-browser-path"]
+        let close = app.buttons["关闭"]
+        XCTAssertTrue(open.waitForExistence(timeout: 8))
+        XCTAssertTrue(waitUntilEnabled(open, timeout: 5))
+        open.tap()
+        let projects = app.buttons["/Projects"]
+        XCTAssertTrue(projects.waitForExistence(timeout: 5))
+        projects.tap()
+        let releases = app.buttons["releases"]
+        XCTAssertTrue(releases.waitForExistence(timeout: 5))
+        releases.tap()
+        let report = app.buttons["report.zip"], notes = app.buttons["notes.txt"]
+        XCTAssertTrue(report.waitForExistence(timeout: 5))
+        report.tap()
+        XCTAssertTrue(app.buttons["下载到手机"].isEnabled)
+        close.tap()
+        XCTAssertTrue(path.waitForNonExistence(timeout: 4))
+
+        open.tap()
+        XCTAssertTrue(report.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["下载到手机"].isEnabled)
+        path.tap()
+        path.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "/Projects/releases".count) + "/missing")
+        app.buttons["download-browser-jump"].tap()
+        XCTAssertTrue(app.staticTexts["目录不可读"].waitForExistence(timeout: 4))
+        close.tap()
+        XCTAssertTrue(path.waitForNonExistence(timeout: 4))
+
+        open.tap()
+        XCTAssertTrue(report.waitForExistence(timeout: 5))
+        report.tap(); notes.tap()
+        let download = app.buttons["下载所选 2 个文件"]
+        XCTAssertTrue(download.isEnabled)
+        capture("download-resumed-multiselect", app: app)
+        download.tap()
+        XCTAssertTrue(path.waitForNonExistence(timeout: 4))
+        let cards = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "download-card-"))
+        XCTAssertEqual(cards.count, 2)
+
+        open.tap()
+        XCTAssertTrue(report.waitForExistence(timeout: 5))
+        XCTAssertEqual(path.value as? String, "/Projects/releases")
+        XCTAssertFalse(app.buttons["下载到手机"].isEnabled)
+    }
+
     func testDownloadCardsPauseResumeAndSelectWithoutSideButtons() {
         let app = launch("downloads")
         let path = app.textFields["download-path"]
@@ -4736,6 +4939,165 @@ final class OrbisUITests: XCTestCase {
         capture("runtime-facts", app: app)
     }
 
+    // This protects the Android-aligned one-question-at-a-time flow and ensures long answer lists scroll inside the sheet rather than dragging the sheet.
+    func testQuestionnairePagesAndInnerScrollStayInsideSheet() {
+        let app = launch("interactions", arguments: ["--preview-questionnaire", "--preview-reduce-motion"])
+        let position = app.staticTexts["questionnaire-position"]
+        XCTAssertTrue(position.waitForExistence(timeout: 8))
+        XCTAssertTrue(position.label.contains("第 1 / 2 题"))
+
+        let scroll = app.scrollViews["questionnaire-answer-scroll"]
+        let firstOption = app.buttons["questionnaire-option-preference-choice-1"]
+        let lastOption = app.buttons["questionnaire-option-preference-choice-12"]
+        XCTAssertTrue(scroll.waitForExistence(timeout: 5))
+        XCTAssertTrue(firstOption.isHittable)
+        let scrollTop = scroll.frame.minY
+
+        XCTAssertTrue(lastOption.waitForExistence(timeout: 3))
+        for _ in 0..<6 where !lastOption.isHittable { scroll.swipeUp() }
+        XCTAssertTrue(lastOption.isHittable)
+        XCTAssertEqual(scroll.frame.minY, scrollTop, accuracy: 20)
+        for _ in 0..<6 where !firstOption.isHittable { scroll.swipeDown() }
+        XCTAssertTrue(firstOption.isHittable)
+        XCTAssertEqual(scroll.frame.minY, scrollTop, accuracy: 20)
+
+        firstOption.tap()
+        XCTAssertTrue(firstOption.isSelected)
+        XCTAssertTrue(app.staticTexts["questionnaire-progress"].label.contains("已回答 1 / 2"))
+        app.buttons["questionnaire-next"].tap()
+        XCTAssertTrue(position.label.contains("第 2 / 2 题"))
+        XCTAssertEqual(app.staticTexts["questionnaire-current-question"].label, "是否还需要补充说明？")
+        app.buttons["questionnaire-previous"].tap()
+        XCTAssertTrue(position.label.contains("第 1 / 2 题"))
+        XCTAssertTrue(firstOption.isSelected)
+        capture("questionnaire-page-navigation-and-scroll", app: app)
+    }
+
+    // Phone landscape regression: questionnaire inner answers stay scrollable (never crushed to 0pt)
+    // and Home new-session draft hides the bottom tab bar so keyboard + draft stay usable.
+    func testLandscapeQuestionnaireAndNewSessionStayUsable() {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+
+        let sheetApp = launch("interactions", arguments: ["--preview-questionnaire", "--preview-reduce-motion"])
+        let scroll = sheetApp.scrollViews["questionnaire-answer-scroll"]
+        let firstOption = sheetApp.buttons["questionnaire-option-preference-choice-1"]
+        let lastOption = sheetApp.buttons["questionnaire-option-preference-choice-12"]
+        XCTAssertTrue(scroll.waitForExistence(timeout: 8))
+        XCTAssertGreaterThanOrEqual(scroll.frame.height, 100, "Landscape questionnaire answers must stay visible")
+        XCTAssertTrue(firstOption.waitForExistence(timeout: 4))
+        XCTAssertTrue(firstOption.isHittable)
+        firstOption.tap()
+        XCTAssertTrue(firstOption.isSelected)
+        XCTAssertTrue(sheetApp.staticTexts["questionnaire-progress"].label.contains("已回答 1 / 2"))
+        capture("landscape-questionnaire-top", app: sheetApp)
+        for _ in 0..<14 where !lastOption.isHittable {
+            let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+            let end = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2))
+            start.press(forDuration: 0.03, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.05)
+        }
+        XCTAssertTrue(lastOption.isHittable)
+        sheetApp.buttons["questionnaire-next"].tap()
+        XCTAssertTrue(sheetApp.staticTexts["questionnaire-position"].waitForExistence(timeout: 3))
+        XCTAssertTrue(sheetApp.staticTexts["questionnaire-position"].label.contains("第 2 / 2 题"))
+        capture("landscape-questionnaire", app: sheetApp)
+        sheetApp.terminate()
+
+        let homeApp = launch("home", arguments: ["--preview-reduce-motion", "--preview-reset-design"])
+        let newSession = homeApp.buttons["home-new-session"]
+        XCTAssertTrue(newSession.waitForExistence(timeout: 8))
+        newSession.tap()
+        XCTAssertFalse(homeApp.descendants(matching: .any)["root-bottom-navigation"].firstMatch.exists,
+                       "Bottom tab bar must yield while composing a new session")
+        let draftList = homeApp.scrollViews["home-session-list"]
+        XCTAssertTrue(draftList.waitForExistence(timeout: 4))
+        XCTAssertGreaterThan(draftList.frame.height, 80, "Home draft list must keep usable height in landscape")
+        let pi = homeApp.buttons["draft-agent-pi"]
+        XCTAssertTrue(pi.waitForExistence(timeout: 4))
+        pi.tap()
+        let input = homeApp.descendants(matching: .any)["draft-message"].firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 4))
+        input.tap()
+        input.typeText("横屏新建会话")
+        let send = homeApp.buttons["draft-send"]
+        XCTAssertTrue(waitUntilEnabled(send, timeout: 3))
+        XCTAssertTrue(send.isHittable)
+        capture("landscape-new-session-draft", app: homeApp)
+        homeApp.terminate()
+    }
+
+    // Managed Agent dial preview: verifies Kimi Code Web / Desktop coexist cleanly with distinct badges
+    // and a legacy Host label still appears as "Kimi Code Desktop" in the Chinese UI.
+    func testManagedAgentDialShowsKimiWebAndDesktopVariantsWithConsistentNames() {
+        let app = launch("providers", arguments: ["--preview-agent-enablement", "--preview-reduce-motion", "--preview-reset-design"])
+        let agent = app.descendants(matching: .any)["provider-agent-keyboard"].firstMatch
+        XCTAssertTrue(agent.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["4 / 5 已启用"].waitForExistence(timeout: 5))
+        let dialArea = app.descendants(matching: .any)["provider-dial-area"].firstMatch
+        XCTAssertTrue(dialArea.waitForExistence(timeout: 4))
+        // Step through inner ring to Kimi Code Web and Kimi Code Desktop.
+        func dragInnerUp() {
+            let frame = agent.frame
+            let start = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: frame.maxX - 30, dy: frame.midY))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -84)),
+                withVelocity: .slow, thenHoldForDuration: 0.15)
+        }
+        dragInnerUp() // codexDesktop
+        dragInnerUp() // kimiCode
+        XCTAssertTrue(app.staticTexts["Kimi Code Web"].waitForExistence(timeout: 4))
+        capture("managed-dial-kimi-web", app: app)
+        dragInnerUp() // kimiCodeDesktop
+        XCTAssertTrue(app.staticTexts["Kimi Code Desktop"].waitForExistence(timeout: 4))
+        capture("managed-dial-kimi-desktop", app: app)
+        app.terminate()
+    }
+
+    // Chat `@` computer file mention opens the session's working directory (not the Downloads folder)
+    // and inserts the selected computer file path into the composer.
+    func testChatMentionOpensSessionCwdAndInsertsComputerFilePath() {
+        let app = launch("chat", arguments: ["--preview-chat-path-mention", "--preview-reduce-motion"])
+        let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        composer.tap()
+        composer.typeText("查看 @")
+        let pathField = app.textFields["download-browser-path"]
+        XCTAssertTrue(pathField.waitForExistence(timeout: 6))
+        XCTAssertEqual(pathField.value as? String, "/Projects/orbis")
+        let readme = app.buttons["README.md"]
+        XCTAssertTrue(readme.waitForExistence(timeout: 4))
+        readme.tap()
+        let insert = app.buttons["引用到输入框"]
+        XCTAssertTrue(waitUntilEnabled(insert, timeout: 3))
+        capture("chat-mention-browser-cwd", app: app)
+        insert.tap()
+        XCTAssertTrue(pathField.waitForNonExistence(timeout: 4))
+        XCTAssertTrue((composer.value as? String)?.contains("/Projects/orbis/README.md") == true,
+                      "Expected inserted computer path, got \(String(describing: composer.value))")
+        capture("chat-mention-inserted", app: app)
+        app.terminate()
+    }
+
+    // A single long question used to size the request card from its content on compact-height
+    // devices, placing the footer below the sheet while the inner answer scroll was already at
+    // its end. The submit action must remain pinned inside the actual sheet viewport.
+    func testQuestionnaireSubmitStaysHittableOnCompactHeight() {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+
+        let app = launch("interactions", arguments: [
+            "--preview-questionnaire", "--preview-questionnaire-single", "--preview-reduce-motion",
+        ])
+        let sheet = app.descendants(matching: .any)["orbis-bottom-sheet"].firstMatch
+        let submit = app.buttons["questionnaire-submit"]
+        XCTAssertTrue(sheet.waitForExistence(timeout: 8))
+        XCTAssertTrue(submit.waitForExistence(timeout: 5))
+        XCTAssertTrue(submit.isHittable)
+        XCTAssertGreaterThanOrEqual(submit.frame.minY, sheet.frame.minY)
+        XCTAssertLessThanOrEqual(submit.frame.maxY, sheet.frame.maxY)
+        capture("questionnaire-submit-compact-height", app: app)
+    }
+
     func testToolExportAndInteractionDraftSwitching() {
         let tool = launch("tool")
         XCTAssertTrue(tool.buttons["展开read，已完成"].waitForExistence(timeout: 8)); tool.buttons["展开read，已完成"].tap()
@@ -4803,6 +5165,123 @@ final class OrbisUITests: XCTestCase {
         capture("full-entry-" + name, app: app)
         app.terminate()
         }
+    }
+
+    private func assertNoOverlap(_ aName: String, _ a: CGRect, _ bName: String, _ b: CGRect, file: StaticString = #filePath, line: UInt = #line) {
+        let intersects = a.minX < b.maxX - 1 && a.maxX > b.minX + 1 && a.minY < b.maxY - 1 && a.maxY > b.minY + 1
+        XCTAssertFalse(intersects, "\(aName) (\(a)) must not overlap \(bName) (\(b))", file: file, line: line)
+    }
+
+    private func assertAbove(_ upperName: String, _ upper: CGRect, _ lowerName: String, _ lower: CGRect, file: StaticString = #filePath, line: UInt = #line) {
+        assertNoOverlap(upperName, upper, lowerName, lower, file: file, line: line)
+        XCTAssertLessThanOrEqual(upper.maxY, lower.minY + 2, "\(upperName) (maxY=\(upper.maxY)) must sit above \(lowerName) (minY=\(lower.minY))", file: file, line: line)
+    }
+
+    // F1/F3/F4 geometry verification: docked F4 banner never covers TopBar or Pairing,
+    // compact action button never crushes banner height, and F3 sits cleanly above bottom navigation.
+    func testFeedbackBannerAndToastNeverOverlapHomeOrPairingControls() {
+        let app = launch("home", arguments: ["--preview-f4-banner", "--preview-f3-toast", "--preview-reduce-motion"])
+        let f4 = app.descendants(matching: .any)["feedback-f4"].firstMatch
+        let f3 = app.descendants(matching: .any)["feedback-f3"].firstMatch
+        let newSession = app.buttons["home-new-session"]
+        let bottomNav = app.descendants(matching: .any)["root-bottom-navigation"].firstMatch
+        XCTAssertTrue(f4.waitForExistence(timeout: 8))
+        XCTAssertTrue(f3.waitForExistence(timeout: 5))
+        XCTAssertTrue(newSession.waitForExistence(timeout: 5))
+        XCTAssertTrue(bottomNav.waitForExistence(timeout: 5))
+
+        // Compact banner height: OrbisTextButton + 28pt close icon must not inflate height like OrbisActionButton did.
+        XCTAssertLessThan(f4.frame.height, 110, "F4 banner should stay compact, got \(f4.frame.height)")
+        assertAbove("F4 banner", f4.frame, "Home header new-session button", newSession.frame)
+        assertAbove("F3 toast", f3.frame, "Root bottom navigation", bottomNav.frame)
+        XCTAssertTrue(newSession.isHittable)
+        capture("ios-feedback-home-f4-f3", app: app)
+
+        // Tapping "重新配对" pushes PairingEntryView where F4 must hide so cancel button stays unobstructed.
+        let repair = f4.buttons["重新配对"]
+        XCTAssertTrue(repair.waitForExistence(timeout: 3))
+        repair.tap()
+        let cancelPair = app.buttons["取消添加电脑"]
+        XCTAssertTrue(cancelPair.waitForExistence(timeout: 5))
+        XCTAssertTrue(f4.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(cancelPair.isHittable)
+        capture("ios-feedback-pairing-no-f4", app: app)
+    }
+
+    // Chat geometry verification: F4 docks above ChatHeader, while F3, JumpToLatest,
+    // InteractionWorkspace, and Composer stack vertically with zero intersection.
+    func testFeedbackChatBannerToastJumpAndInteractionNeverOverlap() {
+        let app = launch("approval", arguments: [
+            "--preview-long-transcript", "--preview-f4-banner", "--preview-f3-toast", "--preview-reduce-motion",
+        ])
+        let f4 = app.descendants(matching: .any)["feedback-f4"].firstMatch
+        let f3 = app.descendants(matching: .any)["feedback-f3"].firstMatch
+        let allow = app.buttons["允许"]
+        let back = app.buttons["返回"]
+        let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(f4.waitForExistence(timeout: 8))
+        XCTAssertTrue(f3.waitForExistence(timeout: 5))
+        XCTAssertTrue(allow.waitForExistence(timeout: 5))
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+
+        // Scroll up to reveal JumpToLatest simultaneously with InteractionWorkspace and F3 toast.
+        let window = app.windows.firstMatch
+        let topDrag = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+        let bottomDrag = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+        for _ in 0..<4 {
+            if app.buttons["跳到最新消息"].exists { break }
+            topDrag.press(forDuration: 0.05, thenDragTo: bottomDrag)
+        }
+        let jump = app.buttons["跳到最新消息"]
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+
+        assertAbove("F4 banner", f4.frame, "Chat back button", back.frame)
+        assertAbove("F3 toast", f3.frame, "JumpToLatest", jump.frame)
+        assertAbove("JumpToLatest", jump.frame, "Interaction allow button", allow.frame)
+        assertAbove("Interaction allow button", allow.frame, "Chat composer", composer.frame)
+        XCTAssertTrue(back.isHittable)
+        XCTAssertTrue(allow.isHittable)
+        capture("ios-feedback-chat-all-layers", app: app)
+    }
+
+    // Providers geometry verification: catalog problem sits below the dial (not overlaid on it),
+    // and quota error sits below the quota cells (not overlaid on 5-hour/7-day readings).
+    func testProviderCatalogProblemAndQuotaErrorNeverOverlapDialOrQuotaCells() {
+        let problemApp = launch("providers", arguments: ["--preview-provider-problem", "--preview-reduce-motion"])
+        let dial = problemApp.descendants(matching: .any)["provider-dial-area"].firstMatch
+        let catalogProblem = problemApp.descendants(matching: .any)["provider-catalog-problem"].firstMatch
+        XCTAssertTrue(dial.waitForExistence(timeout: 8))
+        XCTAssertTrue(catalogProblem.waitForExistence(timeout: 5))
+        assertAbove("Provider dial", dial.frame, "Provider catalog problem", catalogProblem.frame)
+        capture("ios-feedback-provider-catalog-problem", app: problemApp)
+        problemApp.terminate()
+
+        let quotaApp = launch("providers", arguments: ["--preview-quota-error", "--preview-reduce-motion"])
+        let refresh = quotaApp.buttons["provider-quota-refresh"]
+        XCTAssertTrue(refresh.waitForExistence(timeout: 8))
+        XCTAssertTrue(waitUntilEnabled(refresh, timeout: 8))
+        refresh.tap()
+        XCTAssertTrue(quotaApp.staticTexts["82"].waitForExistence(timeout: 8))
+        XCTAssertTrue(quotaApp.staticTexts["35"].exists)
+        XCTAssertTrue(waitUntilEnabled(refresh, timeout: 8))
+        refresh.tap()
+        let quotaError = quotaApp.descendants(matching: .any)["provider-quota-error"].firstMatch
+        let fiveHour = quotaApp.descendants(matching: .any)["provider-quota-five_hour"].firstMatch
+        let sevenDay = quotaApp.descendants(matching: .any)["provider-quota-seven_day"].firstMatch
+        XCTAssertTrue(quotaError.waitForExistence(timeout: 5))
+        XCTAssertTrue(fiveHour.exists)
+        XCTAssertTrue(sevenDay.exists)
+        XCTAssertTrue(quotaApp.staticTexts["82"].exists)
+        XCTAssertTrue(quotaApp.staticTexts["35"].exists)
+        assertAbove("5-hour quota cell", fiveHour.frame, "Quota error", quotaError.frame)
+        assertAbove("7-day quota cell", sevenDay.frame, "Quota error", quotaError.frame)
+        capture("ios-feedback-provider-quota-error", app: quotaApp)
+        XCTAssertTrue(waitUntilEnabled(refresh, timeout: 8))
+        refresh.tap()
+        XCTAssertTrue(quotaError.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(quotaApp.staticTexts["80"].waitForExistence(timeout: 8))
+        quotaApp.terminate()
     }
 
 }

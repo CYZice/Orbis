@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -50,6 +51,7 @@ internal val CONNECTION_OWNED_REPLIES = setOf(
     "session.catalog.capabilities", "session.catalog.page",
     "session.history.capabilities", "session.history.interest.result",
     "agent.menu.options.page",
+    "host.resources.snapshot", "host.resources.result",
 )
 
 @Serializable
@@ -64,7 +66,7 @@ data class RuntimeModelInfo(
 }
 
 /**
- * Host 到 Codex 桌面版 app-server 的接入状态（ADR-0022）。
+ * Host 到 Codex Desktop app-server 的接入状态（ADR-0022）。
  *
  * 它只描述那条 proxy 连接：`attached` 时桌面会话才会出现在目录里，其余分档只是
  * 那条后端不可用，终端 Codex 不受影响。[reason] 由 Host 给出，含可照做的下一步。
@@ -109,6 +111,7 @@ data class RuntimeSummary(
     val contextUsage: RuntimeContextUsage? = null,
     val permissions: RuntimePermissions? = null,
     val permissionManagement: RuntimePermissionManagement? = null,
+    val steerSupported: Boolean? = null,
     /** Host 模型的会话身份；不从 runtime 路由前缀推断。 */
     val agentKind: String? = null,
     /** 镜像可用性供界面区分最后已知值与当前已确认事实。 */
@@ -116,7 +119,9 @@ data class RuntimeSummary(
     /** Host execution activity; does not change the phase used by send/stop logic. */
     val compactionPhase: String? = null,
     val backgroundTasks: BackgroundTaskInventory? = null,
+    val codexCatalogId: String? = null,
 ) {
+    val directorySessionId: String? get() = codexCatalogId ?: sessionId
     val presentationStatus: String
         get() = when {
             compactionPhase == "running" && status in setOf("idle", "running") -> "compacting"
@@ -139,8 +144,8 @@ data class RuntimeSummary(
             if (presentationStatus == "background_commands") return L10n.tr("空闲 · {0}", summary)
             return summary
         }
-    fun allowsRemoteClose(commands: List<RuntimeSlashCommand>): Boolean =
-        (backgroundTasks?.takeIf { it.visible }?.allowsQuit != false) && commands.any { it.name == "quit" && it.argument?.required != true }
+    fun allowsRemoteClose(commands: List<RuntimeSlashCommand>, negotiated: Boolean = false): Boolean =
+        (negotiated || backgroundTasks?.takeIf { it.visible }?.allowsQuit != false) && remoteCloseCommand(commands, negotiated) != null
 
     /**
      * 这条 Runtime 是不是 Codex 会话。codex 的对外 runtimeId 形如 `codex:<threadId>`
@@ -230,7 +235,7 @@ data class BackgroundTaskInventory(val availability: String, val items: List<Bac
 }
 
 internal fun RemoteState.canCloseRuntime(id: String): Boolean =
-    runtimes[id]?.allowsRemoteClose(capabilities[id]?.commands.orEmpty()) == true
+    runtimes[id]?.allowsRemoteClose(capabilities[id]?.commands.orEmpty(), runtimeCloseNegotiated) == true
 
 @Serializable
 data class RemoteArtifact(
@@ -259,6 +264,7 @@ data class RemoteContent(
     val file: MessageFileReference? = null,
     val sourcePath: String? = null,
     val imageUrl: String? = null,
+    val purpose: String? = null,
 )
 
 @Serializable
@@ -381,6 +387,7 @@ data class RuntimeSlashCommand(
     val description: String? = null,
     val source: String,
     val argument: RuntimeSlashCommandArgument? = null,
+    val closeGeneration: String? = null,
 )
 
 @Serializable
@@ -515,6 +522,7 @@ data class SessionBrowseState(
     val entries: List<SessionBrowseEntry> = emptyList(),
     val isLoading: Boolean = true,
     val error: String? = null,
+    val forDownload: Boolean = false,
 )
 
 @Serializable
@@ -540,8 +548,16 @@ data class NativeCodexProject(
     val recencyAt: Long? = null,
     val projectId: String? = null,
 )
+data class AgentEnablementRow(val kind: String, val label: String, val enabled: Boolean)
 
 data class RemoteState(
+    val runtimeCloseNegotiated: Boolean = false,
+    internal val homeCloseImpacts: Map<String, RuntimeCloseImpact>? = null,
+    val agentEnablementAvailable: Boolean = false,
+    val agentEnablementRows: List<AgentEnablementRow> = emptyList(),
+    val agentEnablementRevision: Long? = null,
+    val agentDial: AgentDialSync = AgentDialSync(),
+    val agentExtensions: AgentExtensionsSync = AgentExtensionsSync(),
     val notificationEpoch: String? = null,
     val notificationProjections: Map<String, NoticeProjection> = emptyMap(),
     val notificationReceipts: Map<String, Long> = emptyMap(),
@@ -603,10 +619,13 @@ data class RemoteState(
     val configFailures: Map<String, SessionConfigFailure> = emptyMap(),
     /** ADR-0049 §6.8：正在启动的会话（立即进入的聊天页用它的占位身份）。 */
     val launching: LaunchState? = null,
+    val backgroundLaunches: Map<String, LaunchState> = emptyMap(),
+    /** Cold recovery may restore a launch page only before the user chooses where to go. */
+    val allowAutomaticLaunchSelection: Boolean = true,
     /** 启动期间消息的占位 Session → 确认后的 Session。 */
     val launchSessions: Map<String, String> = emptyMap(),
     /** 启动成功后要迁移的草稿：(占位 Runtime, 真实 Runtime)，由 [HostConnection] 写入草稿存储后清除。 */
-    val launchDraftMove: Pair<RuntimeSummary, RuntimeSummary>? = null,
+    val launchDraftMoves: List<Pair<RuntimeSummary, RuntimeSummary>> = emptyList(),
     val capabilities: Map<String, RuntimeCapabilities> = emptyMap(),
     /**
      * 这台电脑支持的 agent 种类（[device.ready] 的 `agents`）。
@@ -619,12 +638,19 @@ data class RemoteState(
     val launchableAgents: Set<String>? = null,
     val sessionConfigurationSupported: Boolean = false,
     val kimiCodeSupported: Boolean = false,
+    val kimiCodeDesktopSupported: Boolean = false,
+    val openClawNegotiated: Boolean = false,
+    val agyNegotiated: Boolean = false,
+    val prefersAutoSessionSpawn: Boolean = false,
     val sessionConfiguration: SessionConfigurationState = SessionConfigurationState(),
     /**
-     * Codex 桌面版 app-server 的接入状态；null = 未知或这台电脑没跑这条后端。
+     * Codex Desktop app-server 的接入状态；null = 未知或这台电脑没跑这条后端。
      * 它比 [launchableAgents] 多回答一个问题：桌面版装了但没打开、还是打开了却接入失败。
      */
     val codexDesktop: CodexDesktopAttach? = null,
+    val unifiedCodexHistory: Boolean = false,
+    val openCodeAvailability: OpenCodeAvailability? = null,
+    val openClawBackendAdvice: String? = null,
     /** Native backend modelProvider keys, keyed by agentKind; never Host-managed profile ids. */
     val currentProviders: Map<String, String> = emptyMap(),
     val providerCatalogs: Map<String, List<AgentProvider>> = emptyMap(),
@@ -688,6 +714,7 @@ data class RemoteState(
     val sessionListRequests: Set<String> = emptySet(),
     /** 新建会话 / 下载共用的电脑文件浏览：null 表示选择器已关闭。 */
     val sessionBrowse: SessionBrowseState? = null,
+    val lastDownloadBrowserPath: String? = null,
     /** 进行中的 session.activate 请求（L1 resume / L2 new 共用）。 */
     val sessionActivateRequests: Set<String> = emptySet(),
     /** Only explicit resume requests may navigate when their acknowledged Session comes online. */
@@ -701,10 +728,6 @@ data class RemoteState(
     /** 当前生效的传输路径（device.path 宣布，spec §14 B4）：lan / relay。 */
     val path: String? = null,
     val pathRttMs: Long? = null,
-    /** 实际 Relay 承载；与保存的 ws/quic/auto 偏好分开。LAN 使用独立 WebSocket。 */
-    val relayTransportKind: RelayTransportKind? = null,
-    /** 当前 Host 保存的 Relay 选择策略；不代表已经连接的实际承载。 */
-    val relayTransportMode: RelayTransportMode = RelayTransportMode.AUTO,
     /**
      * 端到端加密通道是否已建立（spec §5 的 HS1/HS2/HS3 走完）。
      *
@@ -713,6 +736,11 @@ data class RemoteState(
      * 进程激活要求 data 通道可用，判定依据必须是这个字段，而不是 connection。
      */
     val e2eReady: Boolean = false,
+    val supportsHostResources: Boolean = false,
+    val hostResourceSnapshot: HostResourceSnapshotUi? = null,
+    val hostResourcesLoading: Boolean = false,
+    val hostResourceActionBusy: Boolean = false,
+    val hostResourceError: String? = null,
     val feedback: FeedbackState = FeedbackState(),
     val pairingFailure: String? = null,
     val agentProjectionFailure: String? = null,
@@ -725,6 +753,91 @@ data class RemoteState(
     val errorNeedsAction: Boolean get() = feedback.banner != null
     /** Read-only history observation compatibility; there is no second mutable registry. */
     val historyReads: Map<String, SessionReadOperation> get() = sessionReads
+}
+
+/** In-memory graphs follow the Host's canonical directory identity when one is known.
+ * Runtime/session IDs remain the wire routing identity and are never rewritten. */
+internal fun RemoteState.sessionGraphKey(runtimeId: String?, sessionId: String): String =
+    runtimeId?.let(runtimes::get)?.takeIf { it.sessionId == sessionId }?.directorySessionId ?: sessionId
+
+internal fun RemoteState.sessionGraphForRuntime(runtimeId: String): SessionGraph? = runtimes[runtimeId]?.let { runtime ->
+    if (runtime.codexCatalogId != null) sessionGraphs[runtime.codexCatalogId]
+    else runtime.sessionId?.let(sessionGraphs::get)
+}
+
+/** Resolve the original launch path for a pending send; never pick an arbitrary Runtime with the same native ID. */
+internal fun RemoteState.runtimeForLaunch(launch: LaunchState, sessionId: String): RuntimeSummary? {
+    if (launch.endingWait) return null
+    val targetKind = launch.codexLaunchMode?.let(::codexModeKind) ?: launch.target["agentKind"]
+    val candidates = runtimes.values.filter { runtime -> runtime.sessionId == sessionId &&
+        (launch.resumed?.takeIf(::isCodexCatalogId)?.let { runtime.codexCatalogId == it } ?: true) &&
+        (if (launch.codexLaunchMode != null) runtime.agentKind == targetKind
+            else targetKind == null || runtime.agentKind == null || runtime.agentKind == targetKind)
+    }
+    return candidates.singleOrNull()
+}
+
+internal fun RemoteState.runtimeForLaunch(provisionalId: String, sessionId: String): RuntimeSummary? {
+    val launch = trackedLaunches.singleOrNull { it.placeholder == provisionalId || it.resumed == provisionalId } ?: return null
+    if (launch.sessionId != sessionId) return null
+    return runtimeForLaunch(launch, sessionId)
+}
+
+internal fun RemoteState.bindLaunchPendingSends(launch: LaunchState, runtime: RuntimeSummary): RemoteState {
+    val sessionId = runtime.sessionId ?: return this
+    if (launch.sessionId != sessionId || runtimeForLaunch(launch, sessionId)?.runtimeId != runtime.runtimeId) return this
+    val sourceSessionId = launch.resumed ?: launch.placeholder
+    val sourceSessionIds = setOf(sourceSessionId, sessionId)
+    val nextLaunchSessions = launchSessions + (launch.placeholder to sessionId) + (sourceSessionId to sessionId)
+    val next = pendingSends.mapValues { (_, send) ->
+        if (send.runtimeId == launch.placeholder && send.sessionId in sourceSessionIds) {
+            send.copy(runtimeId = runtime.runtimeId, sessionId = sessionId)
+        } else send
+    }
+    val directorySession = runtime.directorySessionId ?: sessionId
+    val nextLedger = ledger.operations.filter { operation ->
+        val send = operation.payload as? LedgerPayload.Send
+        send != null && send.runtimeId == launch.placeholder && send.sessionId in sourceSessionIds &&
+            next[send.messageId] != pendingSends[send.messageId]
+    }.fold(ledger) { current, operation ->
+        val send = operation.payload as LedgerPayload.Send
+        current.rebindWaiting(operation, send.copy(runtimeId = runtime.runtimeId, sessionId = sessionId),
+            OperationKinds.sendGroup(directorySession))
+    }
+    return if (next == pendingSends && nextLaunchSessions == launchSessions && nextLedger == ledger) this
+    else copy(pendingSends = next, launchSessions = nextLaunchSessions, ledger = nextLedger)
+}
+
+/** Record the Host-confirmed wire Session before its Runtime appears; ownership remains provisional. */
+internal fun RemoteState.bindLaunchSession(launch: LaunchState, sessionId: String): RemoteState {
+    val sourceSessionId = launch.resumed ?: launch.placeholder
+    val sourceSessionIds = setOf(sourceSessionId, sessionId)
+    val nextLaunchSessions = launchSessions + (launch.placeholder to sessionId) + (sourceSessionId to sessionId)
+    val next = pendingSends.mapValues { (_, send) ->
+        if (send.runtimeId == launch.placeholder && send.sessionId in sourceSessionIds) send.copy(sessionId = sessionId) else send
+    }
+    val nextLedger = ledger.operations.filter { operation ->
+        val send = operation.payload as? LedgerPayload.Send
+        send != null && send.runtimeId == launch.placeholder && send.sessionId in sourceSessionIds &&
+            next[send.messageId] != pendingSends[send.messageId]
+    }.fold(ledger) { current, operation ->
+        val send = operation.payload as LedgerPayload.Send
+        current.rebindWaiting(operation, send.copy(sessionId = sessionId), operation.group)
+    }
+    return if (next == pendingSends && nextLaunchSessions == launchSessions && nextLedger == ledger) this
+    else copy(pendingSends = next, launchSessions = nextLaunchSessions, ledger = nextLedger)
+}
+
+/** Resolve a directory or legacy session selector without guessing across duplicate native IDs. */
+internal fun RemoteState.sessionGraphForSession(sessionId: String): SessionGraph? {
+    val matching = runtimes.values.filter { it.sessionId == sessionId }
+    if (matching.size == 1) {
+        val runtime = matching.single()
+        return if (runtime.codexCatalogId != null) sessionGraphs[runtime.codexCatalogId]
+            else runtime.sessionId?.let(sessionGraphs::get)
+    }
+    if (matching.size > 1) return null
+    return sessionGraphs[sessionId]
 }
 
 data class PendingSessionSync(
@@ -787,7 +900,12 @@ internal fun RuntimeSummary.carryingComposerStatus(previous: RuntimeSummary?): R
     return copy(
         name = sameSession?.takeIf { it.domainAvailability["identity"] == "ready" }?.name ?: name,
         cwd = sameSession?.takeIf { it.domainAvailability["identity"] == "ready" }?.cwd ?: cwd,
-        sessionName = if (sameSession?.domainAvailability?.get("identity") == "ready") sameSession.sessionName else sessionName,
+        sessionName = when {
+            sessionName == "" -> ""
+            sessionName?.trim()?.isNotEmpty() == true -> sessionName.trim()
+            sameSession?.domainAvailability?.get("identity") == "ready" -> sameSession.sessionName
+            else -> sessionName
+        },
         status = sameSession?.status ?: "unknown",
         compactionPhase = sameSession?.compactionPhase,
         backgroundTasks = sameSession?.backgroundTasks,
@@ -800,9 +918,17 @@ internal fun RuntimeSummary.carryingComposerStatus(previous: RuntimeSummary?): R
         contextUsage = sameSession?.contextUsage,
         permissions = null,
         permissionManagement = sameSession?.permissionManagement,
-        agentKind = sameSession?.agentKind,
+        steerSupported = steerSupported ?: sameSession?.steerSupported,
+        // This reserved Host route establishes OpenClaw identity before the model read.
+        agentKind = sameSession?.agentKind ?: agentKind.takeIf { it == "openclaw" && runtimeId.startsWith("openclaw:") || it == AGY_KIND && runtimeId.startsWith("$AGY_KIND:") },
         domainAvailability = sameSession?.domainAvailability.orEmpty(),
     )
+}
+
+/** The authenticated directory supplies launch-route identity, not composer business state. */
+private fun RuntimeSummary.withDirectoryRoute(previous: RuntimeSummary?): RuntimeSummary {
+    val sameRoute = previous?.takeIf { it.sessionId == sessionId && it.codexCatalogId == codexCatalogId }
+    return carryingComposerStatus(sameRoute).copy(agentKind = agentKind ?: sameRoute?.agentKind)
 }
 
 /** Any Runtime on this computer is waiting for an answer (shown on the computer switcher). */
@@ -819,12 +945,19 @@ internal fun mergeSessionCatalogEntry(
     existing: SessionCatalogEntry?,
     incoming: SessionCatalogEntry,
 ): SessionCatalogEntry {
-    // The Host may replace its own metadata, but cannot supply the phone's frozen label.
+    // Client-local title cache never comes from remote payloads.
     if (existing == null) return incoming.copy(cachedDisplayName = null)
+    val mergedName = when {
+        incoming.name == "" -> ""
+        incoming.name?.trim()?.isNotEmpty() == true -> incoming.name.trim()
+        else -> existing.name
+    }
+    val mergedFirstMessage = incoming.firstMessage?.takeIf(String::isNotBlank) ?: existing.firstMessage
+    val clearedNative = incoming.name == "" && existing.name != ""
     return existing.copy(
-        name = incoming.name ?: existing.name,
+        name = mergedName,
         cwd = incoming.cwd.ifBlank { existing.cwd },
-        firstMessage = incoming.firstMessage ?: existing.firstMessage,
+        firstMessage = mergedFirstMessage,
         createdAt = if (incoming.createdAt > 0) incoming.createdAt else existing.createdAt,
         modifiedAt = maxOf(existing.modifiedAt, incoming.modifiedAt),
         recencyAt = listOfNotNull(existing.recencyAt, incoming.recencyAt).maxOrNull(),
@@ -836,6 +969,8 @@ internal fun mergeSessionCatalogEntry(
         modelProvider = incoming.modelProvider?.takeIf(String::isNotBlank) ?: existing.modelProvider,
         codexProject = if (incoming.codexSection != null) null else incoming.codexProject ?: existing.codexProject,
         codexSection = if (incoming.codexProject != null) null else incoming.codexSection ?: existing.codexSection,
+        cachedDisplayName = if (clearedNative) mergedFirstMessage?.let(::sessionMessagePreview) else existing.cachedDisplayName,
+        codexLaunchModes = incoming.codexLaunchModes ?: existing.codexLaunchModes,
     )
 }
 
@@ -876,15 +1011,16 @@ private fun reduceSessionArchiveChanged(state: RemoteState, message: JsonObject)
 private fun reduceSessionBrowseResult(state: RemoteState, message: JsonObject): RemoteState {
     val requestId = message["requestId"]?.jsonPrimitive?.contentOrNull
     val browse = state.sessionBrowse ?: return state
-    if (requestId != browse.requestId) return state
-    val path = message["path"]?.jsonPrimitive?.contentOrNull
+    if (requestId != browse.requestId || !browse.isLoading) return state
+    val path = (message["path"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return state
     val parent = message["parent"]?.jsonPrimitive?.contentOrNull
     val entries = runCatching {
         message["entries"]?.let { sessionMessageJson.decodeFromJsonElement<List<SessionBrowseEntry>>(it) }
-    }.getOrNull() ?: emptyList()
+    }.getOrNull() ?: return state
     return state.copy(
+        lastDownloadBrowserPath = if (browse.forDownload) path else state.lastDownloadBrowserPath,
         sessionBrowse = browse.copy(
-            path = path ?: "",
+            path = path,
             parent = parent,
             entries = entries.sortedWith(
                 compareByDescending<SessionBrowseEntry> { it.isDir }
@@ -898,33 +1034,27 @@ private fun reduceSessionBrowseResult(state: RemoteState, message: JsonObject): 
 }
 
 /** session.activated（spec §8）：只证明进程已拉起；会话真正上线由 runtime.online 对账。 */
-internal fun reduceSessionActivated(state: RemoteState, message: JsonObject): RemoteState {
+internal fun reduceSessionActivated(state: RemoteState, message: JsonObject, confirmedConfiguration: Boolean = false): RemoteState {
     val requestId = message["requestId"]?.jsonPrimitive?.contentOrNull
-    // ADR-0049 §6.8：启动中的会话即使已转为未确认，迟到的同一 requestId 仍可结算。
-    val launch = state.launching?.takeIf { it.requestId == requestId }
-    if (launch != null && requestId !in state.sessionActivateRequests) {
-        val acknowledged = message["sessionId"]?.jsonPrimitive?.contentOrNull ?: return state
-        return state.launchActivated(launch.requestId, acknowledged, System.currentTimeMillis())
-    }
-    if (requestId != null && requestId !in state.sessionActivateRequests) return state
-    val agentKind = message["agentKind"]?.jsonPrimitive?.contentOrNull ?: return state
-    val target = requestId?.let(state.sessionActivateTargets::get)
+    val launch = requestId?.let(state::launch)
+    if (launch?.endingWait == true || launch?.configured == true && !confirmedConfiguration) return state
+    val requested = launch?.resumed ?: requestId?.let(state.sessionActivateTargets::get)
+    if (isCodexCatalogId(requested) && (message["codexCatalogId"] as? JsonPrimitive)?.contentOrNull != requested) return state
     val acknowledged = message["sessionId"]?.jsonPrimitive?.contentOrNull
-    return state.copy(
+    if (launch == null && requestId != null && requestId !in state.sessionActivateRequests) return state
+    val agentKind = message["agentKind"]?.jsonPrimitive?.contentOrNull ?: return state
+    val visible = launch == null || state.launchPage?.requestId == launch.requestId && launch.following
+    val target = requestId?.let(state.sessionActivateTargets::get)
+    val next = state.copy(
         sessionActivateRequests = requestId?.let { state.sessionActivateRequests - it } ?: state.sessionActivateRequests,
         sessionActivateTargets = requestId?.let { state.sessionActivateTargets - it } ?: state.sessionActivateTargets,
-        // 用户已离开启动页时不再把他带回这个会话。
-        activatedSessionToOpen = target?.takeIf { it == acknowledged && launch?.following != false } ?: state.activatedSessionToOpen,
-        sessionActivation = SessionActivationInfo(
-            requestId = requestId ?: "",
-            agentKind = agentKind,
-            sessionId = message["sessionId"]?.jsonPrimitive?.contentOrNull,
-            spawnMode = message["spawnMode"]?.jsonPrimitive?.contentOrNull ?: "tui",
-        ),
-    ).let { next ->
-        val acknowledged = message["sessionId"]?.jsonPrimitive?.contentOrNull
-        if (launch != null && acknowledged != null) next.launchActivated(launch.requestId, acknowledged, System.currentTimeMillis()) else next
-    }
+        // A tracked launch selects only through exact Runtime evidence. The legacy
+        // raw-ID navigation path is only for activation requests without a launch page.
+        activatedSessionToOpen = target?.takeIf { launch == null && it == acknowledged } ?: state.activatedSessionToOpen,
+        sessionActivation = if (visible) SessionActivationInfo(requestId ?: "", agentKind, acknowledged,
+            message["spawnMode"]?.jsonPrimitive?.contentOrNull ?: "tui") else state.sessionActivation,
+    )
+    return if (launch != null && acknowledged != null) next.launchActivated(launch.requestId, acknowledged, System.currentTimeMillis()) else next
 }
 
 /** A resume acknowledgement and runtime.online may arrive in either order. */
@@ -1128,9 +1258,11 @@ private fun RemoteState.isKnownBranchChange(
     sessionId: String?,
     previousLeafId: String?,
     nextLeafId: String?,
+    runtimeId: String? = null,
 ): Boolean {
     if (sessionId == null) return false
-    return (sessionGraphs[sessionId] ?: SessionGraph(sessionId)).isKnownBranchChange(previousLeafId, nextLeafId)
+    val graph = sessionGraphs[sessionGraphKey(runtimeId, sessionId)] ?: SessionGraph(sessionId)
+    return graph.isKnownBranchChange(previousLeafId, nextLeafId)
 }
 
 private fun SessionGraph.isKnownBranchChange(previousLeafId: String?, nextLeafId: String?): Boolean {
@@ -1240,26 +1372,25 @@ private fun RuntimeSummary.isSyncPending(
     graphs: Map<String, SessionGraph>,
 ): Boolean = sessionGraphSync &&
     runtimeId == selectedRuntimeId && sessionId != null && sessionLeafId != null &&
-    (graphs[sessionId]?.hasCompleteEntryChain(sessionLeafId) != true)
+    (graphs[directorySessionId ?: sessionId]?.hasCompleteEntryChain(sessionLeafId) != true)
 
 private fun previousViewNeedsRefresh(state: RemoteState, runtime: RuntimeSummary): Boolean =
     state.runtimeSessionViews[runtime.runtimeId]?.let { view ->
         view.sessionId != runtime.sessionId || view.leafId != runtime.sessionLeafId
     } ?: true
 
-internal fun RuntimeSummary.catalogEntry(): SessionCatalogEntry? = sessionId?.let { id ->
+internal fun RuntimeSummary.catalogEntry(): SessionCatalogEntry? = directorySessionId?.let { id ->
     SessionCatalogEntry(
         sessionId = id,
-        // Empty means the current runtime is explicitly unnamed, so a cleared title
-        // must not be resurrected by the catalog's missing-field merge fallback.
-        name = sessionName?.trim().orEmpty(),
+        // Missing is unknown; empty is the local catalog's explicit-clear marker.
+        name = sessionName?.trim()?.let { if (it.isEmpty()) "" else it },
         cwd = cwd,
         hostname = hostname,
         modifiedAt = 0,
         messageCount = 0,
         // 在线进程合入目录时也要带 agentKind（codex 是固定虚拟 runtimeId，Pi 是 UUID），
         // 否则侧栏在 session.list 刷新前无法给在线 codex 会话画角标。
-        agentKind = agentKind,
+        agentKind = if (codexCatalogId != null) "codex" else agentKind,
     )
 }
 
@@ -1343,8 +1474,13 @@ internal fun RemoteState.sessionHost(language: AppLanguage): SessionHost? {
 internal val RemoteState.canOperateSessions: Boolean
     get() = !hostId.isNullOrBlank() && connection == RelayConnection.ONLINE && e2eReady
 
+/** Null means no policy has been received (including legacy Hosts); an empty set is authoritative. */
+internal fun RemoteState.enabledAgentKinds(): Set<String>? = agentEnablementRevision?.let {
+    agentEnablementRows.filter { row -> row.enabled }.mapTo(mutableSetOf()) { row -> row.kind }
+}
+
 internal fun RemoteState.canCreateSessionOn(expectedHostId: String?): Boolean =
-    canOperateSessions && expectedHostId == hostId && sessionActivateRequests.isEmpty()
+    canOperateSessions && expectedHostId == hostId
 
 /**
  * Builds the sidebar tree (`host -> directory -> session`). Online runtimes and offline catalog
@@ -1369,13 +1505,15 @@ internal fun cachedHistoryRows(
 ): List<CachedSessionRow> {
     if (host == null) return emptyList()
     // ADR-0049 §6.4：未结算的归档叠加在目录上，卡片立即出现在目标列表。
-    val catalog = state.sessionsWithLedger().let { rows ->
-        if (state.kimiCodeSupported) rows else rows.filterValues { !isKimiCode(it.agentKind, it.sessionId) }
+    val catalog = state.sessionsWithLedger().filterValues { row ->
+        (state.supportsKimiCode(row.agentKind, row.sessionId)) &&
+            (row.agentKind !in setOf("codex", "codexDesktop") && !isCodexCatalogId(row.sessionId) ||
+                isCodexCatalogId(row.sessionId) == state.unifiedCodexHistory)
     }
     val runtimesBySession = state.runtimes.values
-        .filter { it.sessionId != null }
+        .filter { it.directorySessionId != null }
         .sortedBy { title(it.sessionId, it) }
-        .groupBy { it.sessionId.orEmpty() }
+        .groupBy { it.directorySessionId.orEmpty() }
     val rows = linkedMapOf<String, CachedSessionRow>()
     for ((sessionId, runtimes) in runtimesBySession) {
         val runtime = runtimes.firstOrNull() ?: continue
@@ -1846,6 +1984,8 @@ internal fun RemoteState.markReconnecting(): RemoteState {
         connection = RelayConnection.RECONNECTING,
         homeDirectoryReceived = false,
         kimiCodeSupported = false,
+        kimiCodeDesktopSupported = false,
+        prefersAutoSessionSpawn = false,
         toolInventories = emptyMap(), pendingToolConversations = emptyMap(),
         turnChanges = turnChanges.mapValues { (_, value) -> value.copy(request = null, queriedEntries = emptySet(), queriedTurns = emptySet(), manifests = value.manifests.mapValues { (_, manifest) -> manifest.copy(requestId = null) }) },
         changeViewer = null,
@@ -1853,6 +1993,12 @@ internal fun RemoteState.markReconnecting(): RemoteState {
         currentProviders = emptyMap(),
         // 断开即没有加密通道：这条信息比 connection 更贴近「能不能干活」。
         e2eReady = false,
+        openClawBackendAdvice = null,
+        runtimeCloseNegotiated = false,
+        sessionBrowse = sessionBrowse?.takeUnless { it.forDownload && it.isLoading },
+        agentEnablementAvailable = false, agentEnablementRevision = null, agentEnablementRows = emptyList(),
+        agentDial = agentDial.disconnected(),
+        agentExtensions = agentExtensions.disconnected(),
         conversations = conversations.mapValues { (_, conversation) ->
             conversation.withoutActiveTurn().copy(
                 interactions = conversation.interactions.mapValues { (_, interaction) ->
@@ -2087,7 +2233,12 @@ class RelayReducer(
                 }
                 val runtimes = message["runtimes"]?.let {
                     json.decodeFromJsonElement<List<RuntimeSummary>>(it)
-                }.orEmpty().map { it.withKimiIdentity() }.associateBy(RuntimeSummary::runtimeId)
+                }.orEmpty().map { it.withNamespacedAgentKind().withKimiIdentity() }.associateBy(RuntimeSummary::runtimeId)
+                val managedAgentView = readyAdmitsAgentEnablement(message)
+                val openClawNegotiated = readyAdmitsOpenClaw(message)
+                val agyNegotiated = readyAdmitsAgy(message)
+                val unifiedCodexHistory = readyAdmitsCodexHistory(message)
+                val projectionChanged = state.agyNegotiated != agyNegotiated || state.openClawNegotiated != openClawNegotiated || state.unifiedCodexHistory != unifiedCodexHistory
                 // 「这台电脑支持哪些 agent」只有 Host 说得准。中继那条种子 device.ready 发的是
                 // 显式 `null`（它不知道装没装 codex）；任何一种"不知道"都保持原判（未知 = 不限制）。
                 val supportedAgents = message["agents"]
@@ -2105,13 +2256,15 @@ class RelayReducer(
                     ?.takeIf { it !is JsonNull }
                     ?.let { element -> json.decodeFromJsonElement<CodexDesktopAttach>(element) }
                 val kimiCodeSupported = hasNegotiatedKimiCode(message)
+                val kimiCodeDesktopSupported = hasNegotiatedKimiCodeDesktop(message)
                 val sessionChanged = runtimes.keys.associateWith { runtimeId ->
                     val previousRuntime = state.runtimes[runtimeId]
                     val hasPrevious = previousRuntime != null ||
                         state.knownRuntimeSessions.containsKey(runtimeId)
                     val previousSessionId = previousRuntime?.sessionId
                         ?: state.knownRuntimeSessions[runtimeId]
-                    !hasPrevious || previousSessionId != runtimes[runtimeId]?.sessionId
+                    !hasPrevious || previousSessionId != runtimes[runtimeId]?.sessionId ||
+                        previousRuntime?.codexCatalogId != runtimes[runtimeId]?.codexCatalogId
                 }
                 val branchChanged = runtimes.keys.associateWith { runtimeId ->
                     if (sessionChanged[runtimeId] == true || state.conversations[runtimeId]?.sourceEpoch != null) false else {
@@ -2122,6 +2275,7 @@ class RelayReducer(
                             sessionId = runtime?.sessionId,
                             previousLeafId = previousLeaf,
                             nextLeafId = runtime?.sessionLeafId,
+                            runtimeId = runtime?.runtimeId,
                         )
                     }
                 }
@@ -2179,22 +2333,33 @@ class RelayReducer(
                     homeDirectoryReceived = true,
                     sessionConfigurationSupported = message["sessionConfiguration"]?.jsonPrimitive?.intOrNull == 1,
                     kimiCodeSupported = kimiCodeSupported,
+                    kimiCodeDesktopSupported = kimiCodeDesktopSupported,
+                    openClawNegotiated = openClawNegotiated,
+                    agyNegotiated = agyNegotiated,
+                    unifiedCodexHistory = unifiedCodexHistory,
+                    runtimeCloseNegotiated = readyAdmitsRuntimeClose(message),
+                    prefersAutoSessionSpawn = (message["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive("session.spawn.auto")) == true,
                     sessions = sessions,
-                    runtimes = runtimes.mapValues { (id, runtime) -> runtime.carryingComposerStatus(
+                    sessionGraphs = state.sessionGraphs,
+                    runtimes = runtimes.mapValues { (id, runtime) -> runtime.withDirectoryRoute(
                         state.runtimes[id].takeIf { state.agentModelEpoch == message.string("modelEpoch") }) },
                     agentModelEpoch = message.string("modelEpoch"),
                     toolInventories = state.toolInventories.takeIf { state.agentModelEpoch == message.string("modelEpoch") }.orEmpty(),
                     pendingToolConversations = emptyMap(),
                     toolDetail = state.toolDetail?.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     retiredAgentModelEpochs = state.retiredAgentModelEpochs + listOfNotNull(state.agentModelEpoch?.takeIf { it != message.string("modelEpoch") }),
-                    agentStateSnapshots = state.agentStateSnapshots.takeIf { state.agentModelEpoch == message.string("modelEpoch") }.orEmpty(),
+                    agentStateSnapshots = state.agentStateSnapshots.takeIf { state.agentModelEpoch == message.string("modelEpoch") }.orEmpty()
+                        .filterValues { !projectionChanged || it.scope != "host" && it.scope != "device" },
                     agentStateRequests = emptySet(),
                     agentStateReads = emptyMap(),
-                    agentCatalogRange = state.agentCatalogRange?.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    agentCatalogRange = state.agentCatalogRange?.takeIf { !projectionChanged && state.agentModelEpoch == message.string("modelEpoch") },
                     agentCatalogRangeRequest = null,
-                    supportedAgents = state.supportedAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
-                    launchableAgents = state.launchableAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    catalogQuery = state.catalogQuery.takeUnless { projectionChanged },
+                    supportedAgents = if (managedAgentView || openClawNegotiated || projectionChanged) supportedAgents else state.supportedAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    launchableAgents = if (managedAgentView || openClawNegotiated || projectionChanged) launchableAgents else state.launchableAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     codexDesktop = state.codexDesktop.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    openCodeAvailability = state.openCodeAvailability.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    openClawBackendAdvice = state.openClawBackendAdvice.takeIf { !projectionChanged && state.agentModelEpoch == message.string("modelEpoch") },
                     sessionListRequests = emptySet(),
                     sessionListRequestEpochs = emptyMap(),
                     runtimeSessionViews = runtimeViews,
@@ -2241,14 +2406,20 @@ class RelayReducer(
                         }
                         .map { it.runtimeId }
                         .toSet(),
-                    feedback = state.feedback.resolve(FeedbackCondition.PAIRING.name).resolve(FeedbackCondition.VERSION.name).resolve("computer-disabled"),
+                    feedback = state.feedback
+                        .resolve(FeedbackCondition.PAIRING.name)
+                        .resolve(FeedbackCondition.VERSION.name)
+                        .resolve(FeedbackCondition.COMPUTER_UNAVAILABLE.name)
+                        .resolve(FeedbackCondition.OTHER.name)
+                        .resolve("computer-disabled"),
+                    sessionListError = null,
                 // 新连接的首个 device.ready 是因果晚于旧连接上所有操作的完整在线列表（L2、L5）。
                 ).ledgerOpenConnection().ledgerExpireStaleNotices().ledgerRuntimeList(read = null, complete = true)
             }
             "runtime.online" -> {
                 val runtime = message["runtime"]?.let {
                     json.decodeFromJsonElement<RuntimeSummary>(it)
-                }?.withKimiIdentity() ?: return state
+                }?.withKimiIdentity()?.withNamespacedAgentKind() ?: return state
                 val previousRuntime = state.runtimes[runtime.runtimeId]
                 val hasPreviousRuntime = previousRuntime != null ||
                     state.knownRuntimeSessions.containsKey(runtime.runtimeId)
@@ -2256,7 +2427,8 @@ class RelayReducer(
                     ?: state.knownRuntimeSessions[runtime.runtimeId]
                 val capabilitiesArrivedBeforeOnline = !hasPreviousRuntime &&
                     state.capabilities.containsKey(runtime.runtimeId)
-                val sessionChanged = !hasPreviousRuntime || previousSessionId != runtime.sessionId
+                val storageChanged = previousRuntime?.codexCatalogId != runtime.codexCatalogId
+                val sessionChanged = !hasPreviousRuntime || previousSessionId != runtime.sessionId || storageChanged
                 val previousLeaf = previousRuntime?.sessionLeafId
                     ?: state.runtimeSessionViews[runtime.runtimeId]?.leafId
                 val versioned = !sessionChanged && state.conversations[runtime.runtimeId]?.sourceEpoch != null
@@ -2264,6 +2436,7 @@ class RelayReducer(
                     sessionId = runtime.sessionId,
                     previousLeafId = previousLeaf,
                     nextLeafId = runtime.sessionLeafId,
+                    runtimeId = runtime.runtimeId,
                 )
                 val invalidatedSessionSyncCommands = if (sessionChanged || branchChanged) {
                     state.sessionSyncCommands.filterValues { it.runtimeId == runtime.runtimeId }.keys
@@ -2305,11 +2478,14 @@ class RelayReducer(
                 } ?: state.sessions
                 state.copy(
                     sessions = sessions,
+                    sessionGraphs = state.sessionGraphs,
                     sessionBranchGenerations = if (sessionChanged || branchChanged) {
                         state.sessionBranchGenerations + (runtime.runtimeId to ((state.sessionBranchGenerations[runtime.runtimeId] ?: 0) + 1))
                     } else state.sessionBranchGenerations,
-                    runtimes = state.runtimes + (runtime.runtimeId to runtime.carryingComposerStatus(previousRuntime)
-                        ),
+                    // Launch-mode arbitration uses this Host-observed route identity. Keep the
+                    // incoming kind (or the same-session last known kind) through the composer
+                    // projection; the latter must not erase a fresh explicit Runtime owner.
+                    runtimes = state.runtimes + (runtime.runtimeId to runtime.withDirectoryRoute(previousRuntime)),
                     runtimeSessionViews = runtimeView?.let {
                         val previousView = state.runtimeSessionViews[runtime.runtimeId]
                         val keepPreviousView = previousView != null &&
@@ -2366,14 +2542,22 @@ class RelayReducer(
                 val interrupted = state.pendingCommands.keys
                 state.copy(
                     e2eReady = false,
+                    runtimeCloseNegotiated = false,
+                    agentEnablementAvailable = false, agentEnablementRevision = null, agentEnablementRows = emptyList(),
+                    agentDial = state.agentDial.disconnected(),
+                    agentExtensions = state.agentExtensions.disconnected(),
                     homeDirectoryReceived = false,
                     kimiCodeSupported = false,
+                    kimiCodeDesktopSupported = false,
+                    prefersAutoSessionSpawn = false,
                     currentProviders = emptyMap(),
                     sessionActivateRequests = emptySet(),
                     sessionActivateTargets = emptyMap(),
                     activatedSessionToOpen = null,
                     runtimes = emptyMap(),
                     codexDesktop = null,
+                    openCodeAvailability = null,
+                    openClawBackendAdvice = null,
                     pendingCommands = emptyMap(),
                     commandResults = state.commandResults + interrupted.filterNot { it.isSessionSyncCommandId() }.associateWith {
                         CommandResult(ok = false, status = "cancelled")
@@ -2396,7 +2580,7 @@ class RelayReducer(
                     selectedOfflineSessionId = state.selectedOfflineSessionId,
                     pendingCommands = state.pendingCommands.filterValues { it != runtimeId },
                     commandResults = state.commandResults + interrupted.filterNot { it.isSessionSyncCommandId() }.associateWith { CommandResult(ok = false, status = "cancelled") },
-                    pendingSends = state.pendingSends.runtimeLost(state.runtimes[runtimeId]?.sessionId ?: state.knownRuntimeSessions[runtimeId]),
+                    pendingSends = state.pendingSends.runtimeLost(runtimeId, state.runtimes[runtimeId]?.sessionId ?: state.knownRuntimeSessions[runtimeId]),
                     capabilities = state.capabilities - runtimeId,
                     pendingDownloads = state.pendingDownloads.filterValues { it.runtimeId != runtimeId },
                     // 下载由 Host 服务（§9.4）：任务上的 runtimeId 只是「文件来自哪个会话」的来源标记，
@@ -2429,9 +2613,11 @@ class RelayReducer(
             "session.launch.result" -> state.withConfiguredLaunchResult(message)
             "session.configuration.result" -> {
                 val current = state.sessionConfiguration
-                if (message.string("requestId") != current.requestId) state else {
+                if (current.requestId == null || message.string("requestId") != current.requestId ||
+                    current.agentKind == "openclaw" && channel == null) state else {
                     val snapshot = json.decodeFromJsonElement<SessionConfigurationSnapshot>(message)
-                    state.copy(sessionConfiguration = current.copy(snapshot = snapshot, requestId = null, proposed = null, error = null, launchError = null, waitingForLaunchJournal = false))
+                    if (current.agentKind == "openclaw" && (snapshot.agentKind != current.agentKind || snapshot.cwd != current.cwd)) state
+                    else state.copy(sessionConfiguration = current.copy(snapshot = snapshot, requestId = null, proposed = null, error = null, launchError = null, waitingForLaunchJournal = false))
                 }
             }
             // Host 明确拒绝了一次范围请求（越界/读盘失败/身份变了）：这条 pull 传输以确定原因收场。
@@ -2480,15 +2666,29 @@ class RelayReducer(
         }
         val error = protocolErrorText(code, message.string("message"))
         if (requestId != null) {
-            if (requestId == next.sessionConfiguration.requestId)
-                next = next.copy(sessionConfiguration = next.sessionConfiguration.copy(requestId = null, error = error))
+            val configuration = next.sessionConfiguration
+            val openClaw = configuration.agentKind == "openclaw"
+            if (requestId == configuration.requestId && (!openClaw || channel != null)) {
+                val reason = if (openClaw) when (code) {
+                    "device_mismatch" -> L10n.tr("这台手机的配对已失效")
+                    "host_disabled" -> L10n.tr("这台电脑的连接已停用，请联系管理员")
+                    in CONNECTION_ACTION_PROTOCOL_CODES -> error
+                    else -> openClawConfigurationRejection(message.string("message"))
+                } else error
+                next = next.copy(sessionConfiguration = configuration.copy(requestId = null, error = reason))
+            }
             if (next.agentStateReads[requestId]?.scope == "agent") next = next.failHomeRead(requestId, error)
             if (requestId == next.agentProviders.requestId)
                 next = next.copy(agentProviders = next.agentProviders.stopOperation(error))
             val list = requestId in next.sessionListRequests
             val activate = requestId in next.sessionActivateRequests
-            val browse = next.sessionBrowse?.requestId == requestId
+            val browse = next.sessionBrowse?.let { it.requestId == requestId && it.isLoading } == true
             // Launch settlement can already remove its request while its navigation target remains.
+            if (channel != null && requestId == next.agentProviders.quotaRequestId) {
+                val quotaError = if (code in CONNECTION_ACTION_PROTOCOL_CODES) error
+                    else feedbackFailureText(message.string("message"), L10n.tr("配额查询失败，请重试"))
+                next = next.failSubscriptionQuery(requestId, quotaError)
+            }
             if (list || activate || browse || requestId in next.sessionActivateTargets) next = next.copy(
                 sessionListRequests = next.sessionListRequests - requestId,
                 sessionListRequestEpochs = next.sessionListRequestEpochs - requestId,
@@ -2649,7 +2849,7 @@ class RelayReducer(
                     conversation.sourceReady && patch.source.epoch == conversation.sourceEpoch && patch.seq > conversation.sourceSeq
                 ) {
                     runCatching {
-                        (state.sessionGraphs[patch.sessionId] ?: SessionGraph(patch.sessionId))
+                        (state.sessionGraphs[state.sessionGraphKey(runtimeId, patch.sessionId)] ?: SessionGraph(patch.sessionId))
                             .merge(cachePatches.last().canonicalPage(
                                 committed?.entries ?: mergedPatchEntries(emptyList(), cachePatches),
                                 committed?.display ?: mergedPatchDisplay(cachePatches),
@@ -2660,8 +2860,8 @@ class RelayReducer(
                             sessionSyncFailures = state.sessionSyncFailures + (runtimeId to failure),
                             conversations = state.conversations + (runtimeId to conversation.copy(chatSyncError = failure)),
                         )
-                    }.also { nextSessionGraphs = nextSessionGraphs + (patch.sessionId to it) }
-                } else state.sessionGraphs[patch.sessionId] ?: SessionGraph(patch.sessionId)
+                    }.also { nextSessionGraphs = nextSessionGraphs + (state.sessionGraphKey(runtimeId, patch.sessionId) to it) }
+                } else state.sessionGraphs[state.sessionGraphKey(runtimeId, patch.sessionId)] ?: SessionGraph(patch.sessionId)
                 fun requestRecovery(next: RuntimeConversation): Unit {
                     nextConversation = next.copy(isChatSyncing = true, chatSyncError = null)
                     nextSessionSyncRequests = state.sessionSyncRequests + runtimeId
@@ -2732,14 +2932,16 @@ class RelayReducer(
             "runtime.metadata" -> {
                 val metadata = event["metadata"]?.let {
                     json.decodeFromJsonElement<RuntimeSummary>(it)
-                }?.withKimiIdentity() ?: return state
+                }?.withKimiIdentity()?.withNamespacedAgentKind() ?: return state
                 if (metadata.runtimeId != runtimeId) return state
                 val previousRuntime = state.runtimes[runtimeId]
                 val previousView = state.runtimeSessionViews[runtimeId]
-                val sessionChanged = previousRuntime != null && previousRuntime.sessionId != metadata.sessionId
+                val storageChanged = previousRuntime?.codexCatalogId != metadata.codexCatalogId
+                val sessionChanged = previousRuntime != null && (previousRuntime.sessionId != metadata.sessionId || storageChanged)
                 val previousLeaf = previousRuntime?.sessionLeafId
                     ?: previousView?.leafId
-                val graphForMetadata = state.sessionGraphs[metadata.sessionId]
+                val graphStorageId = metadata.directorySessionId ?: metadata.sessionId.orEmpty()
+                val graphForMetadata = state.sessionGraphs[graphStorageId]
                 val targetKnown = metadata.sessionLeafId == null ||
                     graphForMetadata?.hasCompleteEntryChain(metadata.sessionLeafId) == true
                 // A new leaf is not enough to prove a branch switch: normal turn completion
@@ -2747,10 +2949,9 @@ class RelayReducer(
                 // must prove the divergence before the previous branch is invalidated.
                 val versioned = conversation.sourceEpoch != null && !sessionChanged
                 val branchChanged = !versioned && !sessionChanged && metadata.sessionGraphSync && state.isKnownBranchChange(
-                    metadata.sessionId, previousLeaf, metadata.sessionLeafId,
+                    metadata.sessionId, previousLeaf, metadata.sessionLeafId, runtimeId,
                 )
-                nextRuntimes = state.runtimes + (runtimeId to metadata.carryingComposerStatus(previousRuntime)
-                    )
+                nextRuntimes = state.runtimes + (runtimeId to metadata.withDirectoryRoute(previousRuntime))
                 if (sessionChanged || branchChanged) {
                     nextBranchGenerations = nextBranchGenerations + (runtimeId to ((nextBranchGenerations[runtimeId] ?: 0) + 1))
                     nextSessionSyncFailures = nextSessionSyncFailures - runtimeId
@@ -2775,7 +2976,7 @@ class RelayReducer(
                         previousView.leafId != incomingView.leafId
                     ) previousView else incomingView
                     nextRuntimeSessionViews = nextRuntimeSessionViews + (runtimeId to view)
-                    val graph = state.sessionGraphs[view.sessionId]
+                    val graph = state.sessionGraphs[graphStorageId].takeUnless { storageChanged }
                         ?: SessionGraph(view.sessionId).takeIf { view.leafId == null && metadata.sessionGraphSync }
                     if (graph != null && graph.hasCompleteEntryChain(view.leafId)) {
                         val oldLeaf = previousView?.takeIf { it.sessionId == view.sessionId }?.leafId
@@ -2989,7 +3190,8 @@ class RelayReducer(
                 // separate from the realtime overlay below.
                 val isCatchUp = pending.range == "catchup" && !isHistory
                 // Cache generation changes invalidate old edges, not the native Entry identity.
-                val currentGraph = state.sessionGraphs[snapshot.sessionId] ?: SessionGraph(snapshot.sessionId)
+                val graphStorageId = state.sessionGraphKey(runtimeId, snapshot.sessionId)
+                val currentGraph = state.sessionGraphs[graphStorageId] ?: SessionGraph(snapshot.sessionId)
                 val epochConversation = if (sourceEpochChanged && !sourceRetired) conversation.copy(
                     messages = emptyList(),
                     streamingMessageIds = emptySet(),
@@ -3088,11 +3290,11 @@ class RelayReducer(
                         nextSessionSyncBlockedTargets = nextSessionSyncBlockedTargets
                             .filterNot { it.startsWith("$runtimeId\u0000") }.toSet()
                     }
-                    nextSessionGraphs = state.sessionGraphs + (snapshot.sessionId to graphForProjection)
-                    nextSessions = nextSessions + (
-                        snapshot.sessionId to (nextSessions[snapshot.sessionId] ?: SessionCatalogEntry(snapshot.sessionId))
-                            .withHistoryCache(state.runtimes[runtimeId]?.hostname)
-                    )
+                    val owner = state.runtimes[runtimeId]
+                    val storage = owner?.directorySessionId ?: snapshot.sessionId
+                    nextSessionGraphs = state.sessionGraphs + (storage to graphForProjection)
+                    nextSessions = nextSessions + (storage to (nextSessions[storage] ?: owner?.catalogEntry() ?: SessionCatalogEntry(storage))
+                        .withHistoryCache(owner?.hostname))
                 }
                 val hasRenderableCurrentView = currentViewLeaf != null && currentGraph.entries.containsKey(currentViewLeaf)
                 val hasRenderableTarget = targetLeafId != null && mergedGraph.entries.containsKey(targetLeafId)
@@ -3562,7 +3764,14 @@ class RelayReducer(
             }
         }
 
-        return state.copy(
+        val previousMetadataRuntime = state.runtimes[runtimeId]
+        val updatedMetadataRuntime = nextRuntimes[runtimeId]
+        val metadataRouteChanged = eventType == "runtime.metadata" && updatedMetadataRuntime != null &&
+            (previousMetadataRuntime == null ||
+                previousMetadataRuntime.sessionId != updatedMetadataRuntime.sessionId ||
+                previousMetadataRuntime.codexCatalogId != updatedMetadataRuntime.codexCatalogId)
+
+        val nextState = state.copy(
             runtimes = nextRuntimes,
             capabilities = nextCapabilities,
             downloads = nextDownloads,
@@ -3588,6 +3797,7 @@ class RelayReducer(
             pendingSends = nextPendingSends,
             feedback = state.feedback,
         )
+        return if (metadataRouteChanged) nextState.ledgerRuntimeList(read = null, complete = false) else nextState
     }
 
     internal fun reduceArtifactChunk(
@@ -3719,7 +3929,12 @@ class RelayReducer(
         val extensionId = request.string("extensionId") ?: return null
         val kind = request.string("kind") ?: return null
         val title = request.string("title") ?: return null
-        if (kind !in setOf("confirm", "select", "multi-select", "input", "questionnaire")) return null
+        if (!isMobileSupportedInteractionKind(kind)) {
+            // A new kind is display-only. Do not decode its controls or links with an older schema.
+            if (kind.isBlank() || kind.length > 128 || requestId.isBlank() || extensionId.isBlank() || title.isBlank() ||
+                listOf("kind", "requestId", "extensionId", "title").any { (request[it] as? JsonPrimitive)?.isString != true }) return null
+            return PendingInteraction(requestId, extensionId, kind, title, null, emptyList(), null)
+        }
         val interaction = runCatching {
             PendingInteraction(
                 requestId = requestId,
@@ -3788,6 +4003,25 @@ internal fun runtimeStatusText(status: String): String = when (status) {
     "background_commands" -> L10n.tr("空闲")
     "tasks_unknown" -> L10n.tr("后台任务状态待核对")
     "unknown" -> L10n.tr("状态待核对")
-    "waiting_local_interaction" -> L10n.tr("等待电脑端交互")
+    "waiting_local_interaction" -> L10n.tr("等待交互")
     else -> L10n.tr("未知状态")
+}
+
+internal fun RemoteState.allowsAgentSource(kind: String): Boolean =
+    agentEnablementRevision == null || agentEnablementRows.any { it.kind == kind && it.enabled }
+
+internal fun RemoteState.supportsSessionConfiguration(agentKind: String): Boolean =
+    allowsAgentSource(agentKind) && sessionConfigurationSupported && (agentKind != "openclaw" || openClawNegotiated) && (agentKind != AGY_KIND || agyNegotiated) && supportsKimiCode(agentKind)
+
+internal fun RemoteState.canLaunchAgy(): Boolean =
+    e2eReady && supportsSessionConfiguration(AGY_KIND) && (launchableAgents ?: supportedAgents)?.contains(AGY_KIND) == true
+
+internal fun RemoteState.canLaunchOpenClaw(): Boolean =
+    supportsSessionConfiguration("openclaw") && (launchableAgents ?: supportedAgents)?.contains("openclaw") == true
+
+internal fun RuntimeSummary.withNamespacedAgentKind(): RuntimeSummary = when {
+    agentKind != null -> this
+    runtimeId.startsWith("openclaw:") -> copy(agentKind = "openclaw")
+    runtimeId.startsWith("$AGY_KIND:") -> copy(agentKind = AGY_KIND)
+    else -> this
 }

@@ -25,24 +25,50 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /** Agent identity is independent of the selected model/provider. */
-internal enum class AgentBrand(val title: String, val icon: Int) {
+internal enum class AgentBrand(val title: String, val icon: Int, val darkIcon: Int = icon) {
     Pi("Pi", R.drawable.ic_agent_pi),
     Codex("Codex", R.drawable.ic_agent_codex),
     DeepSeek("DeepSeek", R.drawable.ic_agent_dsh),
     Claude("Claude Code", R.drawable.ic_agent_claude),
     Kimi("Kimi Code", R.drawable.ic_agent_kimi),
+    OpenClaw("OpenClaw", R.drawable.ic_agent_openclaw),
+    Hermes("Hermes Agent", R.drawable.ic_agent_hermes),
+    Agy("Antigravity CLI", R.drawable.ic_agent_agy),
+    OpenCode("OpenCode", R.drawable.ic_agent_opencode, R.drawable.ic_agent_opencode_dark),
 }
 
 internal fun agentBrand(isCodex: Boolean) = if (isCodex) AgentBrand.Codex else AgentBrand.Pi
-internal fun agentBrand(kind: String?) = when (kind) {
+internal fun agentBrand(kind: String?) = knownAgentBrand(kind) ?: AgentBrand.Pi
+internal const val CODEX_DESKTOP_LABEL = "Codex Desktop"
+internal const val DEEPSEEK_DESKTOP_LABEL = "DeepSeek Desktop"
+internal const val KIMI_CODE_DESKTOP_LABEL = "Kimi Code Desktop"
+
+internal fun desktopAgentTitle(kind: String?): String? = when (kind) {
+    "codexDesktop" -> CODEX_DESKTOP_LABEL
+    "dshDesktop" -> DEEPSEEK_DESKTOP_LABEL
+    KIMI_CODE_DESKTOP_KIND -> KIMI_CODE_DESKTOP_LABEL
+    else -> null
+}
+
+internal fun agentTitle(kind: String?): String = when (kind) {
+    KIMI_CODE_KIND -> L10n.tr("Kimi Code Web")
+    KIMI_CODE_DESKTOP_KIND -> KIMI_CODE_DESKTOP_LABEL
+    else -> agentBrand(kind).title
+}
+internal fun knownAgentBrand(kind: String?): AgentBrand? = when (kind) {
+    "pi" -> AgentBrand.Pi
     "codex", "codexDesktop" -> AgentBrand.Codex
     "dsh", "dshDesktop" -> AgentBrand.DeepSeek
     "claude" -> AgentBrand.Claude
-    KIMI_CODE_KIND -> AgentBrand.Kimi
-    else -> AgentBrand.Pi
+    KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND -> AgentBrand.Kimi
+    "openclaw" -> AgentBrand.OpenClaw
+    "hermes" -> AgentBrand.Hermes
+    AGY_KIND -> AgentBrand.Agy
+    "opencode" -> AgentBrand.OpenCode
+    else -> null
 }
 /** Desktop entries are the app window on the computer; "headless" describes only terminal Agents (ADR-0022, ADR-0076). */
-internal fun ownsComputerWindow(kind: String?) = kind == "codexDesktop" || kind == "dshDesktop"
+internal fun ownsComputerWindow(kind: String?) = kind == "codexDesktop" || kind == "dshDesktop" || kind == KIMI_CODE_DESKTOP_KIND
 internal val LocalAgentBrand = staticCompositionLocalOf { AgentBrand.Pi }
 
 @Composable
@@ -52,7 +78,11 @@ internal fun AgentBrand.accent(): Color = when (this) {
     // DeepSeek brand blue; the dark theme keeps a light tint of the same hue for contrast.
     AgentBrand.DeepSeek -> if (LocalOrbisDarkTheme.current) Color(0xFFA9BBFF) else Color(0xFF3550CF)
     AgentBrand.Kimi -> if (LocalOrbisDarkTheme.current) Color(0xFFBDC6FF) else Color(0xFF343B8E)
+    AgentBrand.Hermes -> if (LocalOrbisDarkTheme.current) Color(0xFFF1D58A) else Color(0xFF765519)
     AgentBrand.Claude -> if (LocalOrbisDarkTheme.current) Color(0xFFF0B48C) else Color(0xFF9A4521)
+    AgentBrand.OpenClaw -> if (LocalOrbisDarkTheme.current) Color(0xFFFF8A75) else Color(0xFFA93531)
+    AgentBrand.Agy -> if (LocalOrbisDarkTheme.current) Color(0xFF9BC3FF) else Color(0xFF3569BC)
+    AgentBrand.OpenCode -> if (LocalOrbisDarkTheme.current) Color(0xFFA99BFF) else Color(0xFF5E4CAD)
 }
 
 /** Keep the shared soft base; focus rings, actions and selection inherit the agent accent. */
@@ -76,12 +106,14 @@ internal fun AgentTheme(brand: AgentBrand, content: @Composable () -> Unit) {
 @Composable
 internal fun AgentIcon(brand: AgentBrand, modifier: Modifier = Modifier, description: String? = null, tintOverride: Color? = null) {
     Icon(
-        painter = painterResource(brand.icon),
+        painter = painterResource(if (LocalOrbisDarkTheme.current) brand.darkIcon else brand.icon),
         contentDescription = description,
         modifier = modifier.size(22.dp),
-        tint = tintOverride ?: when (brand) {
-            AgentBrand.Pi, AgentBrand.Claude -> Color.Unspecified
-            else -> brand.accent()
+        tint = when (brand) {
+            // These marks depend on their internal colors to stay recognizable.
+            AgentBrand.Kimi, AgentBrand.OpenCode -> Color.Unspecified
+            AgentBrand.Pi, AgentBrand.Claude, AgentBrand.OpenClaw -> tintOverride ?: Color.Unspecified
+            else -> tintOverride ?: brand.accent()
         },
     )
 }

@@ -34,7 +34,7 @@ describe("Relay web console", () => {
     const base = relay.url.replace("ws://", "http://");
     const site = await fetch(`${base}/`);
     expect(site.status).toBe(200);
-    expect(await site.text()).toContain("Easy Agents Everywhere");
+    expect(await site.text()).toContain("Nothing But the Remote");
     await expect(fetch(`${base}/v1/site`).then(response => response.json())).resolves.toMatchObject({ windows: [], macos: [] });
     expect((await fetch(`${base}/admin/`)).status).toBe(200);
     expect((await fetch(`${base}/v1/admin/overview`)).status).toBe(401);
@@ -268,17 +268,24 @@ describe("Relay web console", () => {
     const name = "OrbisHost-0.1.14-windows-x64-setup.exe";
     const macName = "OrbisHost-0.1.14-macos-arm64.dmg";
     const intelName = "OrbisHost-0.1.14-macos-x64.dmg";
+    const linuxName = "OrbisHost-0.1.27-linux-arm64-cli.tar.gz";
+    const linuxWithoutChecksum = "OrbisHost-0.1.27-linux-x64-cli.tar.gz";
     await writeFile(join(directory, name), "test artifact");
     await writeFile(join(directory, `${name}.sha256`), `${"a".repeat(64)}  ${name}`);
     await writeFile(join(directory, macName), "macOS artifact");
     await writeFile(join(directory, `${macName}.sha256`), `${"d".repeat(64)}  ${macName}`);
     await writeFile(join(directory, intelName), "Intel macOS artifact");
     await writeFile(join(directory, `${intelName}.sha256`), `${"f".repeat(64)}  ${intelName}`);
+    await writeFile(join(directory, linuxName), "Linux CLI artifact");
+    await writeFile(join(directory, `${linuxName}.sha256`), `${"1".repeat(64)}  ${linuxName}\n`);
+    await writeFile(join(directory, linuxWithoutChecksum), "not published");
     const unlistedName = "OrbisHost-0.1.11-macos-universal.dmg";
     await writeFile(join(directory, unlistedName), "not released");
     await writeFile(join(directory, `${unlistedName}.sha256`), `${"e".repeat(64)}  ${unlistedName}`);
     await writeFile(join(directory, "orbis.apk.version.json"), JSON.stringify({ version: "0.1.48", versionCode: 49, sha256: "c".repeat(64) }));
-    await writeFile(join(androidDirectory, "orbis.apk.version.json"), JSON.stringify({ version: "0.1.49", versionCode: 50, sha256: "b".repeat(64) }));
+    const androidMetadataPath = join(androidDirectory, "orbis.apk.version.json");
+    const androidMetadata = { version: "0.1.63", versionCode: 64, sha256: "b".repeat(64) };
+    await writeFile(androidMetadataPath, JSON.stringify({ ...androidMetadata, universalSha256: "2".repeat(64) }));
     await writeFile(join(directory, "secret.env"), "never served");
     relay = await createRelayServer({ downloadsDir: directory, androidDownloadsDir: androidDirectory });
     const base = relay.url.replace("ws:", "http:");
@@ -287,27 +294,65 @@ describe("Relay web console", () => {
     expect(site.headers.get("content-security-policy")).not.toContain("unsafe-inline");
     await expect(fetch(`${base}/v1/site`).then(response => response.json())).resolves.toMatchObject({
       version: "0.1.14",
+      linux: [{ name: linuxName, url: `./downloads/${linuxName}`, checksumUrl: `./downloads/${linuxName}.sha256` }],
       windows: [{ name, url: `downloads/${name}`, checksumUrl: `downloads/${name}.sha256` }],
       macos: [
         { name: macName, url: `downloads/${macName}`, checksumUrl: `downloads/${macName}.sha256` },
         { name: intelName, url: `downloads/${intelName}`, checksumUrl: `downloads/${intelName}.sha256` },
       ],
-      androidVersion: "0.1.49",
-      androidVersionCode: 50,
+      // SITE-ANDROID-DUAL-01: both package URLs and digests come from the active Android release.
+      android: "https://orbising.com/downloads/orbis.apk",
+      androidUniversal: "https://orbising.com/downloads/orbis-universal.apk",
+      androidVersion: "0.1.63",
+      androidVersionCode: 64,
       androidSha256: "b".repeat(64),
+      androidUniversalSha256: "2".repeat(64),
       // SITE-IOS-01: the public invitation is published through the same site API as other platforms.
       ios: "https://testflight.apple.com/join/9zGP1NZX",
+      iosVersion: null,
+      iosBuild: null,
     });
-    await writeFile(join(androidDirectory, "orbis.apk.version.json"), JSON.stringify({ version: "0.1.49", versionCode: 50, sha256: "b".repeat(64), untrusted: true }));
+    const iosMetadataPath = join(androidDirectory, "orbis-ios.version.json");
+    await writeFile(iosMetadataPath, JSON.stringify({ version: "0.1.4", build: 15 }));
     await expect(fetch(`${base}/v1/site`).then(response => response.json())).resolves.toMatchObject({
-      androidVersion: null,
-      androidVersionCode: null,
-      androidSha256: null,
+      ios: "https://testflight.apple.com/join/9zGP1NZX",
+      iosVersion: "0.1.4",
+      iosBuild: "15",
     });
+    for (const invalidIos of [{ version: "bad" }, { version: "0.1.4", url: "http://insecure.example/app" }, { version: "0.1.4", extra: true }]) {
+      await writeFile(iosMetadataPath, JSON.stringify(invalidIos));
+      await expect(fetch(`${base}/v1/site`).then(response => response.json())).resolves.toMatchObject({
+        ios: "https://testflight.apple.com/join/9zGP1NZX",
+        iosVersion: null,
+        iosBuild: null,
+      });
+    }
+    expect(await fetch(`${base}/downloads/${linuxName}`).then(response => response.text())).toBe("Linux CLI artifact");
+    expect((await fetch(`${base}/downloads/${linuxWithoutChecksum}`)).status).toBe(404);
+    // Rolling back to a legacy single-package release must not advertise a compatibility APK.
+    const legacyMetadata = { version: "0.1.62", versionCode: 63, sha256: "3".repeat(64) };
+    await writeFile(androidMetadataPath, JSON.stringify(legacyMetadata));
+    await expect(fetch(`${base}/v1/site`).then(response => response.json())).resolves.toMatchObject({
+      androidVersion: legacyMetadata.version,
+      androidVersionCode: legacyMetadata.versionCode,
+      androidSha256: legacyMetadata.sha256,
+      androidUniversal: null,
+      androidUniversalSha256: null,
+    });
+    for (const invalid of [{ universalSha256: "not-a-sha256" }, { untrusted: true }]) {
+      await writeFile(androidMetadataPath, JSON.stringify({ ...androidMetadata, ...invalid }));
+      await expect(fetch(`${base}/v1/site`).then(response => response.json())).resolves.toMatchObject({
+        androidVersion: null,
+        androidVersionCode: null,
+        androidSha256: null,
+        androidUniversal: null,
+        androidUniversalSha256: null,
+      });
+    }
     expect((await fetch(`${base}/assets/admin.js`)).headers.get("content-type")).toContain("javascript");
     // The cinematic homepage must work under the same strict CSP and finite asset allowlist.
     const homepage = await fetch(base).then(response => response.text());
-    expect(homepage).toContain("你想要的");
+    expect(homepage).toContain("你只缺");
     expect(homepage).toContain('src="assets/cinema.js"');
     expect(homepage).not.toContain("feature-tour");
     for (const [path, type] of [
@@ -317,6 +362,9 @@ describe("Relay web console", () => {
       ["promo/icons/material-palette.svg", "image/svg+xml"],
       ["phone3d.js", "javascript"], ["phone3d.css", "text/css"],
       ["promo/agents/lobe-claudecode-color.svg", "image/svg+xml"],
+      // AGENT-MARK-01: the picker and film must load their product marks under the existing CSP.
+      ["promo/agents/kimi-code.svg", "image/svg+xml"], ["promo/agents/antigravity.svg", "image/svg+xml"],
+      ["promo/agents/opencode-light.svg", "image/svg+xml"], ["promo/agents/opencode-dark.svg", "image/svg+xml"],
       ["promo/agents/NOTICES.txt", "text/plain"],
       ["promo/orbis-symbol-2048.png", "image/png"],
     ]) {

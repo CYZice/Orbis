@@ -175,7 +175,16 @@ struct SessionDrawerView: View, Equatable {
     @State private var incomingProjection: SessionDirectoryProjection?
     @State private var hostMenuAnchor = OrbisAnchor()
     private var catalog: SessionDirectoryCatalog { store.activeConnection.directoryCatalog }
-    private var filterKind: String? { state.kind == kimiCodeKind && !store.activeConnection.kimiCodeSupported ? nil : state.kind }
+    private var enabledAgentKinds: Set<String>? { store.activeConnection.directoryEnabledAgentKinds }
+    private var unifiedCodex: Bool { store.activeConnection.unifiedCodexHistory }
+    private var filterKind: String? {
+        guard let selected = state.kind else { return nil }
+        let kind = unifiedCodex && selected == "codexDesktop" ? "codex" : selected
+        guard enabledAgentKinds?.contains(kind) != false,
+              supportsKimiCode(kind: kind, web: store.activeConnection.kimiCodeSupported, desktop: store.activeConnection.kimiCodeDesktopSupported),
+              kind != "openclaw" || store.openClawNegotiated else { return nil }
+        return kind
+    }
     private var networkQuery: CatalogQuery {
         var projection = state; projection.kind = filterKind
         if let directory = catalog.sessions.isEmpty ? nil : catalogDirectoryPath(for: state.expandedPath) {
@@ -195,8 +204,8 @@ struct SessionDrawerView: View, Equatable {
     private var request: SessionDirectoryFilter {
         SessionDirectoryFilter(hostId: store.selectedHostId, catalogRevision: catalog.revision, query: state.query,
             kind: filterKind, archived: state.archived, provider: state.providerKey,
-            currentProvider: store.currentProvider(for: state.kind ?? "codex"), language: String(describing: AppLocalization.shared.language),
-            queryRevision: store.hostState.catalogQueryRevision)
+            currentProvider: store.currentProvider(for: filterKind ?? "codex"), language: String(describing: AppLocalization.shared.language),
+            queryRevision: store.hostState.catalogQueryRevision, enabledAgentKinds: enabledAgentKinds)
     }
     private var projection: SessionDirectoryProjection? {
         incomingProjection?.filter.sameView(as: request) == true ? incomingProjection : nil
@@ -210,7 +219,7 @@ struct SessionDrawerView: View, Equatable {
     let onUnpair: (HostPairing) -> Void
     @EnvironmentObject private var overlay: OrbisOverlay
 
-    private var hasProviderFilter: Bool { state.kind == "codex" || state.kind == "codexDesktop" }
+    private var hasProviderFilter: Bool { filterKind == "codex" || filterKind == "codexDesktop" }
     private var providerOptions: [SessionProviderOption] { projection?.options ?? [] }
     private var effectiveProviderKey: String { projection?.provider ?? state.providerKey }
     private var providerLabel: String { providerOptions.first { $0.key == effectiveProviderKey }?.label ?? L10n.tr("当前 provider") }
@@ -338,6 +347,9 @@ struct SessionDrawerView: View, Equatable {
                 do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
                 store.hostState.setCatalogQuery(networkQuery)
             }
+            .onChange(of: store.openClawNegotiated) { _, admitted in
+                if !admitted && state.kind == "openclaw" { selectFilter(nil) }
+            }
             .onChange(of: viewport.scrolling) { _, active in if !active { resolveExpansion() } }
             .onDisappear { selectedSessionIds = [] }
     }
@@ -363,6 +375,8 @@ struct SessionDrawerView: View, Equatable {
     private func archiveUnavailableReason(_ session: SessionSummary) -> String? {
         guard store.connection == .secured else { return L10n.tr("连接电脑后可操作") }
         guard let kind = session.agentKind else { return L10n.tr("尚未获取会话类型") }
+        if kind == "openclaw", !store.openClawNegotiated { return L10n.tr("连接电脑后可操作") }
+        guard kind != "hermes", kind != "agy" else { return L10n.tr("不支持归档") }
         guard !store.isArchiving(session.sessionId) else { return L10n.tr("处理中…") }
         guard session.archived != true else { return nil }
         let runtimes = store.runtimes.filter { $0.sessionId == session.sessionId }
@@ -386,10 +400,16 @@ struct SessionDrawerView: View, Equatable {
 
     private var filterMenuItems: [OrbisMenuItem] {
         [OrbisMenuItem(title: L10n.tr("全部"), symbol: "line.3.horizontal.decrease", checked: filterKind == nil) { selectFilter(nil) }]
-        + ["pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", kimiCodeKind].filter { $0 != kimiCodeKind || store.activeConnection.kimiCodeSupported }.filter { $0 != "dshDesktop" || store.supportedAgents?.contains($0) == true || store.launchableAgents?.contains($0) == true || catalog.sessions.contains { $0.agentKind == "dshDesktop" } }.map { kind in
+        + ["pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", kimiCodeKind, kimiCodeDesktopKind, "hermes", "opencode", "agy"].filter { kind in
+            guard enabledAgentKinds?.contains(kind) != false, !unifiedCodex || kind != "codexDesktop" else { return false }
+            if kind == "opencode", store.activeConnection.openCodeAvailability != nil { return true }
+            if kind == kimiCodeKind { return store.activeConnection.kimiCodeSupported }; if kind == kimiCodeDesktopKind { return store.activeConnection.kimiCodeDesktopSupported }; if kind == "openclaw", !store.openClawNegotiated { return false }
+            return !["dshDesktop", "openclaw", "hermes", "opencode", "agy"].contains(kind) || store.supportedAgents?.contains(kind) == true
+                || store.launchableAgents?.contains(kind) == true || catalog.sessions.contains { $0.agentKind == kind }
+        }.map { kind in
             let providers = kind == "codex" || kind == "codexDesktop"
                 ? sessionProviderOptions(catalog.sessions, kind: kind, current: store.currentProvider(for: kind)) : []
-            return OrbisMenuItem(title: filterTitle(kind), agentKind: kind, checked: state.kind == kind,
+            return OrbisMenuItem(title: unifiedCodex && kind == "codex" ? "Codex" : filterTitle(kind), agentKind: kind, checked: filterKind == kind,
                 children: providers.map { option in
                     OrbisMenuItem(title: option.label, checked: state.kind == kind && effectiveProviderKey == option.key) {
                         selectFilter(kind, provider: option.key)
@@ -432,6 +452,7 @@ struct SessionDrawerView: View, Equatable {
     }
 
     private var emptyTitle: String {
+        if state.kind == "opencode", store.connection == .secured, let message = store.activeConnection.openCodeAvailability?.message { return message }
         if searching { return L10n.tr("没有找到匹配的目录或会话") }
         if state.archived { return L10n.tr("没有已归档的会话") }
         if hasProviderFilter && effectiveProviderKey == "current" && store.currentProvider(for: state.kind ?? "codex") == nil { return L10n.tr("尚未获取当前 provider") }
@@ -501,26 +522,32 @@ struct SessionDrawerView: View, Equatable {
             else if runtime != nil, let problem = store.providerMismatch(session) { showMismatch(problem) }
             else { onOpenSession(session) }
         } label: {
-            HStack(spacing: 8) {
-                ZStack {
-                    AgentEmblem(kind: session.agentKind, size: 16, recessed: false).opacity(store.activatingSessionId == session.sessionId ? 0 : 1)
-                    if store.activatingSessionId == session.sessionId { ProgressView().controlSize(.mini) }
-                }.frame(width: 16, height: 16)
-                Text(catalog.titles[session.sessionId] ?? session.sessionId).font(.orbisLabel())
-                    .foregroundStyle(OrbisPalette(scheme).text)
-                    .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                if let error = store.sessionOperationErrors[session.sessionId] {
-                    Label(error, systemImage: "exclamationmark.circle").font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).error).lineLimit(2)
-                } else if let unavailable {
-                    Text(unavailable).font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).secondary)
-                        .lineLimit(1).frame(width: 56).accessibilityLabel(unavailable)
-                } else if let runtime, !["idle", "unknown"].contains(runtime.presentationStatus) {
-                    RuntimeStatusLabel(status: runtime.presentationStatus, title: runtime.presentationTitle)
-                } else if session.modifiedAt > 0 {
-                    Text(sessionTimeTitle(session.modifiedAt)).font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).secondary).lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    ZStack {
+                        AgentEmblem(kind: session.agentKind, size: 16, recessed: false).opacity(store.activatingSessionId == session.sessionId ? 0 : 1)
+                        if store.activatingSessionId == session.sessionId { ProgressView().controlSize(.mini) }
+                    }.frame(width: 16, height: 16)
+                    Text(catalog.titles[session.sessionId] ?? session.sessionId).font(.orbisLabel())
+                        .foregroundStyle(OrbisPalette(scheme).text)
+                        .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    if let unavailable {
+                        Text(unavailable).font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).secondary)
+                            .lineLimit(1).frame(width: 56).accessibilityLabel(unavailable)
+                    } else if let runtime, !["idle", "unknown"].contains(runtime.presentationStatus) {
+                        RuntimeStatusLabel(status: runtime.presentationStatus, title: runtime.presentationTitle)
+                    } else if session.modifiedAt > 0 {
+                        Text(sessionTimeTitle(session.modifiedAt)).font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).secondary).lineLimit(1)
+                    }
+                    if selecting { OrbisSelectionIndicator(selected: selected, selecting: true) }
                 }
-                if selecting { OrbisSelectionIndicator(selected: selected, selecting: true) }
-            }.padding(.trailing, 4).frame(minHeight: 48).contentShape(Rectangle())
+                if let error = store.sessionOperationErrors[session.sessionId] {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).error)
+                        .lineLimit(2).padding(.leading, 24)
+                        .accessibilityIdentifier("drawer-session-error-" + session.sessionId)
+                }
+            }.padding(.trailing, 4).padding(.vertical, store.sessionOperationErrors[session.sessionId] == nil ? 0 : 6).frame(minHeight: 48).contentShape(Rectangle())
         }.buttonStyle(DirectoryRowStyle(selected: selected))
             .disabled(store.activatingSessionId != nil && !selecting)
             .highPriorityGesture(LongPressGesture().onEnded { _ in beginSelection(session.sessionId) })
@@ -590,29 +617,34 @@ private struct DirectoryRowStyle: ButtonStyle {
 
 private func filterTitle(_ kind: String) -> String {
     switch kind {
-    case "codex": return L10n.tr("Codex 终端")
-    case "codexDesktop": return L10n.tr("Codex 桌面版")
+    case "codex": return "Codex CLI"
+    case "codexDesktop": return AgentIdentity.codexDesktopTitle
     case "dsh": return "DeepSeek"
-    case "dshDesktop": return L10n.tr("DeepSeek 桌面版")
+    case "dshDesktop": return AgentIdentity.deepSeekDesktopTitle
+    case "hermes": return "Hermes Agent"
     case "claude": return "Claude Code"
-    case kimiCodeKind: return "Kimi Code"
+    case kimiCodeKind: return L10n.tr("Kimi Code Web")
+    case kimiCodeDesktopKind: return agentTitle(kind)
+    case "openclaw": return "OpenClaw"
     default: return "Pi"
     }
 }
 
 /// Agents with a second native entry: the emblem stays one family, the variant is chosen beside it.
 private func agentFamily(_ kind: String) -> String {
-    switch kind { case "codexDesktop": return "codex"; case "dshDesktop": return "dsh"; default: return kind }
+    switch kind { case "codexDesktop": return "codex"; case "dshDesktop": return "dsh"; case kimiCodeDesktopKind: return kimiCodeKind; default: return kind }
 }
 private func agentVariants(_ family: String) -> [String] {
-    switch family { case "codex": return ["codex", "codexDesktop"]; case "dsh": return ["dsh", "dshDesktop"]; default: return [family] }
+    switch family { case "codex": return ["codex", "codexDesktop"]; case "dsh": return ["dsh", "dshDesktop"]; case kimiCodeKind: return [kimiCodeKind, kimiCodeDesktopKind]; default: return [family] }
 }
 private func agentVariantTitle(_ kind: String) -> String {
     switch kind {
-    case "codex": return L10n.tr("Codex 终端版")
-    case "codexDesktop": return L10n.tr("Codex 桌面版")
-    case "dsh": return L10n.tr("DeepSeek 网页版")
-    case "dshDesktop": return L10n.tr("DeepSeek 桌面版")
+    case "codex": return "Codex CLI"
+    case "codexDesktop": return AgentIdentity.codexDesktopTitle
+    case "dsh": return "DeepSeek Web"
+    case "dshDesktop": return AgentIdentity.deepSeekDesktopTitle
+    case kimiCodeKind: return L10n.tr("Kimi Code Web")
+    case kimiCodeDesktopKind: return agentTitle(kind)
     default: return agentTitle(kind)
     }
 }
@@ -620,20 +652,22 @@ private func agentVariantTitle(_ kind: String) -> String {
 /// A local draft is the first step of creating a session. Nothing is sent to the
 /// computer until starting explicitly, with an optional first sentence through the existing ledgers.
 struct SessionDraftView: View {
-    @EnvironmentObject private var store: OrbisStore
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisReduceMotion) private var reduced
     @Environment(\.orbisVisible) private var visible
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var overlay: OrbisOverlay
     @Environment(\.orbisAppearance) private var appearance
-    @AppStorage("orbis.lastDraftAgent") private var agent = "codex"
+    @AppStorage("orbis.lastDraftAgent") private var persistedAgent = "codex"
+    @State private var agent = "codex"
+    @State private var allowUnavailableOpenCode = false
     @State private var text = ""
-    let owner: HostConnection
+    @ObservedObject var owner: HostConnection
     let presetCwd: String?
     let closeRequest: Int
     let onSubmitted: (HostConnection.LaunchState, CGRect) -> Void
     let onCancel: (Bool) -> Void
+    let onImportSubmit: ((String, String, String) -> Void)?
     @State private var path: String?
     @State private var choosingDirectory = false
     @State private var cancelling = false
@@ -645,88 +679,111 @@ struct SessionDraftView: View {
     @State private var choosingConfiguration = false
     @State private var configurationPanel = "model"
     @State private var proposedPermissions: [String: String] = [:]
-    init(owner: HostConnection, presetCwd: String?, closeRequest: Int, onSubmitted: @escaping (HostConnection.LaunchState, CGRect) -> Void, onCancel: @escaping (Bool) -> Void) {
+    init(owner: HostConnection, presetCwd: String?, closeRequest: Int, onSubmitted: @escaping (HostConnection.LaunchState, CGRect) -> Void, onCancel: @escaping (Bool) -> Void, onImportSubmit: ((String, String, String) -> Void)? = nil) {
         self.owner = owner; self.presetCwd = presetCwd; self.closeRequest = closeRequest; self.onSubmitted = onSubmitted; self.onCancel = onCancel
+        self.onImportSubmit = onImportSubmit
         _path = State(initialValue: presetCwd)
+        _agent = State(initialValue: UserDefaults.standard.string(forKey: "orbis.lastDraftAgent") ?? "codex")
     }
     private var draftRuntime: RuntimeSummary { RuntimeSummary(runtimeId: "local-new-session", name: "", cwd: "", status: "idle", sessionId: "local-new-session", agentKind: agent) }
     private var pathRuntime: RuntimeSummary { RuntimeSummary(runtimeId: "local-new-session-path", name: "", cwd: "", status: "idle", sessionId: "local-new-session-path", agentKind: agent) }
     private var allowed: [String] {
-        let choices: [String] = store.launchableAgents ?? store.supportedAgents ?? ["pi", "codex"]
-        return choices.filter { $0 != kimiCodeKind || owner.kimiCodeSupported }
+        let enabled = owner.enabledAgentKinds
+        let choices = owner.launchableAgents ?? owner.supportedAgents ?? (enabled == nil ? ["pi", "codex"] : [])
+        return choices.filter { enabled?.contains($0) != false && ($0 != "agy" || owner.agyNegotiated) }.filter { supportsKimiCode(kind: $0, web: owner.kimiCodeSupported, desktop: owner.kimiCodeDesktopSupported) }.filter { $0 != "openclaw" || owner.openClawNegotiated }
     }
     private var family: String { agentFamily(agent) }
+    private func launchLabel(_ kind: String) -> String {
+        if owner.unifiedCodexHistory && agentFamily(kind) == "codex" { return (kind == "codexDesktop" ? CodexLaunchMode.desktop : .terminal).title }
+        return agentVariantTitle(kind)
+    }
+    private var openCode: OpenCodeAvailability? { owner.connection == .secured && owner.enabledAgentKinds?.contains("opencode") != false ? owner.openCodeAvailability : nil }
+    private var showsOpenCode: Bool { openCode != nil || (owner.connection == .secured && allowed.contains("opencode")) }
+    private var openClawDiagnostic: String? { owner.openClawDraftDiagnostic() }
+    private var agentChoices: [String] {
+        let available = [kimiCodeKind, "openclaw", "hermes", "agy"].filter { kind in
+            allowed.contains(kind) || (kind == kimiCodeKind && agentVariants(kind).contains(where: allowed.contains)) ||
+                (kind == "openclaw" && openClawDiagnostic != nil)
+        }
+        let all = ["codex", "claude", "dsh", "pi"] + available + (showsOpenCode ? ["opencode"] : [])
+        guard let enabled = owner.enabledAgentKinds else { return all }
+        return all.filter { agentVariants($0).contains(where: enabled.contains) }
+    }
+    private func canChoose(_ kind: String) -> Bool {
+        if kind == "openclaw" { return owner.canLaunchOpenClaw }
+        return (kind != "opencode" || (owner.connection == .secured && openCode?.canStart != false)) && agentVariants(kind).contains(where: allowed.contains)
+    }
+    private func canSelect(_ kind: String) -> Bool {
+        canChoose(kind) || (kind == "opencode" && showsOpenCode) || (kind == "openclaw" && openClawDiagnostic != nil)
+    }
+    private var canUseSelectedAgent: Bool {
+        owner.enabledAgentKinds?.contains(agent) != false && (!["opencode", "openclaw"].contains(agent) || canChoose(agent))
+    }
     /// Both native entries of this family can start here, so the variant is a real choice.
-    private var hasVariants: Bool { agentVariants(family).count > 1 && agentVariants(family).allSatisfy(allowed.contains) }
-    private var currentPath: String? { path ?? presetCwd ?? store.browse?.path }
+    private var hasVariants: Bool { agentVariants(family).count > 1 && agentVariants(family).filter(allowed.contains).count > 1 }
+    private var currentPath: String? { path ?? presetCwd ?? (onImportSubmit == nil ? owner.workDirectoryBrowse?.path : nil) }
+    private var hasMessage: Bool { onImportSubmit != nil || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var isProjectless: Bool {
-        guard let root = store.projectlessWorkspaceRoot, let currentPath else { return false }
+        guard let root = owner.projectlessWorkspaceRoot, let currentPath else { return false }
         return root.trimmingCharacters(in: CharacterSet(charactersIn: "/\\")).caseInsensitiveCompare(
             currentPath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))) == .orderedSame
     }
-    private var hasMessage: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var configuration: SessionConfigurationSnapshot? {
-        store.sessionConfiguration.flatMap { $0.agentKind == agent && $0.cwd == currentPath ? $0 : nil }
+        owner.sessionConfiguration.flatMap { $0.agentKind == agent && $0.cwd == currentPath ? $0 : nil }
+    }
+    private var ownsOpenClawConfigurationRead: Bool {
+        agent == "openclaw" && owner.supportsSessionConfiguration(for: agent) &&
+            owner.openClawConfigurationCwd != nil && owner.openClawConfigurationCwd == currentPath
+    }
+    private var hasOpenClawConfigurationFeedback: Bool {
+        ownsOpenClawConfigurationRead && (owner.sessionConfigurationRequest != nil || owner.sessionConfigurationError != nil)
+    }
+    private var retainsOpenClawDraft: Bool {
+        agent == "openclaw" && !canChoose("openclaw") && (hasOpenClawConfigurationFeedback || openClawDiagnostic != nil)
     }
     private var configurationModel: SessionConfigurationModel? {
-        configuration?.catalog.models.first { $0.value == store.sessionConfigurationValues.model }
+        configuration?.catalog.models.first { $0.value == owner.sessionConfigurationValues.model }
     }
     private var thinkingTitle: String {
-        (configurationModel?.thinking.first { $0.value == store.sessionConfigurationValues.thinking }?.label)
-            .map { L10n.hostText($0) } ?? store.sessionConfigurationValues.thinking ?? L10n.tr("默认深度")
+        (configurationModel?.thinking.first { $0.value == owner.sessionConfigurationValues.thinking }?.label)
+            .map { L10n.hostText($0) } ?? owner.sessionConfigurationValues.thinking ?? L10n.tr("默认深度")
     }
     private var permissionSummary: String {
         guard let config = configuration else { return L10n.tr("权限") }
         let labels = config.catalog.permissions.compactMap { setting in
-            setting.options.first { $0.value == store.sessionConfigurationValues.permissions?[setting.id] }?.label
+            setting.options.first { $0.value == owner.sessionConfigurationValues.permissions?[setting.id] }?.label
         }
         return labels.isEmpty ? L10n.tr("电脑端默认") : labels.map { L10n.hostText($0) }.joined(separator: " · ")
     }
 
     private var canStart: Bool {
         currentPath?.isEmpty == false &&
-            store.connection == .secured && store.activatingSessionId == nil && allowed.contains(agent) &&
-            (agent != kimiCodeKind || configuration != nil)
+            owner.connection == .secured && owner.activatingSessionId == nil && allowed.contains(agent) && canChoose(family) &&
+            (agentFamily(agent) != kimiCodeKind || configuration != nil) && (agent != "openclaw" || configuration != nil && owner.sessionConfigurationError == nil) &&
+            (onImportSubmit == nil || owner.canLaunchExternalImport && configuration != nil && owner.sessionConfigurationRequest == nil && owner.sessionConfigurationError == nil)
     }
     var body: some View {
         let p = OrbisPalette(scheme)
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 4) {
-                ForEach(["codex", "claude", "dsh", "pi"] + (allowed.contains(kimiCodeKind) ? [kimiCodeKind] : []), id: \.self) { kind in
-                    let variants = agentVariants(kind), chosen = family == kind
-                    OrbisMotionButton { agent = variants.first(where: allowed.contains) ?? kind } label: {
-                        AgentEmblem(kind: kind, size: 20, recessed: false)
-                            .saturation(chosen ? 1 : 0).opacity(chosen ? 1 : 0.4)
-                            .frame(width: 36, height: 36)
-                            .neuSurface(inset: chosen, radius: 18, intensity: chosen ? 0.4 : 0, concentric: false)
-                            .frame(width: 48, height: 48).contentShape(Rectangle())
-                    }.buttonStyle(.plain).disabled(!variants.contains(where: allowed.contains))
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { familyFrames[kind] = $0 }
-                        .simultaneousGesture(LongPressGesture().onEnded { _ in if variants.count > 1 { showVariantChoices(kind) } })
-                        .accessibilityActions {
-                            ForEach(variants.dropFirst().filter(allowed.contains), id: \.self) { variant in
-                                Button(agentVariantTitle(variant)) { agent = variant }
-                            }
-                        }
-                        .accessibilityIdentifier("draft-agent-" + kind).accessibilityAddTraits(chosen ? .isSelected : [])
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    agentButtons(agentChoices)
+                    Spacer(minLength: 0)
+                    agentLabel
                 }
-                Spacer(minLength: 0)
-                if agentVariants(family).count > 1 {
-                    OrbisMotionButton { showVariantChoices(family, from: codexLabelFrame) } label: {
-                        HStack(spacing: 6) {
-                            Text(agentTitle(agent)).font(.orbisLabel(.semibold)).lineLimit(1)
-                            Image(systemName: agent == "codexDesktop" || agent == "dshDesktop" ? "desktopcomputer" : agent == "dsh" ? "globe" : "terminal")
-                                .font(.system(size: 18)).accessibilityHidden(true)
-                        }.foregroundStyle(p.agent(agent)).frame(maxWidth: .infinity, minHeight: 48, alignment: .trailing)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).disabled(!hasVariants)
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { codexLabelFrame = $0 }
-                        .accessibilityLabel(agentTitle(agent)).accessibilityValue(agentVariantTitle(agent))
-                        .accessibilityIdentifier(family == "codex" ? "draft-codex-version" : "draft-\(family)-version")
-                } else {
-                    Text(agentTitle(agent)).font(.orbisLabel(.semibold)).foregroundStyle(p.agent(agent)).lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                VStack(alignment: .leading, spacing: 4) {
+                    agentButtons(Array(agentChoices.prefix(5)))
+                    if agentChoices.count > 5 { agentButtons(Array(agentChoices.dropFirst(5))) }
+                    agentLabel.frame(maxWidth: .infinity, alignment: .trailing)
                 }
+            }
+            if owner.enabledAgentKinds?.isEmpty == true {
+                Text(L10n.tr("没有已启用的 Agent")).font(.orbisCaption()).foregroundStyle(p.secondary)
+                    .accessibilityIdentifier("draft-no-enabled-agents")
+            }
+            if let message = OpenCodeAvailability.draftNotice(selectedAgent: agent, availability: openCode) {
+                Text(message).font(.orbisCaption()).foregroundStyle(p.secondary)
+                    .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("draft-opencode-unavailable")
             }
             OrbisMotionButton { focused = false; choosingDirectory = true } label: {
                 HStack(spacing: 8) {
@@ -735,38 +792,58 @@ struct SessionDraftView: View {
                     Spacer(minLength: 0); Image(systemName: "chevron.down").font(.orbisCaption())
                 }.foregroundStyle(p.secondary).frame(minHeight: 48).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("draft-directory")
-            if store.sessionConfigurationSupported {
-                if agent != kimiCodeKind {
+            if agent == "openclaw" {
+                // A reply to this draft takes precedence over the general backend diagnosis.
+                if hasOpenClawConfigurationFeedback, let error = owner.sessionConfigurationError {
+                    Text(L10n.hostText(error)).font(.orbisCaption()).foregroundStyle(p.error)
+                        .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("draft-openclaw-config-error")
+                    OrbisMotionButton { loadConfiguration() } label: { Text(L10n.tr("重试")) }.buttonStyle(.plain)
+                        .disabled(owner.connection != .secured || !canChoose(family))
+                } else if hasOpenClawConfigurationFeedback {
+                    Text(L10n.tr("正在确认配置…")).font(.orbisCaption()).foregroundStyle(p.secondary)
+                } else if let message = openClawDiagnostic {
+                    Text(message).font(.orbisCaption()).foregroundStyle(p.secondary)
+                        .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("draft-openclaw-unavailable")
+                }
+            } else if !canUseSelectedAgent {
+                // Keep the draft without settings belonging to a retired or unavailable source.
+            } else if owner.supportsSessionConfiguration(for: agent) {
+                if agentFamily(agent) != kimiCodeKind {
                     // S55 / SC79: the model owns a row; permission text cannot resize either value.
                     VStack(spacing: 8) {
                         configurationButton(L10n.tr("模型"), value: configurationModel?.label ?? L10n.tr(configuration == nil ? "模型" : "电脑端默认"),
                             panel: "model", enabled: configuration?.catalog.models.isEmpty == false)
                         HStack(spacing: 8) {
                             configurationButton(L10n.tr("思考深度"), value: thinkingTitle, panel: "thinking", enabled: configurationModel?.thinking.isEmpty == false)
-                            configurationButton(L10n.tr("权限"), value: nil, panel: "permissions", enabled: configuration != nil)
+                            if agent != "opencode" {
+                                configurationButton(L10n.tr("权限"), value: nil, panel: "permissions", enabled: configuration != nil)
+                            }
                         }
                     }
                 }
-                if let error = store.sessionConfigurationError {
+                if let error = owner.sessionConfigurationError {
                     OrbisStatusWithInfo(title: L10n.tr("设置未确认"), message: L10n.hostText(error), error: true)
                     OrbisMotionButton { loadConfiguration() } label: { Text(L10n.tr("刷新")) }.buttonStyle(.plain)
-                } else if store.sessionConfigurationRequest != nil {
+                } else if owner.sessionConfigurationRequest != nil {
                     Text(L10n.tr("正在确认配置…")).font(.orbisCaption()).foregroundStyle(p.secondary)
                 }
             } else {
                 OrbisStatusWithInfo(title: L10n.tr("电脑端默认"), message: L10n.tr("升级电脑端后可在此选择模型、思考深度和权限"))
             }
-            if let error = store.sessionLaunchError {
+            if let error = owner.sessionLaunchError {
                 Text(L10n.hostText(error)).font(.orbisCaption()).foregroundStyle(p.error)
+            }
+            if owner.canReviewPreviousLaunch && onImportSubmit == nil {
+                OrbisMotionButton { owner.reviewPreviousLaunch() } label: { Text(L10n.tr("核对原启动")) }.buttonStyle(.plain)
             }
             HStack(alignment: .bottom, spacing: 8) {
                 OrbisDraftEditor(text: $text, focused: Binding(get: { focused }, set: { focused = $0 }),
-                    placeholder: L10n.tr("让 {0} 做什么？", agent == "codexDesktop" || agent == "dshDesktop" ? agentVariantTitle(agent) : agentTitle(agent)),
+                    placeholder: !canUseSelectedAgent ? L10n.tr("输入消息") : L10n.tr("让 {0} 做什么？", owner.unifiedCodexHistory && family == "codex" ? "Codex" : agent == "codexDesktop" || agent == "dshDesktop" ? agentVariantTitle(agent) : agentTitle(agent)),
                     ink: UIColor(p.text), placeholderInk: UIColor(p.secondary),
-                    onEdit: { value, marked, _ in
+                    onEdit: { value, marked, _, _ in
                         text = value
                         owner.clearSessionLaunchValidationError()
-                        owner.editDraft(value, for: draftRuntime, persist: !marked)
+                        if onImportSubmit == nil { owner.editDraft(value, for: draftRuntime, persist: !marked) }
                     }, onSubmit: submit, onCancel: cancel)
                     .padding(.horizontal, 12).padding(.vertical, 10)
                     .fixedSize(horizontal: false, vertical: true).frame(minHeight: 56)
@@ -782,40 +859,127 @@ struct SessionDraftView: View {
             .onAppear {
                 // The home list is lazy and keeps this card's state under its fixed id, so a card
                 // reopened after closing would come back still cancelling and never rise.
-                cancelling = false; risen = false
-                text = owner.draft(for: draftRuntime)
-                let rememberedPath = owner.draft(for: pathRuntime)
-                if presetCwd == nil && !rememberedPath.isEmpty { path = rememberedPath }
-                if currentPath == nil { path = store.selectedRuntime?.cwd ?? store.sessions.first?.cwd }
-                if !allowed.contains(agent), let first = allowed.first { agent = first }
-                if currentPath == nil { store.browseDirectory() }
+                cancelling = false; risen = false; allowUnavailableOpenCode = false
+                agent = persistedAgent
+                if onImportSubmit == nil {
+                    text = owner.draft(for: draftRuntime)
+                    let rememberedPath = owner.draft(for: pathRuntime)
+                    if presetCwd == nil && !rememberedPath.isEmpty { path = rememberedPath }
+                    let returnedDraft = owner.takeReturnedLaunchDraft()
+                    if presetCwd == nil, text.isEmpty, let draft = returnedDraft {
+                        path = draft.cwd
+                        if allowed.contains(draft.agentKind) { agent = draft.agentKind }
+                        text = draft.text
+                        owner.editDraft(text, for: draftRuntime)
+                    }
+                    if currentPath == nil { path = owner.selectedRuntime?.cwd ?? owner.sessions.first?.cwd }
+                }
+                reconcileAgent(preferLaunchable: true)
+                if currentPath == nil && onImportSubmit == nil { owner.browseDirectory() }
             }
             .task {
                 if !reduced { try? await Task.sleep(for: .milliseconds(200)) }
                 guard !Task.isCancelled, !cancelling else { return }
                 withAnimation(reduced ? nil : InteractionMotion.selection) { risen = true }
                 if !reduced { try? await Task.sleep(for: .milliseconds(120)) }
-                if !cancelling && visible && scenePhase == .active { focused = true }
+                if onImportSubmit == nil && !cancelling && visible && scenePhase == .active { focused = true }
             }
             // PERF-12: the native editor persists committed text without publishing each IME mark.
-            .onChange(of: allowed) { _, choices in if !choices.contains(agent), let first = choices.first { agent = first } }
+            .onChange(of: agent) { _, next in
+                if allowed.contains(next) {
+                    persistedAgent = next
+                    if next == "opencode" { allowUnavailableOpenCode = true }
+                } else if next != "opencode" {
+                    allowUnavailableOpenCode = false
+                }
+            }
+            .onChange(of: allowed) { _, _ in reconcileAgent(preferLaunchable: false) }
+            .onChange(of: agentChoices) { _, _ in reconcileAgent(preferLaunchable: false) }
+            .onChange(of: retainsOpenClawDraft) { wasRetained, isRetained in
+                if wasRetained && !isRetained && agent == "openclaw" { reconcileAgent(preferLaunchable: false) }
+            }
             .onChange(of: presetCwd) { _, value in if let value { path = value } }
-            .onChange(of: path) { _, value in owner.editDraft(value ?? "", for: pathRuntime) }
+            .onChange(of: path) { _, value in if onImportSubmit == nil { owner.editDraft(value ?? "", for: pathRuntime) } }
             .onChange(of: closeRequest) { _, _ in cancel() }
             .onChange(of: visible) { _, active in if !active { focused = false } }
             .onChange(of: scenePhase) { _, phase in if phase != .active { focused = false } }
-            .task(id: "\(agent)|\(currentPath ?? "")|\(store.connection == .secured)|\(store.sessionConfigurationSupported)|\(owner.kimiCodeSupported)") { loadConfiguration() }
+            .task(id: "\(agent)|\(currentPath ?? "")|\(owner.connection == .secured)|\(owner.supportsSessionConfiguration(for: agent))|\(canChoose(family))") { loadConfiguration() }
             .onKeyPress(.escape) { cancel(); return .handled }
             .orbisBottomSheet(isPresented: $choosingDirectory) { directorySheet.orbisSheet([.large]) }
             .orbisBottomSheet(isPresented: $choosingConfiguration) { configurationSheet.orbisSheet(configurationPanel == "permissions" ? [.large] : [.medium, .large]) }
     }
-    private func loadConfiguration() {
-        if owner === store.activeConnection, let cwd = currentPath { store.loadSessionConfiguration(agent: agent, cwd: cwd) }
+    private func agentButtons(_ kinds: [String]) -> some View {
+        HStack(spacing: 4) {
+            ForEach(kinds, id: \.self) { kind in
+                let variants = agentVariants(kind), chosen = family == kind, available = canChoose(kind)
+                OrbisMotionButton {
+                    allowUnavailableOpenCode = kind == "opencode" && !available
+                    agent = variants.first(where: allowed.contains) ?? kind
+                } label: {
+                    AgentEmblem(kind: kind, size: 20, recessed: false)
+                        .saturation(chosen && available ? 1 : 0)
+                        .opacity(chosen ? (available ? 1 : 0.6) : (available ? 0.4 : 0.25))
+                        .frame(width: 36, height: 36)
+                        .neuSurface(inset: chosen, radius: 18, intensity: chosen ? 0.4 : 0, concentric: false)
+                        .frame(width: 48, height: 48).contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(!canSelect(kind))
+                    .accessibilityLabel(agentTitle(kind))
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { familyFrames[kind] = $0 }
+                    .simultaneousGesture(LongPressGesture().onEnded { _ in if variants.count > 1 { showVariantChoices(kind) } })
+                    .accessibilityActions {
+                        ForEach(variants.dropFirst().filter(allowed.contains), id: \.self) { variant in
+                            Button(launchLabel(variant)) { agent = variant }
+                        }
+                    }
+                    .accessibilityIdentifier("draft-agent-" + kind).accessibilityAddTraits(chosen ? .isSelected : [])
+            }
+        }
     }
+    private func reconcileAgent(preferLaunchable: Bool) {
+        // Retain the selected draft while its read is pending or failed; Start still requires availability.
+        if retainsOpenClawDraft { return }
+        let next = reconcileDraftAgent(
+            current: agent,
+            allowed: allowed,
+            choices: agentChoices,
+            showsOpenCode: showsOpenCode,
+            allowUnavailableOpenCode: allowUnavailableOpenCode,
+            preferLaunchable: preferLaunchable,
+            familyOf: agentFamily
+        )
+        allowUnavailableOpenCode = next.allowUnavailableOpenCode
+        if next.agent != agent { agent = next.agent }
+        if next.shouldPersist { persistedAgent = next.agent }
+    }
+    private func loadConfiguration() {
+        if allowed.contains(agent), canChoose(family), let cwd = currentPath { owner.loadSessionConfiguration(agent: agent, cwd: cwd) }
+    }
+    @ViewBuilder private var agentLabel: some View {
+        let p = OrbisPalette(scheme)
+        if owner.enabledAgentKinds?.contains(agent) == false {
+            EmptyView()
+        } else if agentVariants(family).count > 1 {
+            OrbisMotionButton { showVariantChoices(family, from: codexLabelFrame) } label: {
+                HStack(spacing: 6) {
+                    Text(agentTitle(agent)).font(.orbisLabel(.semibold)).lineLimit(1)
+                    Image(systemName: agent == "codexDesktop" || agent == "dshDesktop" || agent == kimiCodeDesktopKind ? "desktopcomputer" : agent == "dsh" || agent == kimiCodeKind ? "globe" : "terminal")
+                        .font(.system(size: 18)).accessibilityHidden(true)
+                }.foregroundStyle(p.agent(agent)).frame(maxWidth: .infinity, minHeight: 48, alignment: .trailing)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(!hasVariants)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { codexLabelFrame = $0 }
+                .accessibilityLabel(agentTitle(agent)).accessibilityValue(launchLabel(agent))
+                .accessibilityIdentifier(family == "codex" ? "draft-codex-version" : "draft-\(family)-version")
+        } else {
+            Text(agentTitle(agent)).font(.orbisLabel(.semibold)).foregroundStyle(p.agent(agent)).lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
     private func configurationButton(_ title: String, value: String?, panel: String, enabled: Bool) -> some View {
         OrbisMotionButton {
             focused = false; configurationPanel = panel
-            proposedPermissions = store.sessionConfigurationValues.permissions ?? [:]; choosingConfiguration = true
+            proposedPermissions = owner.sessionConfigurationValues.permissions ?? [:]; choosingConfiguration = true
         } label: {
             HStack(spacing: 8) {
                 if let value {
@@ -831,7 +995,7 @@ struct SessionDraftView: View {
                 Image(systemName: "chevron.down").font(.system(size: 14)).accessibilityHidden(true)
             }.foregroundStyle(OrbisPalette(scheme).secondary).padding(.horizontal, 12).padding(.vertical, 8)
                 .frame(maxWidth: .infinity, minHeight: 56).contentShape(Rectangle())
-        }.buttonStyle(NeuButtonStyle(radius: 16)).disabled(!enabled || store.sessionConfigurationRequest != nil)
+        }.buttonStyle(NeuButtonStyle(radius: 16)).disabled(!enabled || owner.sessionConfigurationRequest != nil)
             .frame(maxWidth: .infinity)
             .accessibilityLabel(title).accessibilityValue(panel == "permissions" ? permissionSummary : value ?? "")
             .accessibilityIdentifier("draft-config-" + panel)
@@ -846,15 +1010,15 @@ struct SessionDraftView: View {
             }
             if configurationPanel == "permissions", let config = configuration {
                 OrbisPermissionChoices(settings: config.catalog.permissions, values: proposedPermissions,
-                    currentValues: store.sessionConfigurationValues.permissions ?? [:], enabled: store.connection == .secured && store.sessionConfigurationRequest == nil) { id, value in
+                    currentValues: owner.sessionConfigurationValues.permissions ?? [:], enabled: owner.connection == .secured && owner.sessionConfigurationRequest == nil) { id, value in
                         proposedPermissions[id] = value
                         if id == "sandbox" && value == "dangerFullAccess" { proposedPermissions["network"] = "enabled" }
                     }
                 if !config.catalog.permissions.isEmpty {
                     OrbisActionButton(title: L10n.tr("应用到新会话")) {
-                        var value = store.sessionConfigurationValues; value.permissions = proposedPermissions
-                        choosingConfiguration = false; store.saveSessionConfiguration(value)
-                    }.disabled(store.connection != .secured || store.sessionConfigurationRequest != nil || proposedPermissions == (store.sessionConfigurationValues.permissions ?? [:]))
+                        var value = owner.sessionConfigurationValues; value.permissions = proposedPermissions
+                        choosingConfiguration = false; owner.saveSessionConfiguration(value)
+                    }.disabled(owner.connection != .secured || owner.sessionConfigurationRequest != nil || proposedPermissions == (owner.sessionConfigurationValues.permissions ?? [:]))
                         .padding(.horizontal, 16).padding(.bottom, 16).accessibilityIdentifier("draft-permissions-apply")
                 }
             } else {
@@ -862,18 +1026,18 @@ struct SessionDraftView: View {
                     VStack(spacing: 10) {
                         if configurationPanel == "model", let config = configuration {
                             ForEach(config.catalog.models) { model in
-                                OrbisChoiceRow(title: model.label, subtitle: "", selected: store.sessionConfigurationValues.model == model.value) {
-                                    var value = store.sessionConfigurationValues; value.model = model.value
+                                OrbisChoiceRow(title: model.label, subtitle: "", selected: owner.sessionConfigurationValues.model == model.value) {
+                                    var value = owner.sessionConfigurationValues; value.model = model.value
                                     if !model.thinking.contains(where: { $0.value == value.thinking }) { value.thinking = model.defaultThinking }
-                                    choosingConfiguration = false; store.saveSessionConfiguration(value)
+                                    choosingConfiguration = false; owner.saveSessionConfiguration(value)
                                 }
                             }
                         } else {
                             ForEach(configurationModel?.thinking ?? []) { option in
                                 HStack(spacing: 0) {
-                                    OrbisChoiceRow(title: L10n.hostText(option.label), subtitle: "", selected: store.sessionConfigurationValues.thinking == option.value) {
-                                        var value = store.sessionConfigurationValues; value.thinking = option.value
-                                        choosingConfiguration = false; store.saveSessionConfiguration(value)
+                                    OrbisChoiceRow(title: L10n.hostText(option.label), subtitle: "", selected: owner.sessionConfigurationValues.thinking == option.value) {
+                                        var value = owner.sessionConfigurationValues; value.thinking = option.value
+                                        choosingConfiguration = false; owner.saveSessionConfiguration(value)
                                     }
                                     if let description = option.description, !description.isEmpty {
                                         OrbisInfoButton(title: L10n.hostText(option.label), message: L10n.hostText(description))
@@ -890,24 +1054,27 @@ struct SessionDraftView: View {
         VStack(spacing: 16) {
             OrbisPageHeader(title: L10n.tr("在哪个目录里开始"), closes: true, back: { choosingDirectory = false }) { EmptyView() }
             ScrollView {
-                if let root = store.projectlessWorkspaceRoot {
+                if let root = owner.projectlessWorkspaceRoot {
                     OrbisActionButton(title: L10n.tr("无项目的聊天"), symbol: "bubble.left.and.bubble.right") {
                         path = root; choosingDirectory = false
                     }.accessibilityIdentifier("draft-projectless")
                 }
-                RemoteDirectoryView()
+                RemoteDirectoryView(owner: owner)
             }
             OrbisActionButton(title: L10n.tr("选择这个目录"), symbol: "checkmark") {
-                path = store.browse?.path; choosingDirectory = false
-            }.disabled(store.browse?.path?.isEmpty != false || store.browse?.loading != false || store.browse?.error != nil)
-        }.padding(16).onAppear { store.browseDirectory(currentPath) }
-            .onDisappear { store.dismissBrowse() }
+                path = owner.workDirectoryBrowse?.path; choosingDirectory = false
+            }.disabled(owner.workDirectoryBrowse?.path?.isEmpty != false || owner.workDirectoryBrowse?.loading != false || owner.workDirectoryBrowse?.error != nil)
+        }.padding(16).onAppear { owner.browseDirectory(currentPath) }
+            .onDisappear { owner.dismissWorkDirectoryBrowser() }
     }
     /// Desktop entries stay variants of their Agent family instead of extra primary Agents.
     private func showVariantChoices(_ family: String, from anchor: CGRect? = nil) {
         focused = false
         let choices = agentVariants(family).filter(allowed.contains).map { variant in
-            OrbisMenuItem(title: agentVariantTitle(variant), checked: agent == variant) { agent = variant }
+            OrbisMenuItem(title: launchLabel(variant), checked: agent == variant) {
+                allowUnavailableOpenCode = false
+                agent = variant
+            }
         }
         if !choices.isEmpty { overlay.showMenu(choices, from: anchor ?? familyFrames[family] ?? .zero) }
     }
@@ -920,53 +1087,94 @@ struct SessionDraftView: View {
         else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onCancel(retained) } }
     }
     private func submit() {
-        guard owner === store.activeConnection, canStart, let cwd = currentPath else { return }
+        guard canStart, let cwd = currentPath else { return }
         let sentence = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard store.createSession(agentKind: agent, cwd: cwd, firstMessage: sentence), let launch = store.launching else { return }
+        if let onImportSubmit { focused = false; onImportSubmit(agent, cwd, sentence); return }
+        guard owner.createSession(agentKind: agent, cwd: cwd, firstMessage: sentence), let launch = owner.launching else { return }
         owner.saveDraft("", for: draftRuntime)
         text = ""; focused = false; OrbisHaptics.commit(); onSubmitted(launch, frame)
     }
 }
 
+/// FILE-BROWSER-01: one row for where the browser is and where to go next. The field shows the current folder
+/// (empty at the computer's root); its button refreshes that folder, or opens the typed path once the text differs.
+struct RemotePathField: View {
+    @Binding var text: String
+    let current: String?
+    let loading: Bool
+    let enabled: Bool
+    let identifier: String
+    let jumpIdentifier: String
+    let focus: FocusState<Bool>.Binding
+    let go: () -> Void
+    let refresh: () -> Void
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var body: some View {
+        HStack(spacing: 10) {
+            TextField(current?.isEmpty == false ? L10n.tr("电脑路径") : L10n.tr("电脑根目录"), text: $text)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .font(.orbisCaption(mono: true)).focused(focus).orbisInput(focused: focus.wrappedValue)
+                .submitLabel(.go).onSubmit(go)
+                .accessibilityIdentifier(identifier)
+            // Spinner and actions share one fixed slot so the field never reflows while loading.
+            ZStack {
+                if loading { ProgressView().controlSize(.small) }
+                else if trimmed != (current ?? "") {
+                    OrbisIconButton(symbol: "magnifyingglass", label: L10n.tr("跳转"), action: go)
+                        .disabled(!enabled || trimmed.isEmpty).accessibilityIdentifier(jumpIdentifier)
+                } else {
+                    OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("刷新目录"), action: refresh).disabled(!enabled)
+                }
+            }.frame(width: 48, height: 48)
+        }
+    }
+}
+
+/// FILE-BROWSER-01: directory selection accepts typed paths as well as row navigation.
 struct RemoteDirectoryView: View {
-    @EnvironmentObject private var store: OrbisStore
+    @ObservedObject var owner: HostConnection
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
+    @State private var pathInput = ""
+    @FocusState private var pathFocused: Bool
+    private var trimmedPath: String { pathInput.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private func jumpToPath() {
+        guard !trimmedPath.isEmpty, owner.connection == .secured, owner.workDirectoryBrowse?.loading != true else { return }
+        pathFocused = false
+        owner.browseDirectory(trimmedPath)
+    }
     var body: some View {
         VStack(spacing: 14) {
-            HStack(spacing: 8) {
-                OrbisActionSymbol(systemName: "folder").foregroundStyle(OrbisPalette(scheme).accent)
-                Text(store.browse?.path.flatMap { $0.isEmpty ? nil : $0 } ?? L10n.tr("电脑根目录"))
-                    .font(.orbisCaption(mono: true)).frame(maxWidth: .infinity, alignment: .leading)
-                // Spinner and refresh share one fixed slot so the path never reflows while loading.
-                ZStack {
-                    if store.browse?.loading == true { ProgressView().controlSize(.small) }
-                    else { OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("刷新目录")) { store.browseDirectory(store.browse?.path) }.disabled(store.connection != .secured) }
-                }.frame(width: 48, height: 48)
+            RemotePathField(text: $pathInput, current: owner.workDirectoryBrowse?.path,
+                            loading: owner.workDirectoryBrowse?.loading == true,
+                            enabled: owner.connection == .secured, identifier: "session-directory-path",
+                            jumpIdentifier: "session-directory-jump", focus: $pathFocused, go: jumpToPath) {
+                owner.browseDirectory(owner.workDirectoryBrowse?.path)
             }
-            if store.browse?.path?.isEmpty == false {
-                OrbisActionButton(title: L10n.tr("上一级"), symbol: "arrow.up") { store.browseDirectory(store.browse?.parent) }
-                    .disabled(store.browse?.loading == true || store.connection != .secured)
+            if owner.workDirectoryBrowse?.path?.isEmpty == false {
+                OrbisActionButton(title: L10n.tr("上一级"), symbol: "arrow.up") { owner.browseDirectory(owner.workDirectoryBrowse?.parent) }
+                    .disabled(owner.workDirectoryBrowse?.loading == true || owner.connection != .secured)
             }
-            if let error = store.browse?.error {
+            if let error = owner.workDirectoryBrowse?.error {
                 OrbisNotice(text: error, error: true)
-                OrbisActionButton(title: L10n.tr("重新读取"), symbol: "arrow.clockwise") { store.browseDirectory(store.browse?.path) }
-                    .disabled(store.connection != .secured)
-            } else if store.browse?.loading == false {
-                let entries = (store.browse?.entries ?? []).filter(\.isDir).sorted { ($0.hasSessions ? 0 : 1, $0.name) < ($1.hasSessions ? 0 : 1, $1.name) }
+                OrbisActionButton(title: L10n.tr("重新读取"), symbol: "arrow.clockwise") { owner.browseDirectory(owner.workDirectoryBrowse?.path) }
+                    .disabled(owner.connection != .secured)
+            } else if owner.workDirectoryBrowse?.loading == false {
+                let entries = (owner.workDirectoryBrowse?.entries ?? []).filter(\.isDir).sorted { ($0.hasSessions ? 0 : 1, $0.name) < ($1.hasSessions ? 0 : 1, $1.name) }
                 if entries.isEmpty { Text(L10n.tr("此目录没有子目录")).font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary).padding(16) }
                 ForEach(entries) { entry in
-                    OrbisMotionButton { store.browseDirectory(remoteBrowsePath(parent: store.browse?.path, name: entry.name)) } label: {
+                    OrbisMotionButton { owner.browseDirectory(remoteBrowsePath(parent: owner.workDirectoryBrowse?.path, name: entry.name)) } label: {
                         HStack(spacing: 10) {
                             OrbisActionSymbol(systemName: "folder").foregroundStyle(OrbisPalette(scheme).accent)
                             Text(entry.name).font(.orbisBody()).frame(maxWidth: .infinity, alignment: .leading)
                             if entry.hasSessions { Text(L10n.tr("有历史")).font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).accent) }
                             OrbisActionSymbol(systemName: "chevron.right").imageScale(.small)
                         }.padding(14).frame(minHeight: 52)
-                    }.buttonStyle(NeuButtonStyle()).disabled(store.connection != .secured)
+                    }.buttonStyle(NeuButtonStyle()).disabled(owner.connection != .secured)
                 }
             }
         }
+        .onChange(of: owner.workDirectoryBrowse?.path, initial: true) { _, path in pathInput = path ?? "" }
     }
 }
 
@@ -985,8 +1193,9 @@ struct OrbisDraftEditor: UIViewRepresentable {
     let submitsOnSoftwareReturn: Bool
     let identifier: String
     let programmaticRevision: Int
+    let programmaticSelectionUTF16: Int?
     let measuredHeight: Int
-    let onEdit: ((String, Bool, Int) -> Void)?
+    let onEdit: ((String, Bool, Int, Int) -> Void)?
     let onSubmit: () -> Void
     let onCancel: () -> Void
 
@@ -995,7 +1204,8 @@ struct OrbisDraftEditor: UIViewRepresentable {
          tint: UIColor = .tintColor, font: UIFont = .systemFont(ofSize: 15),
          lineFragmentPadding: CGFloat = 4, submitsOnSoftwareReturn: Bool = true,
          identifier: String = "draft-message", programmaticRevision: Int = 0,
-         measuredHeight: Int = 0, onEdit: ((String, Bool, Int) -> Void)? = nil,
+         programmaticSelectionUTF16: Int? = nil, measuredHeight: Int = 0,
+         onEdit: ((String, Bool, Int, Int) -> Void)? = nil,
          onSubmit: @escaping () -> Void, onCancel: @escaping () -> Void) {
         _text = text
         _focused = focused
@@ -1008,6 +1218,7 @@ struct OrbisDraftEditor: UIViewRepresentable {
         self.submitsOnSoftwareReturn = submitsOnSoftwareReturn
         self.identifier = identifier
         self.programmaticRevision = programmaticRevision
+        self.programmaticSelectionUTF16 = programmaticSelectionUTF16
         self.measuredHeight = measuredHeight
         self.onEdit = onEdit
         self.onSubmit = onSubmit
@@ -1042,15 +1253,20 @@ struct OrbisDraftEditor: UIViewRepresentable {
         }
         // Slash selection and other explicit draft replacements append subsequent
         // typing to the new value. Ordinary updates retain the user's selection.
-        if programmaticChange { view.selectedRange = NSRange(location: text.utf16.count, length: 0) }
+        if programmaticChange {
+            let requested = programmaticSelectionUTF16 ?? text.utf16.count
+            view.selectedRange = NSRange(location: min(max(0, requested), text.utf16.count), length: 0)
+        }
         view.lastProgrammaticRevision = programmaticRevision
         view.textColor = ink
         view.tintColor = tint
         view.font = font
         view.textContainer.lineFragmentPadding = lineFragmentPadding
         view.accessibilityIdentifier = identifier
+        context.coordinator.syncingFocus = true
         if focused && !view.isFirstResponder { view.becomeFirstResponder() }
         else if !focused && view.isFirstResponder { view.resignFirstResponder() }
+        context.coordinator.syncingFocus = false
     }
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: Editor, context: Context) -> CGSize? {
         let width = proposal.width ?? 240
@@ -1059,13 +1275,14 @@ struct OrbisDraftEditor: UIViewRepresentable {
     }
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: OrbisDraftEditor
+        var syncingFocus = false
         init(_ parent: OrbisDraftEditor) { self.parent = parent }
         func textViewDidChange(_ textView: UITextView) {
             let marked = textView.markedTextRange != nil
             let editor = textView as? Editor
             let width = max(1, textView.bounds.width)
             let height = Int(ceil(editor?.measuredEditorHeight(width: width) ?? textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height))
-            if let onEdit = parent.onEdit { onEdit(textView.text, marked, height) }
+            if let onEdit = parent.onEdit { onEdit(textView.text, marked, height, textView.selectedRange.location) }
             else { parent.text = textView.text }
             editor?.placeholder.isHidden = !textView.text.isEmpty
             if editor?.lastReportedHeight != height { editor?.lastReportedHeight = height; textView.invalidateIntrinsicContentSize() }
@@ -1075,10 +1292,29 @@ struct OrbisDraftEditor: UIViewRepresentable {
             let editor = textView as? Editor
             let width = max(1, textView.bounds.width)
             let height = Int(ceil(editor?.measuredEditorHeight(width: width) ?? textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height))
-            onEdit(textView.text, false, height)
+            onEdit(textView.text, false, height, textView.selectedRange.location)
         }
-        func textViewDidBeginEditing(_ textView: UITextView) { parent.focused = true }
-        func textViewDidEndEditing(_ textView: UITextView) { flush(textView); parent.focused = false }
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            guard !parent.focused else { return }
+            if syncingFocus {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.parent.focused else { return }
+                    self.parent.focused = true
+                }
+            } else { parent.focused = true }
+        }
+        func textViewDidEndEditing(_ textView: UITextView) {
+            if syncingFocus {
+                DispatchQueue.main.async { [weak self, weak textView] in
+                    guard let self, let textView else { return }
+                    self.flush(textView)
+                    if self.parent.focused { self.parent.focused = false }
+                }
+                return
+            }
+            flush(textView)
+            if parent.focused { parent.focused = false }
+        }
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
             if text == "\n", textView.markedTextRange == nil,
                (textView as? Editor)?.insertingLineBreak != true,

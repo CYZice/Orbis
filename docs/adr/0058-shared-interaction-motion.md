@@ -16,6 +16,12 @@
 
 下载反馈（M16 / UI-06）表示本地任务受理，复用共用视觉与生命周期，保持命中、布局和阅读稳定。返回来源见 [ADR-0054](0054-shared-full-page-navigation.md)；两端聊天页使用下载飞入，历史页均不放置下载管理入口；实现见 [DownloadFlight.kt](../../android/app/src/main/java/com/orbising/orbis/DownloadFlight.kt) 与 [OrbisDesign.swift](../../ios/Orbis/Orbis/OrbisDesign.swift)，回归见 [DownloadFlightInstrumentedTest.kt](../../android/app/src/androidTest/java/com/orbising/orbis/DownloadFlightInstrumentedTest.kt) 和 [OrbisUITests.swift](../../ios/Orbis/UITests/OrbisUITests.swift)。
 
+目录与文件浏览（FILE-BROWSER-01 / FILE-BROWSER-02）：工作目录支持输入路径跳转；下载支持按完整文件路径发起或在目录内多选。下载浏览器首次从电脑根目录打开，之后按配对电脑恢复最后一次成功读取的目录，重启 App 后仍生效。只保存当前下载浏览请求返回的目录，不保留文件勾选；工作目录及失败、过期的请求不更新记录。实现见 [Android 浏览器](../../android/app/src/main/java/com/orbising/orbis/RemoteFileBrowser.kt)、[Android 连接](../../android/app/src/main/java/com/orbising/orbis/HostConnection.kt)、[iOS 浏览器](../../ios/Orbis/Orbis/DownloadView.swift) 和 [iOS 连接](../../ios/Orbis/Orbis/OrbisStore.swift)。沿用 `session.browse` 协议。
+
+FILE-BROWSER-02 自动验证：Android 定向单测 6 项、模拟器 6 项通过；Swift 定向测试 3 项、iOS 模拟器 UI 1 项通过。测试见 [Android 单测](../../android/app/src/test/java/com/orbising/orbis/RemoteFileBrowserTest.kt)、[Android 模拟器](../../android/app/src/androidTest/java/com/orbising/orbis/DownloadFileBrowserInstrumentedTest.kt)、[Swift 状态测试](../../ios/Orbis/Tests/StoreTests.swift) 与 [iOS UI 测试](../../ios/Orbis/UITests/OrbisUITests.swift)。构建、首次失败和复验保存在 [.artifacts/file-browser-resume-20261121](../../.artifacts/file-browser-resume-20261121/)；未部署，未发布共享 QA 候选，真机待用户验证。
+
+目录引用（CHAT-PATH-02）：聊天输入框的 `@` 浏览器用目录行右侧的按钮选择并引用电脑目录；点击目录行仍进入该目录。文件下载页继续只选择文件并保留独立的最近下载目录。引用复用现有文字路径，不改变浏览或下载协议。回归见 [Swift 路径用例](../../ios/Orbis/Tests/ComputerPathMentionTests.swift)、[Android 路径用例](../../android/app/src/test/java/com/orbising/orbis/MessageInputTest.kt) 和 [Android 浏览器用例](../../android/app/src/androidTest/java/com/orbising/orbis/DownloadFileBrowserInstrumentedTest.kt)。
+
 | 场景 | 作用 |
 | --- | --- |
 | SC01 | 首页单卡关闭 |
@@ -109,12 +115,15 @@
 | SC94 | 发送、配置、同步、目录、工具、文件与附件失败回到对象原位；离开对象后的有效提醒按 F3 呈现 |
 | SC95 | 命令选项读取器先认领在途协议错误，再使用连接请求前缀；失败留在菜单，过期回包保持静默 |
 | SC107 | Android 子代理展开行：平置标题行与旋转箭头；凹陷面内的父子树以状态点、缩进与细线表达层级（S59；取代 SC52 的整宽凸起按钮形态） |
+| SC115 | Android 侧边栏会话目录：已展开分支的懒加载行首帧使用自然高度；已挂载行展开、收起时保留原动效（S19 / V21） |
 
 入口：[基线](0051-ui-style-motion-and-visual-stability-freeze.md)；[根部规则](../../AGENTS.md#测试)；[iOS 动效](../../ios/Orbis/Orbis/InteractionMotion.swift) / [几何测试](../../ios/Orbis/Tests/MotionGeometryTests.swift) / [UI 测试](../../ios/Orbis/UITests/OrbisUITests.swift)；[Android 动效](../../android/app/src/main/java/com/orbising/orbis/InteractionMotion.kt) / [设备测试](../../android/app/src/androidTest/java/com/orbising/orbis/InteractionMotionInstrumentedTest.kt)；[证据](../../.artifacts/ui-regression/)。
 
 2026-11-14，SC89 / M03 / M24 / S31：iOS 回复表面只在回复增高或首次入场动画期间持有裁剪高度，其余时间采用内容自然高度，避免工具折叠与外层测量争用布局。实现见 [InteractionMotion.swift](../../ios/Orbis/Orbis/InteractionMotion.swift)；中间帧、长聊天锚点、嵌套工具组与减少动画回归见 [OrbisUITests.swift](../../ios/Orbis/UITests/OrbisUITests.swift)。修复前失败、自动验证、构建与资源清理记录见 [.artifacts/ios-tool-disclosure-20261114/verification.json](../../.artifacts/ios-tool-disclosure-20261114/verification.json)。未发布；真机观感待用户验证。
 
 2026-11-14，SC90 / SC42 / V01–V03：iOS 18+ 显式跳转使用既有尾部行身份与底部对齐，避免把懒加载的估算内容边缘作为动画目标；iOS 17 沿用原有尾部行路径。实现见 [ChatView.swift](../../ios/Orbis/Orbis/ChatView.swift)；原生可见卡片中间帧、不同距离、减少动画与更新期间跳转回归见 [OrbisUITests.swift](../../ios/Orbis/UITests/OrbisUITests.swift)。修复前反向位移、实际验证与资源清理记录见 [.artifacts/ios-jump-to-latest-20261114/verification.json](../../.artifacts/ios-jump-to-latest-20261114/verification.json)。未发布；真机观感待用户验证。
+
+2026-11-20，SC115 / S19 / V21：侧边栏会话与目录尾项复用折叠组件，已展开行重新挂载时不重播高度动画；滚动不新增整目录遍历或刷新。实现见 [SessionDrawer.kt](../../android/app/src/main/java/com/orbising/orbis/SessionDrawer.kt)、[UiPolish.kt](../../android/app/src/main/java/com/orbising/orbis/UiPolish.kt)；回归见 [SessionDrawerScrollInstrumentedTest.kt](../../android/app/src/androidTest/java/com/orbising/orbis/SessionDrawerScrollInstrumentedTest.kt)，[隔离对照证据](../../.artifacts/android-drawer-fling-20261120/isolated-fixed/instrumentation.log)。未发布，真机体感待验证。
 
 2026-11-05 MOT-14 / SC03 / SC08 / SC36：Android 目录后台投影与 IO 首载保持既有动效与视口行为。对应 S19 / V21、PERF-07、R48 / R57 / R65，回归见 [DrawerCatalogBackgroundInstrumentedTest.kt](../../android/app/src/androidTest/java/com/orbising/orbis/DrawerCatalogBackgroundInstrumentedTest.kt)；实际验证与待验收项见 `.artifacts/ui-regression/20261105-drawer-background/summary.md`。
 

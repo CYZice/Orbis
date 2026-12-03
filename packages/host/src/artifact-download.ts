@@ -14,6 +14,11 @@ import { basename, extname, join } from "node:path";
 
 import {
   ARTIFACT_CHUNK_BYTES,
+  FILE_PREVIEW_CHUNK_BYTES,
+  NATIVE_FILE_PREVIEW_BYTES,
+  nativeFilePreviewFormat,
+  type NativePreviewFormat,
+  type WebPreviewRequest,
   MESSAGE_FILE_PREFIX,
   PROTOCOL_VERSION,
   encodeArtifactChunkFrame,
@@ -23,6 +28,7 @@ import {
   type RuntimeCommand,
   type RuntimeEvent,
 } from "@orbis/protocol";
+import { locateWebPreview, readNativeFilePreview, readWebPreview } from "./file-preview-source.js";
 
 /** 同时在跑的下载条数上限。这是防手滑，不是安全边界。 */
 const DEFAULT_MAX_CONCURRENT = 4;
@@ -30,6 +36,16 @@ const DEFAULT_MAX_CONCURRENT = 4;
 const MAX_INDEX_ENTRIES = 500;
 /** pull 传输多久没有任何 `artifact.read` 就回收（手机静默消失时的兜底）。 */
 const PULL_IDLE_TIMEOUT_MS = 60_000;
+/** A preview transfer is released when its receiver stops asking for ranges; slow links keep it alive. */
+const PREVIEW_IDLE_MS = 30_000;
+/** Devices that may hold preview bodies at once. */
+const MAX_HOST_PREVIEWS = 2;
+/** FILE-PREVIEW-03: concurrent responses for one open page (entry plus what its WebView requested). */
+const MAX_WEB_TRANSFERS_PER_DEVICE = 6;
+/** Prepared web bodies held in Host memory across all devices. */
+const MAX_WEB_PREVIEW_HOST_BYTES = 48 * 1024 * 1024;
+type PreviewFailed = Extract<RelayToDeviceMessage, { type: "file.preview.failed" }>;
+type PreviewStarted = Extract<RelayToDeviceMessage, { type: "file.preview.started" }>;
 
 type DownloadCommand = Extract<RuntimeCommand, { type: "file.download" | "artifact.download" }>;
 
@@ -43,6 +59,7 @@ export type HostDownloadServiceOptions = {
   /** artifact 索引落盘位置（`<stateDir>/artifacts.json`）。 */
   indexPath: string;
   resolveMessageReference?: (id: string, deviceId: string) => Promise<string>;
+  resolvePreviewReference?: (id: string, deviceId: string) => Promise<{ path: string; identity: string; site?: string }>;
   log?: (line: string) => void;
   maxConcurrent?: number;
 };
@@ -55,9 +72,7 @@ type ResolvedArtifact = RemoteArtifact & { path: string; referenceId?: string };
 /**
  * 一条 receiver-driven 的范围下载（ADR-0005）。
  *
- * 刻意只留这五个字段：没有窗口、没有 ack、没有重试计数、不持文件句柄。
- * 每次 `artifact.read` 现场打开文件按范围读一段——一 MiB 的 I/O 面前，一次 open 的开销
- * 可以忽略，换来的是「设备静默消失绝不会漏一个 fd」。
+ * 不持文件句柄或发送窗口。普通下载每次按范围读盘，预览读取已经准备好的小快照。
  */
 type ActivePull = {
   deviceId: string;
@@ -71,6 +86,15 @@ type ActivePull = {
   /** 已服务的范围请求数（含重传），用来在完成日志里说清「传了多少次」。 */
   reads: number;
   startedAt: number;
+  preview?: { format: "web" | NativePreviewFormat; bytes: Uint8Array; deadline: ReturnType<typeof setTimeout>; page?: string; reply?: PreviewStarted };
+};
+
+type PreparingWebPreview = { deviceId: string; page: string; commandId: string; abandoned: boolean };
+
+type PreparingPreview = {
+  commandId: string;
+  abandoned: boolean;
+  next?: { commandId: string; run: () => void; discard: () => void };
 };
 
 type CommandRecord = {
@@ -80,6 +104,14 @@ type CommandRecord = {
 
 const MIME_TYPES: Record<string, string> = {
   ".apk": "application/vnd.android.package-archive",
+  ".csv": "text/csv",
+  ".doc": "application/msword",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".mp4": "video/mp4",
   ".gif": "image/gif",
   ".jpeg": "image/jpeg",
   ".jpg": "image/jpeg",
@@ -153,6 +185,9 @@ export class HostDownloadService {
   readonly #options: HostDownloadServiceOptions;
   readonly #pulls = new Map<string, ActivePull>();
   readonly #commands = new Map<string, CommandRecord>();
+  readonly #preparingPreviews = new Map<string, PreparingPreview>();
+  /** Keyed by the App-chosen transfer id. */
+  readonly #preparingWeb = new Map<string, PreparingWebPreview>();
   /** artifactId → 元数据（含 path）。来源是各个 runtime 上报的 `artifact.started`。 */
   readonly #index = new Map<string, IndexedArtifact>();
   #indexWriteChain: Promise<void> = Promise.resolve();
@@ -243,11 +278,13 @@ export class HostDownloadService {
     commandId: string,
     command: DownloadCommand,
   ): Promise<boolean> {
+    if (command.web !== undefined) return this.#offerWebPreview(deviceId, runtimeId, commandId, command, command.web);
+    if (command.maxBytes !== undefined || command.previewFormat !== undefined) return this.#offerPreview(deviceId, runtimeId, commandId, command, command.maxBytes ?? 0);
     const known = this.#commands.get(commandId);
     if (known !== undefined) {
       // 同一条命令重发（手机重连后重放）：把还活着的那次重新宣告一遍，不再开第二条。
       const existingPull = known.transferId === undefined ? undefined : this.#pulls.get(known.transferId);
-      if (existingPull !== undefined) {
+      if (existingPull !== undefined && existingPull.deviceId === deviceId && existingPull.runtimeId === runtimeId && !existingPull.preview) {
         this.#publishPullStarted(existingPull);
         return true;
       }
@@ -255,7 +292,7 @@ export class HostDownloadService {
     }
     this.#sweepIdlePulls(Date.now());
     const max = this.#options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
-    if (this.#pulls.size >= max) {
+    if ([...this.#pulls.values()].filter(pull => !pull.preview).length >= max) {
       this.#options.log?.(`下载已达上限（${max}），拒绝 ${commandId}`);
       this.#failDownload(deviceId, runtimeId, commandId, "下载任务已达上限，请稍后重试");
       this.#commands.set(commandId, { transferId: undefined, terminal: true });
@@ -300,6 +337,171 @@ export class HostDownloadService {
     return true;
   }
 
+  async #offerPreview(deviceId: string, runtimeId: string, commandId: string, command: DownloadCommand, maxBytes: number): Promise<boolean> {
+    const fail = (reason: PreviewFailed["reason"]): false => {
+      this.#options.publishMessage?.(deviceId, { type: "file.preview.failed", protocolVersion: PROTOCOL_VERSION,
+        runtimeId, commandId, reason });
+      return false;
+    };
+    if (!commandId || commandId.length > 128) return false;
+    const native = command.previewFormat;
+    if (!native || (command.offset ?? 0) !== 0 || !Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > NATIVE_FILE_PREVIEW_BYTES[native]) {
+      return fail("invalid_request");
+    }
+    const active = [...this.#pulls.values()].filter(pull => pull.preview);
+    const duplicate = active.find(pull => pull.deviceId === deviceId && pull.runtimeId === runtimeId && pull.commandId === commandId);
+    if (duplicate) { this.#publishPullStarted(duplicate); return true; }
+    const preparation = this.#preparingPreviews.get(deviceId);
+    if (preparation) {
+      if (preparation.commandId === commandId || preparation.next?.commandId === commandId) return true;
+      // Keep at most the latest explicit selection while an obsolete snapshot finishes off-thread.
+      preparation.abandoned = true;
+      preparation.next?.discard();
+      return await new Promise(resolve => {
+        preparation.next = { commandId, discard: () => resolve(false),
+          run: () => { void this.#offerPreview(deviceId, runtimeId, commandId, command, maxBytes).then(resolve); } };
+      });
+    }
+    if (this.#previewDevices(deviceId) >= MAX_HOST_PREVIEWS) return fail("busy");
+    // A new explicit selection supersedes only this device's previous *preview*, never its downloads.
+    for (const pull of active) if (pull.deviceId === deviceId) this.#removePull(pull);
+    this.#abandonWeb(deviceId);
+    const pending: PreparingPreview = { commandId, abandoned: false };
+    this.#preparingPreviews.set(deviceId, pending);
+    try {
+      const referenceId = command.type === "file.download" ? command.path : undefined;
+      const indexed = command.type === "artifact.download" ? this.#index.get(command.artifactId) : undefined;
+      const reference = referenceId?.startsWith(MESSAGE_FILE_PREFIX)
+        ? await this.#options.resolvePreviewReference?.(referenceId, deviceId) : undefined;
+      if (pending.abandoned) return false;
+      const path = indexed?.path ?? reference?.path;
+      if (!path) return fail("unavailable");
+      const fileName = indexed?.fileName ?? safeDownloadFileName(path);
+      const extension = extname(fileName).toLowerCase();
+      if (native !== nativeFilePreviewFormat(fileName)) return fail("unsupported");
+      const result = await readNativeFilePreview(path, native, maxBytes, reference?.identity);
+      if (pending.abandoned) return false;
+      if ("reason" in result) return fail(result.reason);
+      const transferId = randomUUID();
+      const pull: ActivePull = {
+        deviceId, runtimeId, commandId, transferId, startOffset: 0, cancelled: false,
+        artifact: { artifactId: indexed?.artifactId ?? randomUUID(), fileName, mimeType: MIME_TYPES[extension] ?? "application/octet-stream", path,
+          size: result.bytes.byteLength, sha256: result.sha256, ...(referenceId === undefined ? {} : { referenceId }) },
+        lastActivityAt: Date.now(), startedAt: Date.now(), reads: 0, preview: { format: native, bytes: result.bytes, deadline: this.#previewDeadline(transferId) },
+      };
+      this.#pulls.set(transferId, pull);
+      this.#publishPullStarted(pull);
+      return true;
+    } catch { return pending.abandoned ? false : fail("unavailable"); }
+    finally {
+      this.#preparingPreviews.delete(deviceId);
+      pending.next?.run();
+    }
+  }
+
+  /**
+   * FILE-PREVIEW-03. One response of an open page: the entry, or one file its offline WebView asked for.
+   * The reply carries the first range, so a small resource costs one round trip; the rest is receiver-driven.
+   */
+  async #offerWebPreview(deviceId: string, runtimeId: string, commandId: string, command: DownloadCommand, web: WebPreviewRequest): Promise<boolean> {
+    const fail = (reason: PreviewFailed["reason"]): false => {
+      this.#options.publishMessage?.(deviceId, { type: "file.preview.failed", protocolVersion: PROTOCOL_VERSION, runtimeId, commandId, reason });
+      return false;
+    };
+    if (!commandId || commandId.length > 128) return false;
+    const existing = this.#pulls.get(web.transferId);
+    if (existing !== undefined || this.#preparingWeb.has(web.transferId)) {
+      if (existing?.deviceId === deviceId && existing.commandId === commandId) { this.#publishPullStarted(existing); return true; }
+      return this.#preparingWeb.get(web.transferId)?.commandId === commandId ? true : fail("invalid_request");
+    }
+    if ((command.offset ?? 0) !== 0) return fail("invalid_request");
+    // Opening another page (or another file) supersedes every earlier preview of this device, never its downloads.
+    for (const pull of this.#pulls.values()) if (pull.deviceId === deviceId && pull.preview && pull.preview.page !== web.page) this.#removePull(pull);
+    this.#abandonWeb(deviceId, web.page);
+    const pending = this.#preparingPreviews.get(deviceId);
+    if (pending) { pending.abandoned = true; pending.next?.discard(); delete pending.next; }
+    const sameDevice = [...this.#pulls.values()].filter(pull => pull.deviceId === deviceId && pull.preview).length +
+      [...this.#preparingWeb.values()].filter(entry => entry.deviceId === deviceId).length;
+    const held = [...this.#pulls.values()].reduce((total, pull) => total + (pull.preview?.page !== undefined ? pull.preview.bytes.byteLength : 0), 0);
+    if (sameDevice >= MAX_WEB_TRANSFERS_PER_DEVICE || held >= MAX_WEB_PREVIEW_HOST_BYTES || this.#previewDevices(deviceId) >= MAX_HOST_PREVIEWS) return fail("busy");
+    const preparing: PreparingWebPreview = { deviceId, page: web.page, commandId, abandoned: false };
+    this.#preparingWeb.set(web.transferId, preparing);
+    try {
+      const referenceId = command.type === "file.download" ? command.path : undefined;
+      const indexed = command.type === "artifact.download" ? this.#index.get(command.artifactId) : undefined;
+      const reference = referenceId?.startsWith(MESSAGE_FILE_PREFIX)
+        ? await this.#options.resolvePreviewReference?.(referenceId, deviceId) : undefined;
+      if (preparing.abandoned) return false;
+      const entry = indexed?.path ?? reference?.path;
+      if (!entry) return fail("unavailable");
+      const target = await locateWebPreview(entry, reference?.site, web.resource);
+      if (preparing.abandoned) return false;
+      if ("reason" in target) return fail(target.reason);
+      const result = await readWebPreview(target, web.resource === undefined ? reference?.identity : undefined);
+      if (preparing.abandoned) return false;
+      if ("reason" in result) return fail(result.reason);
+      const artifactId = indexed?.artifactId ?? randomUUID();
+      const reply: PreviewStarted = { type: "file.preview.started", protocolVersion: PROTOCOL_VERSION, runtimeId, commandId, transferId: web.transferId,
+        artifactId, format: "web", size: result.body.byteLength, sha256: result.sha256, contentSize: result.contentSize,
+        encoding: result.encoding, mimeType: result.mimeType, resource: target.resource,
+        ...(referenceId === undefined ? {} : { referenceId }) };
+      if (web.ifNoneMatch === result.sha256) {
+        this.#options.publishMessage?.(deviceId, { ...reply, notModified: true });
+        return true;
+      }
+      const pull: ActivePull = {
+        deviceId, runtimeId, commandId, transferId: web.transferId, startOffset: 0, cancelled: false,
+        artifact: { artifactId, fileName: safeDownloadFileName(target.path), mimeType: result.mimeType, path: target.path,
+          size: result.body.byteLength, sha256: result.sha256, ...(referenceId === undefined ? {} : { referenceId }) },
+        lastActivityAt: Date.now(), startedAt: Date.now(), reads: 1,
+        preview: { format: "web", bytes: result.body, deadline: this.#previewDeadline(web.transferId), page: web.page, reply },
+      };
+      this.#pulls.set(web.transferId, pull);
+      this.#options.publishMessage?.(deviceId, reply);
+      this.#options.publishBinary(deviceId, encodeArtifactChunkFrame({ runtimeId, transferId: web.transferId, offset: 0,
+        data: result.body.subarray(0, Math.min(FILE_PREVIEW_CHUNK_BYTES, result.body.byteLength)) }));
+      return true;
+    } catch { return preparing.abandoned ? false : fail("unavailable"); }
+    finally { this.#preparingWeb.delete(web.transferId); }
+  }
+
+  /** Other devices currently holding or preparing preview bodies. */
+  #previewDevices(deviceId: string): number {
+    const devices = new Set<string>();
+    for (const pull of this.#pulls.values()) if (pull.preview) devices.add(pull.deviceId);
+    for (const key of this.#preparingPreviews.keys()) devices.add(key);
+    for (const entry of this.#preparingWeb.values()) devices.add(entry.deviceId);
+    devices.delete(deviceId);
+    return devices.size;
+  }
+
+  /** Abandon this device's web responses still being prepared, except those of `keepPage`. */
+  #abandonWeb(deviceId: string, keepPage?: string): void {
+    for (const entry of this.#preparingWeb.values()) if (entry.deviceId === deviceId && entry.page !== keepPage) entry.abandoned = true;
+  }
+
+  #previewDeadline(transferId: string): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      const pull = this.#pulls.get(transferId);
+      if (!pull?.preview) return;
+      this.#removePull(pull);
+      this.#options.publishMessage?.(pull.deviceId, { type: "file.preview.failed", protocolVersion: PROTOCOL_VERSION,
+        runtimeId: pull.runtimeId, commandId: pull.commandId, reason: "transfer_failed" });
+    }, PREVIEW_IDLE_MS);
+    timer.unref();
+    return timer;
+  }
+
+  #removePull(pull: ActivePull): void {
+    pull.cancelled = true;
+    this.#pulls.delete(pull.transferId);
+    if (pull.preview) clearTimeout(pull.preview.deadline);
+    else {
+      this.#commands.set(pull.commandId, { transferId: pull.transferId, terminal: true });
+      this.#trimCommands();
+    }
+  }
+
   /**
    * 一次 `artifact.read`：按范围读盘并回一个分片帧。
    *
@@ -325,12 +527,14 @@ export class HostDownloadService {
     }
     if (active.deviceId !== deviceId) return;
     active.lastActivityAt = Date.now();
+    if (active.preview) { clearTimeout(active.preview.deadline); active.preview.deadline = this.#previewDeadline(active.transferId); }
     const end = request.offset + request.length;
-    if (request.length < 1 || request.length > ARTIFACT_CHUNK_BYTES || end > active.artifact.size) {
+    if (request.offset < 0 || request.length < 1 || request.length > (active.preview ? FILE_PREVIEW_CHUNK_BYTES : ARTIFACT_CHUNK_BYTES) || end > active.artifact.size) {
       this.#publishReadFailed(active, request.requestId, "range_out_of_bounds");
       return;
     }
-    const data = await readRange(active.artifact.path, request.offset, request.length).catch(() => undefined);
+    const data = active.preview ? active.preview.bytes.subarray(request.offset, end)
+      : await readRange(active.artifact.path, request.offset, request.length).catch(() => undefined);
     // 读盘期间可能被取消/回收/换设备：结果作废，不发帧。
     if (this.#pulls.get(request.transferId) !== active || active.cancelled) return;
     if (data === undefined) {
@@ -350,9 +554,7 @@ export class HostDownloadService {
   handleDone(deviceId: string, transferId: string): boolean {
     const active = this.#pulls.get(transferId);
     if (active === undefined || active.deviceId !== deviceId) return false;
-    this.#pulls.delete(transferId);
-    this.#commands.set(active.commandId, { transferId, terminal: true });
-    this.#trimCommands();
+    this.#removePull(active);
     this.#options.log?.(
       `下载完成（pull）：${active.artifact.fileName} ${active.artifact.size} 字节，` +
       `${active.reads} 次范围请求，${Date.now() - active.startedAt}ms`,
@@ -371,6 +573,14 @@ export class HostDownloadService {
   }
 
   #publishPullStarted(active: ActivePull): void {
+    if (active.preview?.reply) { this.#options.publishMessage?.(active.deviceId, active.preview.reply); return; }
+    if (active.preview) {
+      this.#options.publishMessage?.(active.deviceId, { type: "file.preview.started", protocolVersion: PROTOCOL_VERSION,
+        runtimeId: active.runtimeId, commandId: active.commandId, transferId: active.transferId,
+        artifactId: active.artifact.artifactId, format: active.preview.format, size: active.artifact.size, sha256: active.artifact.sha256,
+        ...(active.artifact.referenceId === undefined ? {} : { referenceId: active.artifact.referenceId }) });
+      return;
+    }
     this.#options.publishEvent(active.deviceId, active.runtimeId, {
       type: "artifact.started",
       commandId: active.commandId,
@@ -389,10 +599,9 @@ export class HostDownloadService {
 
   /** 手机静默消失时回收 pull 上下文（不持资源，只是别让它占着并发名额）。 */
   #sweepIdlePulls(now: number): void {
-    for (const [transferId, active] of [...this.#pulls]) {
-      if (now - active.lastActivityAt <= PULL_IDLE_TIMEOUT_MS) continue;
-      this.#pulls.delete(transferId);
-      this.#commands.set(active.commandId, { transferId, terminal: true });
+    for (const active of this.#pulls.values()) {
+      if (active.preview || now - active.lastActivityAt <= PULL_IDLE_TIMEOUT_MS) continue;
+      this.#removePull(active);
     }
   }
 
@@ -417,25 +626,21 @@ export class HostDownloadService {
     const pull = this.#pulls.get(command.transferId);
     if (pull === undefined) return false;
     if (pull.runtimeId !== runtimeId || pull.deviceId !== deviceId) return false;
-    if (command.type === "artifact.cancel") {
-      pull.cancelled = true;
-      this.#pulls.delete(command.transferId);
-      this.#commands.set(pull.commandId, { transferId: command.transferId, terminal: true });
-      this.#trimCommands();
-    }
+    this.#removePull(pull);
     // pull 路径上没有 ack：进度由设备下一个 read 表达，忽略 ack 即可。
     return true;
   }
 
   /** 一台设备的链路没了：它名下的下载提前收场。 */
   releaseDevice(deviceId: string): void {
-    for (const [transferId, pull] of [...this.#pulls]) {
-      if (pull.deviceId !== deviceId) continue;
-      pull.cancelled = true;
-      this.#pulls.delete(transferId);
-      this.#commands.set(pull.commandId, { transferId, terminal: true });
+    this.#abandonWeb(deviceId);
+    const pending = this.#preparingPreviews.get(deviceId);
+    if (pending) {
+      pending.abandoned = true;
+      pending.next?.discard();
+      delete pending.next;
     }
-    this.#trimCommands();
+    for (const pull of this.#pulls.values()) if (pull.deviceId === deviceId) this.#removePull(pull);
   }
 
   /**
@@ -448,9 +653,12 @@ export class HostDownloadService {
     const active = this.#pulls.get(transferId);
     if (active === undefined) return false;
     this.#options.log?.(`中继报告下载路径失效：${active.artifact.fileName} ${reason}`);
-    this.#pulls.delete(transferId);
-    this.#commands.set(active.commandId, { transferId, terminal: true });
-    this.#trimCommands();
+    this.#removePull(active);
+    if (active.preview) {
+      this.#options.publishMessage?.(active.deviceId, { type: "file.preview.failed", protocolVersion: PROTOCOL_VERSION,
+        runtimeId: active.runtimeId, commandId: active.commandId, reason: "transfer_failed" });
+      return true;
+    }
     // 用 `artifact.failed`（不是 `command.result`）：手机按 transferId 把这条任务标成可续传。
     this.#options.publishEvent(active.deviceId, active.runtimeId, {
       type: "artifact.failed",
@@ -470,12 +678,17 @@ export class HostDownloadService {
    */
   failDeviceTransfers(deviceId: string, reason: string): number {
     let failed = 0;
-    for (const [transferId, pull] of [...this.#pulls]) {
+    this.#abandonWeb(deviceId);
+    const pending = this.#preparingPreviews.get(deviceId);
+    if (pending) {
+      pending.abandoned = true;
+      pending.next?.discard();
+      delete pending.next;
+    }
+    for (const pull of this.#pulls.values()) {
       if (pull.deviceId !== deviceId) continue;
       this.#options.log?.(`中继报告设备离线：${pull.artifact.fileName} ${reason}（pull）`);
-      pull.cancelled = true;
-      this.#pulls.delete(transferId);
-      this.#commands.set(pull.commandId, { transferId, terminal: true });
+      this.#removePull(pull);
       failed += 1;
     }
     this.#trimCommands();

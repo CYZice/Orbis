@@ -27,14 +27,65 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 
 /** Design alignment: settings expose consequences before a transport-changing write. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: Boolean,
-    onApplyProtocol: (RelayTransportMode) -> Unit) {
-    var protocolOpen by rememberSaveable { mutableStateOf(false) }
+    model: RemoteViewModel? = null,
+    onOpenAgent: () -> Unit = {},
+    onOpenResources: (() -> Unit)? = null) {
+    var fallbackResourcesOpen by rememberSaveable { mutableStateOf(false) }
     var languageOpen by rememberSaveable { mutableStateOf(false) }
+    var voiceOpen by remember { mutableStateOf(false) }
+    var extensionsOpen by rememberSaveable { mutableStateOf(false) }
+    var telemetryEnabled by remember(state.hostId) { mutableStateOf(false) }
+    var telemetryStatus by remember(state.hostId) { mutableStateOf(L10n.tr("正在读取设置…")) }
+    var telemetryAvailable by remember(state.hostId) { mutableStateOf(false) }
+    var telemetryBusy by remember(state.hostId) { mutableStateOf(false) }
+    val telemetryScope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var voiceApiEnabled by remember { mutableStateOf(false) }
+    LaunchedEffect(context) {
+        try { voiceApiEnabled = VoiceCleanupApiStore(context).load() != null }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) { }
+    }
+    LaunchedEffect(model, state.hostId, state.connection) {
+        if (model == null || !model.hasActiveRelayPairing()) {
+            telemetryStatus = L10n.tr("配对 Relay 后可设置")
+            telemetryAvailable = false
+            return@LaunchedEffect
+        }
+        telemetryStatus = L10n.tr("正在读取设置…")
+        try {
+            val enabled = model.relayTelemetryConsent()
+            telemetryAvailable = enabled != null
+            if (enabled == null) telemetryStatus = L10n.tr("此 Relay 不支持遥测设置")
+            else { telemetryEnabled = enabled; telemetryStatus = "" }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) {
+            telemetryAvailable = false
+            telemetryStatus = L10n.tr("无法读取遥测设置")
+        }
+    }
+    if (fallbackResourcesOpen) {
+        ResourceManagerScreen(
+            snapshot = state.hostResourceSnapshot,
+            loading = state.hostResourcesLoading,
+            actionBusy = state.hostResourceActionBusy,
+            errorMessage = state.hostResourceError,
+            connected = state.e2eReady && state.connection == RelayConnection.ONLINE,
+            supported = state.supportsHostResources,
+            onBack = { fallbackResourcesOpen = false },
+            onRefresh = { model?.refreshHostResources() },
+            onRunAction = { act -> model?.runHostResourceAction(act) },
+            onDismissError = { model?.clearHostResourceError() },
+            onOpenSession = { rid -> fallbackResourcesOpen = false; model?.selectRuntime(rid) },
+        )
+        return
+    }
     Scaffold(containerColor = MaterialTheme.colorScheme.surface, topBar = {
         RemoteTopAppBar(title = { Text(L10n.tr("设置"), fontWeight = FontWeight.SemiBold) }, navigationIcon = {
             if (!root) NeumorphIconButton(onBack, OrbisSymbols.ArrowBack, L10n.tr("返回"))
@@ -62,8 +113,59 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 }
                 ConnectionMetricRow(L10n.tr("当前阶段"), connectionPhaseText(state))
                 ConnectionMetricRow(L10n.tr("端到端延迟"), connectionLatencyText(state))
-                SettingsRow(L10n.tr("连接协议"), "", "settings-protocol", value = protocolName(state.relayTransportMode),
-                    minHeight = 56.dp, onClick = { protocolOpen = true })
+                SettingsRow(L10n.tr("资源管理"), "", "settings-resources",
+                    value = state.hostResourceSnapshot?.let { formatResourceBytes(it.summary.trackedBytes) } ?: "",
+                    minHeight = 56.dp, onClick = { if (onOpenResources != null) onOpenResources() else fallbackResourcesOpen = true })
+                }
+            }
+            SettingsGroup("Agent", padding = 8.dp, tag = "settings-agent-enablement") {
+                SettingsRow("Agent", "", "settings-open-agent", onClick = onOpenAgent)
+                SettingsRow(L10n.tr("Skill 与 MCP"), "", "settings-open-extensions", onClick = { extensionsOpen = true })
+            }
+            SettingsGroup(L10n.tr("语音"), padding = 8.dp) {
+                SettingsRow(L10n.tr("语音清理"), L10n.tr(if (voiceApiEnabled) "自定义模型 API" else "手机本地规则"),
+                    "settings-voice-cleanup", onClick = { voiceOpen = true })
+            }
+            SettingsGroup(L10n.tr("隐私"), padding = 8.dp, tag = "settings-privacy-group") {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        val telemetryTitle = L10n.tr("设备使用统计")
+                        Text(telemetryTitle, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                        InlineInfoButton(
+                            title = telemetryTitle,
+                            message = L10n.tr("Relay 会汇总活跃设备数量，以了解有多少人在使用并规划服务器开支。开启后，Relay 还会统计此设备的收发流量、连接次数和时长。遥测不会收集聊天内容、文件内容或密码。"),
+                            tag = "settings-device-telemetry-info",
+                        )
+                        Switch(
+                            checked = telemetryEnabled,
+                            enabled = telemetryAvailable && !telemetryBusy && model != null,
+                            onCheckedChange = { requested ->
+                                val currentModel = model
+                                if (currentModel != null) {
+                                    telemetryBusy = true
+                                    telemetryScope.launch {
+                                        try {
+                                            val result = currentModel.setRelayTelemetryConsent(requested)
+                                            if (result == null) {
+                                                telemetryAvailable = false
+                                                telemetryStatus = L10n.tr("此 Relay 不支持遥测设置")
+                                            } else {
+                                                telemetryEnabled = result
+                                                telemetryStatus = ""
+                                            }
+                                        } catch (_: Exception) {
+                                            telemetryStatus = L10n.tr("无法保存遥测设置")
+                                        } finally { telemetryBusy = false }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.testTag("settings-device-telemetry").semantics { contentDescription = telemetryTitle },
+                        )
+                    }
+                    if (telemetryBusy || telemetryStatus.isNotEmpty()) {
+                        Text(if (telemetryBusy) L10n.tr("正在保存设置…") else telemetryStatus,
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
             SettingsGroup(L10n.tr("外观")) { AppearancePicker() }
@@ -71,12 +173,62 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 SettingsRow(L10n.tr("语言"), if (AppLocalization.language == AppLanguage.Chinese) "简体中文" else "English",
                     "settings-language", onClick = { languageOpen = true })
             }
-            AppUpdateSettings()
+            SettingsGroup(L10n.tr("版本"), padding = 16.dp, spacing = 12.dp, tag = "settings-version-group") {
+                val availableUpdate = AppUpdateController.availableUpdate
+                val checking = AppUpdateController.checking
+                val currentVersionText = "v${AppUpdateController.currentVersionName.removePrefix("v")}"
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(L10n.tr("当前版本"), style = MaterialTheme.typography.titleMedium)
+                        val subtitle = when {
+                            availableUpdate != null -> L10n.tr("发现新版本 {0}", availableUpdate.versionTag)
+                            checking -> L10n.tr("正在检查更新…")
+                            AppUpdateController.manualNotice == AppUpdateManualNotice.UpToDate -> L10n.tr("已是最新版本")
+                            AppUpdateController.manualNotice == AppUpdateManualNotice.CheckFailed -> L10n.tr("无法检查更新，请稍后重试")
+                            else -> ""
+                        }
+                        if (subtitle.isNotEmpty()) {
+                            val subColor = when {
+                                availableUpdate != null -> LocalOrbisPalette.current.warning
+                                AppUpdateController.manualNotice == AppUpdateManualNotice.CheckFailed -> MaterialTheme.colorScheme.error
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            Text(subtitle, style = MaterialTheme.typography.labelMedium, color = subColor)
+                        }
+                    }
+                    Text(
+                        currentVersionText,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (availableUpdate != null) {
+                    NeumorphActionButton(
+                        onClick = { AppUpdateController.startUpdate(context) },
+                        text = L10n.tr("立即更新"),
+                        icon = Icons.Rounded.Download,
+                        enabled = AppUpdateController.phase == AppUpdateUiPhase.Idle,
+                        modifier = Modifier.fillMaxWidth().testTag("settings-update-app"),
+                    )
+                }
+                NeumorphTextButton(
+                    text = if (checking) L10n.tr("正在检查更新…") else L10n.tr("检查更新"),
+                    onClick = { AppUpdateController.checkManual(context) },
+                    icon = Icons.Rounded.Refresh,
+                    enabled = !checking,
+                    modifier = Modifier.fillMaxWidth().testTag("settings-check-updates"),
+                )
+            }
         }
     }
-    if (protocolOpen) ProtocolChoiceSheet(state.relayTransportMode, state.hostId != null, { protocolOpen = false }) {
-        protocolOpen = false; onApplyProtocol(it)
+    if (voiceOpen && model != null) VoiceCleanupSettings(model, onDismiss = { voiceOpen = false }) {
+        voiceApiEnabled = it; voiceOpen = false
     }
+    if (extensionsOpen && model != null) AgentExtensionsSheet(state, model) { extensionsOpen = false }
     if (languageOpen) OrbisChoiceSheet(title = L10n.tr("语言"), onDismiss = { languageOpen = false }) {
         AppLanguage.entries.forEach { choice ->
             val label = when (choice) { AppLanguage.System -> L10n.tr("跟随手机"); AppLanguage.Chinese -> "简体中文"; AppLanguage.English -> "English" }
@@ -121,29 +273,6 @@ private fun SettingsRow(title: String, sub: String, tag: String, value: String? 
         value?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1, softWrap = false) }
         Icon(OrbisSymbols.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
-    }
-}
-
-internal fun protocolName(mode: RelayTransportMode) = when (mode) {
-    RelayTransportMode.AUTO -> L10n.tr("自动")
-    RelayTransportMode.QUIC -> "QUIC"
-    RelayTransportMode.WS -> "WebSocket"
-}
-
-@Composable
-internal fun ProtocolChoiceSheet(current: RelayTransportMode, enabled: Boolean, onDismiss: () -> Unit,
-    onApply: (RelayTransportMode) -> Unit) {
-    var selected by remember(current) { mutableStateOf(current) }
-    OrbisChoiceSheet(L10n.tr("连接协议"), onDismiss) {
-        listOf(RelayTransportMode.AUTO, RelayTransportMode.QUIC, RelayTransportMode.WS).forEach { mode ->
-            ChoiceRow(protocolName(mode), "", selected == mode, "relay-mode-${mode.name}",
-                trailingContent = if (mode == RelayTransportMode.QUIC) {
-                    { InlineInfoButton(L10n.tr("当前网络不支持 QUIC 时无法连接"), "QUIC") }
-                } else null) { selected = mode }
-        }
-        NeumorphActionButton(text = if (selected == current) L10n.tr("当前使用") else L10n.tr("切换到 {0} 并重连", protocolName(selected)),
-            enabled = enabled && selected != current, modifier = Modifier.fillMaxWidth().testTag("protocol-apply"),
-            onClick = { onApply(selected) })
     }
 }
 

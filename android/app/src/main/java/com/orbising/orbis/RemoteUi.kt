@@ -23,6 +23,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.ProvideTextStyle
+import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldColors
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -114,6 +115,14 @@ internal fun NeumorphMenuItem(
     }
 }
 
+@Composable
+internal fun RuntimeCloseDialog(plan: RuntimeClosePlan, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    NeumorphDialog(onDismissRequest = onDismiss,
+        title = { Text(plan.dialogTitle) }, text = { Text(plan.message) },
+        dismissButton = { NeumorphTextButton(L10n.tr("取消"), onDismiss) },
+        confirmButton = { NeumorphTextButton(plan.actionTitle, onConfirm, danger = !plan.viewOnly) })
+}
+
 /** Keep the native modal semantics; use a soft raised slab and wrapping actions inside it. */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -135,24 +144,22 @@ internal fun NeumorphDialog(
     } }, properties = properties, modifier = Modifier.padding(vertical = 12.dp).heightIn(max = maxDialogHeight).graphicsLayer {
         alpha = entrance.value; scaleX = 0.96f + 0.04f * entrance.value; scaleY = scaleX
     }) {
-        CompositionLocalProvider(LocalOrbisSurface provides null) {
-            NeumorphSurface(shape = shape, shadowScale = 1.1f, contentPadding = 16.dp) {
-                Column(Modifier.heightIn(max = maxDialogHeight), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                    ProvideTextStyle(MaterialTheme.typography.titleLarge, title)
-                    Box(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                        ProvideTextStyle(MaterialTheme.typography.bodyMedium, text)
-                    }
-                    FlowRow(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        CompositionLocalProvider(LocalModalCommit provides { action -> scope.launch {
-                            entrance.animateTo(0f, tween(InteractionMotion.duration(InteractionMotion.Exit))); action()
-                        } }) {
-                            dismissButton?.invoke()
-                            confirmButton()
-                        }
+        OrbisModalSurface(shape = shape, contentPadding = 16.dp) {
+            Column(Modifier.heightIn(max = maxDialogHeight), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                ProvideTextStyle(MaterialTheme.typography.titleLarge, title)
+                Box(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                    ProvideTextStyle(MaterialTheme.typography.bodyMedium, text)
+                }
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CompositionLocalProvider(LocalModalCommit provides { action -> scope.launch {
+                        entrance.animateTo(0f, tween(InteractionMotion.duration(InteractionMotion.Exit))); action()
+                    } }) {
+                        dismissButton?.invoke()
+                        confirmButton()
                     }
                 }
             }

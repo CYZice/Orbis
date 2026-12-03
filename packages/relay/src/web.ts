@@ -1,10 +1,13 @@
-import { readFile, stat } from "node:fs/promises";
+import { lstat, readdir, readFile } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
 import { jsonResponse } from "./http-utils.js";
+
+const wechatGroupQrPath = "/downloads/wechat-group.png";
+const bundledWechatGroupQrPath = "/assets/promo/weixinqrcode.png";
 
 const assets = {
   "/": ["index.html", "text/html; charset=utf-8"],
@@ -54,6 +57,7 @@ const assets = {
   "/assets/promo/icons/material-palette.svg": ["promo/icons/material-palette.svg", "image/svg+xml"],
   "/assets/promo/icons/material-download.svg": ["promo/icons/material-download.svg", "image/svg+xml"],
   "/assets/promo/icons/material-desktop.svg": ["promo/icons/material-desktop.svg", "image/svg+xml"],
+  "/assets/promo/icons/wechat.svg": ["promo/icons/wechat.svg", "image/svg+xml"],
   "/assets/promo/icons/arrow-up-left.svg": ["promo/icons/arrow-up-left.svg", "image/svg+xml"],
   "/assets/promo/icons/bubble-alert.svg": ["promo/icons/bubble-alert.svg", "image/svg+xml"],
   "/assets/promo/icons/clipboard.svg": ["promo/icons/clipboard.svg", "image/svg+xml"],
@@ -63,7 +67,6 @@ const assets = {
   "/assets/promo/icons/power.svg": ["promo/icons/power.svg", "image/svg+xml"],
   "/assets/promo/icons/server.svg": ["promo/icons/server.svg", "image/svg+xml"],
   "/assets/promo/icons/shield.svg": ["promo/icons/shield.svg", "image/svg+xml"],
-  "/assets/promo/agents/claude.svg": ["promo/agents/claude.svg", "image/svg+xml"],
   "/assets/promo/agents/codex.svg": ["promo/agents/codex.svg", "image/svg+xml"],
   "/assets/promo/orbis-mark-ios.png": ["promo/orbis-mark-ios.png", "image/png"],
   "/assets/promo/agents/NOTICES.txt": ["promo/agents/NOTICES.txt", "text/plain; charset=utf-8"],
@@ -71,10 +74,11 @@ const assets = {
   "/assets/promo/agents/lobe-claudecode-color.svg": ["promo/agents/lobe-claudecode-color.svg", "image/svg+xml"],
   "/assets/promo/agents/lobe-codex-color.svg": ["promo/agents/lobe-codex-color.svg", "image/svg+xml"],
   "/assets/promo/agents/lobe-hermesagent.svg": ["promo/agents/lobe-hermesagent.svg", "image/svg+xml"],
-  "/assets/promo/agents/lobe-kimi-color.svg": ["promo/agents/lobe-kimi-color.svg", "image/svg+xml"],
+  "/assets/promo/agents/kimi-code.svg": ["promo/agents/kimi-code.svg", "image/svg+xml"],
+  "/assets/promo/agents/antigravity.svg": ["promo/agents/antigravity.svg", "image/svg+xml"],
   "/assets/promo/agents/lobe-openclaw-color.svg": ["promo/agents/lobe-openclaw-color.svg", "image/svg+xml"],
-  "/assets/promo/agents/lobe-opencode.svg": ["promo/agents/lobe-opencode.svg", "image/svg+xml"],
-  "/assets/promo/agents/lobe-zai.svg": ["promo/agents/lobe-zai.svg", "image/svg+xml"],
+  "/assets/promo/agents/opencode-light.svg": ["promo/agents/opencode-light.svg", "image/svg+xml"],
+  "/assets/promo/agents/opencode-dark.svg": ["promo/agents/opencode-dark.svg", "image/svg+xml"],
   "/assets/promo/agents/omp-icon.svg": ["promo/agents/omp-icon.svg", "image/svg+xml"],
   "/assets/promo/agents/pi.svg": ["promo/agents/pi.svg", "image/svg+xml"],
   "/assets/promo/agents/si-github.svg": ["promo/agents/si-github.svg", "image/svg+xml"],
@@ -105,8 +109,21 @@ const assets = {
   "/assets/promo/orbis-ring.png": ["promo/orbis-ring.png", "image/png"],
   "/assets/promo/orbis-symbol-2048.png": ["promo/orbis-symbol-2048.png", "image/png"],
   "/assets/promo/qr-orbising.svg": ["promo/qr-orbising.svg", "image/svg+xml"],
+  [bundledWechatGroupQrPath]: ["promo/weixinqrcode.png", "image/png"],
 } as const;
 export const downloadNames = [
+  "OrbisHost-0.1.30-windows-x64-setup.exe", "OrbisHost-0.1.30-windows-x64.zip",
+  "OrbisHost-0.1.30-macos-arm64.dmg", "OrbisHost-0.1.30-macos-x64.dmg",
+  "OrbisHost-0.1.29-windows-x64-setup.exe", "OrbisHost-0.1.29-windows-x64.zip",
+  "OrbisHost-0.1.29-macos-arm64.dmg", "OrbisHost-0.1.29-macos-x64.dmg",
+  "OrbisHost-0.1.28-windows-x64-setup.exe", "OrbisHost-0.1.28-windows-x64.zip",
+  "OrbisHost-0.1.28-macos-arm64.dmg", "OrbisHost-0.1.28-macos-x64.dmg",
+  "OrbisHost-0.1.27-windows-x64-setup.exe", "OrbisHost-0.1.27-windows-x64.zip",
+  "OrbisHost-0.1.27-macos-arm64.dmg", "OrbisHost-0.1.27-macos-x64.dmg",
+  "OrbisHost-0.1.26-windows-x64-setup.exe", "OrbisHost-0.1.26-windows-x64.zip",
+  "OrbisHost-0.1.26-macos-arm64.dmg", "OrbisHost-0.1.26-macos-x64.dmg",
+  "OrbisHost-0.1.25-windows-x64-setup.exe", "OrbisHost-0.1.25-windows-x64.zip",
+  "OrbisHost-0.1.25-macos-arm64.dmg", "OrbisHost-0.1.25-macos-x64.dmg",
   "OrbisHost-0.1.24-windows-x64-setup.exe", "OrbisHost-0.1.24-windows-x64.zip",
   "OrbisHost-0.1.24-macos-arm64.dmg", "OrbisHost-0.1.24-macos-x64.dmg",
   "OrbisHost-0.1.23-windows-x64-setup.exe", "OrbisHost-0.1.23-windows-x64.zip",
@@ -151,7 +168,17 @@ const AndroidReleaseMetadataSchema = z.strictObject({
   version: z.string().regex(/^\d+\.\d+\.\d+$/),
   versionCode: z.number().int().positive(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  universalSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
+
+const IosReleaseMetadataSchema = z.strictObject({
+  version: z.string().regex(/^\d+\.\d+\.\d+$/),
+  build: z.union([z.number().int().positive(), z.string().regex(/^\d+$/)]).transform(value => String(value)).optional(),
+  url: z.string().url().refine(value => value.startsWith("https://")).optional(),
+});
+
+// Linux assets are installed by the checked release staging path. Do not expose arbitrary files.
+const linuxHostName = /^OrbisHost-\d+\.\d+\.\d+-linux-(?:x64|arm64)-cli\.tar\.gz$/u;
 
 async function readAndroidReleaseMetadata(directory?: string): Promise<z.infer<typeof AndroidReleaseMetadataSchema> | undefined> {
   if (!directory) return undefined;
@@ -164,17 +191,36 @@ async function readAndroidReleaseMetadata(directory?: string): Promise<z.infer<t
   }
 }
 
+async function readIosReleaseMetadata(directory?: string): Promise<z.infer<typeof IosReleaseMetadataSchema> | undefined> {
+  if (!directory) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(await readFile(join(directory, "orbis-ios.version.json"), "utf8"));
+    const result = IosReleaseMetadataSchema.safeParse(parsed);
+    return result.success ? result.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Only explicitly listed web assets and release artifacts can be served. */
 export async function createWebHandler(downloadsDir?: string, androidDir?: string): Promise<(request: IncomingMessage, response: ServerResponse, path: string) => Promise<boolean>> {
   const contents = new Map(await Promise.all(Object.entries(assets).map(async ([path, [file, type]]) => [path, { data: await readFile(new URL(`./web/${file}`, import.meta.url)), type }] as const)));
   const downloads: Array<{ name: string; bytes: number; sha256: string; url: string; checksumUrl: string }> = [];
   if (downloadsDir) {
-    for (const name of downloadNames) {
+    const entries = await readdir(downloadsDir).catch((error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
+      throw error;
+    });
+    const linuxNames = entries.filter(name => linuxHostName.test(name));
+    for (const name of [...downloadNames, ...linuxNames]) {
       try {
-        const info = await stat(join(downloadsDir, name));
-        const sha256 = (await readFile(join(downloadsDir, `${name}.sha256`), "utf8")).trim().split(/\s+/)[0]!;
-        if (!info.isFile() || !/^[a-f0-9]{64}$/i.test(sha256)) throw new Error(`Invalid release artifact: ${name}`);
-        downloads.push({ name, bytes: info.size, sha256, url: `downloads/${name}`, checksumUrl: `downloads/${name}.sha256` });
+        const info = await lstat(join(downloadsDir, name));
+        const sum = join(downloadsDir, `${name}.sha256`);
+        if (!info.isFile() || !(await lstat(sum)).isFile()) throw new Error(`Invalid release artifact: ${name}`);
+        const [sha256, checksumName, ...extra] = (await readFile(sum, "utf8")).trim().split(/\s+/);
+        if (!sha256 || !/^[a-f0-9]{64}$/i.test(sha256) || checksumName !== name || extra.length) throw new Error(`Invalid release checksum: ${name}`);
+        const url = `${linuxHostName.test(name) ? "./" : ""}downloads/${name}`;
+        downloads.push({ name, bytes: info.size, sha256, url, checksumUrl: `${url}.sha256` });
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
       }
@@ -184,24 +230,36 @@ export async function createWebHandler(downloadsDir?: string, androidDir?: strin
     if (request.method !== "GET" && request.method !== "HEAD") return false;
     if (path === "/admin") { response.writeHead(308, { location: "admin/", "cache-control": "no-store" }).end(); return true; }
     if (path === "/v1/site") {
-      // 电脑端下载来自 CI 归档，Android 的 APK 和版本元数据由 nginx 从另一个目录服务。
-      const androidRelease = await readAndroidReleaseMetadata(androidDir ?? downloadsDir);
+      // 电脑端下载来自 CI 归档，Android/iOS 的版本元数据由 nginx 从公开下载目录服务。
+      const releaseMetaDir = androidDir ?? downloadsDir;
+      const [androidRelease, iosRelease] = await Promise.all([
+        readAndroidReleaseMetadata(releaseMetaDir),
+        readIosReleaseMetadata(releaseMetaDir),
+      ]);
       const windows = downloads.filter(file => /-windows-/u.test(file.name));
       const macos = downloads.filter(file => /-macos-/u.test(file.name));
+      const linux = downloads.filter(file => linuxHostName.test(file.name));
       jsonResponse(response, 200, {
         // 保留 Windows Host 更新检查使用的版本字段，Mac 发布不应覆盖它。
         version: windows[0]?.name.match(/OrbisHost-(\d+\.\d+\.\d+)/)?.[1] ?? "0.1.12",
         windows,
         macos,
+        linux,
         android: "https://orbising.com/downloads/orbis.apk",
-        ios: "https://testflight.apple.com/join/9zGP1NZX",
+        androidUniversal: androidRelease?.universalSha256 ? "https://orbising.com/downloads/orbis-universal.apk" : null,
+        ios: iosRelease?.url ?? "https://testflight.apple.com/join/9zGP1NZX",
+        iosVersion: iosRelease?.version ?? null,
+        iosBuild: iosRelease?.build ?? null,
         androidVersion: androidRelease?.version ?? null,
         androidVersionCode: androidRelease?.versionCode ?? null,
         androidSha256: androidRelease?.sha256 ?? null,
+        androidUniversalSha256: androidRelease?.universalSha256 ?? null,
       });
       return true;
     }
-    if (path.startsWith("/downloads/")) {
+    // The public proxy serves the published QR first; direct Relay requests use the bundled image.
+    const wechatGroupQr = path === wechatGroupQrPath;
+    if (!wechatGroupQr && path.startsWith("/downloads/")) {
       const name = path.slice("/downloads/".length);
       const release = downloads.find(file => name === file.name || name === `${file.name}.sha256`);
       if (!release || !downloadsDir) { jsonResponse(response, 404, { error: "download_unavailable" }); return true; }
@@ -217,7 +275,7 @@ export async function createWebHandler(downloadsDir?: string, androidDir?: strin
       else await pipeline(createReadStream(join(downloadsDir, name)), response).catch(() => response.destroy());
       return true;
     }
-    const asset = contents.get(path);
+    const asset = contents.get(wechatGroupQr ? bundledWechatGroupQrPath : path);
     if (!asset) return false;
     response.writeHead(200, {
       "content-type": asset.type,

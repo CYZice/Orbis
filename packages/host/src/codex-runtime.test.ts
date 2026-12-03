@@ -12,12 +12,13 @@ import { DatabaseSync } from "node:sqlite";
 
 import { describe, expect, it, vi } from "vitest";
 
-import { SESSION_SYNC_PAGE_BYTES, SESSION_SYNC_WRAPPER_BYTES, RuntimeEventSchema, type AgentExecutionState, type AgentSessionSummary, type ChatMessage, type RuntimeEvent, type SessionSyncRequest } from "@orbis/protocol";
+import { SESSION_SYNC_PAGE_BYTES, SESSION_SYNC_WRAPPER_BYTES, RuntimeEventSchema, type AgentExecutionState, type AgentSessionSummary, type ChatMessage, type RuntimeEvent, type SessionSyncRequest, type ToolContentReadRequest } from "@orbis/protocol";
+import { ToolContentStore } from "@orbis/runtime-bridge";
 
 import { AgentStateFacts } from "./agent-state-facts.js";
 import { AgentStateRegistry } from "./agent-state-registry.js";
 import { CODEX_RUNTIME_ID, CodexRequestError, type CodexAppServer, type CodexServerRequest } from "./codex-daemon.js";
-import { CodexRuntime, codexHeadWindowLaunch } from "./codex-runtime.js";
+import { CODEX_WRITER_BUSY, CodexRuntime, codexHeadWindowLaunch, type CodexRuntimeOptions } from "./codex-runtime.js";
 import type { CodexTerminalConnectionInput } from "./codex-terminal-connection.js";
 
 function makeHarness(options?: {
@@ -28,11 +29,16 @@ function makeHarness(options?: {
   skillsList?: unknown;
   mcpServerStatusList?: unknown;
   initialTurns?: unknown[];
+  threadRead?: unknown;
   initialHistoryError?: Error;
   holdInitialHistory?: boolean;
   sourceCoalesceMs?: number;
   desktop?: boolean;
+  headless?: boolean;
+  endpoint?: string;
+  openHeadWindow?: CodexRuntimeOptions["openHeadWindow"];
   taskRegistry?: unknown[];
+  resolveWriterConflict?: CodexRuntimeOptions["resolveWriterConflict"];
 }): {
   runtime: CodexRuntime;
   server: CodexAppServer;
@@ -51,7 +57,7 @@ function makeHarness(options?: {
   // Keep subsequent reconciliation reads separate from the initial native hydration.
   // Existing race tests explicitly resolve those reads; initial hydration uses the fixture.
   const historyReads = vi.fn();
-  const request = vi.fn((method: string, params?: { threadId?: string; parentThreadId?: string; ancestorThreadId?: string; archived?: boolean }) => {
+  const request = vi.fn((method: string, params?: { threadId?: string; parentThreadId?: string; ancestorThreadId?: string; archived?: boolean; includeTurns?: boolean }) => {
     if (method === "thread/list" && params?.parentThreadId && params.ancestorThreadId) {
       return options?.taskRegistry ? Promise.reject(new Error("parentThreadId and ancestorThreadId are mutually exclusive")) : Promise.resolve({ data: [] });
     }
@@ -73,6 +79,8 @@ function makeHarness(options?: {
       });
     }
     if (method === "thread/unsubscribe") return Promise.resolve({});
+    if (method === "thread/read" && options?.desktop && params?.includeTurns === false)
+      return Promise.resolve(options?.threadRead ?? { thread: { id: params?.threadId, cwd: "D:/repo" } });
     if (method === "thread/turns/list" && initialHistory.has(params?.threadId ?? "")) {
       const data = initialHistory.get(params!.threadId!);
       initialHistory.delete(params!.threadId!);
@@ -89,6 +97,7 @@ function makeHarness(options?: {
     stop: vi.fn(async () => {}),
     request,
     notify: vi.fn(),
+    ...(options?.endpoint === undefined ? {} : { endpoint: options.endpoint }),
   } as unknown as CodexAppServer;
   // 磁盘 rollout 扫描指向空临时目录：既不让测试读到本机真实的 ~/.codex/sessions，
   // 又给磁盘目录用例一个可写入的根。
@@ -96,9 +105,12 @@ function makeHarness(options?: {
   mkdirSync(rolloutRoot);
   const runtime = new CodexRuntime({
     server,
+    ...(options?.headless === undefined ? {} : { headless: options.headless }),
     onEvent: (event) => events.push(event),
     rolloutRoot,
     sourceCoalesceMs: options?.sourceCoalesceMs ?? 0,
+    ...(options?.openHeadWindow === undefined ? {} : { openHeadWindow: options.openHeadWindow }),
+    ...(options?.resolveWriterConflict === undefined ? {} : { resolveWriterConflict: options.resolveWriterConflict }),
   });
   return {
     runtime,
@@ -168,7 +180,7 @@ function syncHistory(h: ReturnType<typeof makeHarness>, options: Partial<Session
   const command: SessionSyncRequest = {
     type: "session.sync", sessionId: "th-1", syncId: "sync", range: "preview", ...options,
   };
-  h.runtime.handleCommand(command, "sync-command", command.sessionId);
+  h.runtime.dispatchCommand(command.sessionId.startsWith("codex-desktop:") ? command.sessionId : `codex:${command.sessionId}`, "sync-command", command);
   return h.events.slice(start).find((event) => event.type === "session.snapshot");
 }
 
@@ -1173,6 +1185,96 @@ describe("Codex recoverable source checkpoints", () => {
     } finally { h.server.onExit?.(0); }
   });
 
+  // CODEX-SOURCE-03: a true native order correction may retire the capture, but losing
+  // temporary output must not change either canonical tool row on an identical reread.
+  it("does not rotate the Desktop epoch again when identical native turns reproject captured tool output", async () => {
+    const h = makeHarness({ desktop: true });
+    const store = await ToolContentStore.create({ directory: join(h.rolloutRoot, "tool-content"), producerId: "desktop-test" });
+    const route = { threadId: "th-1", turnId: "t" };
+    const sessionId = "codex-desktop:th-1";
+    const started = tool("cmd", "inProgress"), finished = { ...started, status: "completed", exitCode: 0 };
+    const turns = [{ id: "t", status: "completed", items: [agent("answer"), finished] }];
+    const preview = () => syncHistory(h, { sessionId });
+    const read: ToolContentReadRequest = { type: "session.tool.content.read", requestId: "captured-output", viewerId: "viewer",
+      runtimeId: sessionId, locator: { projectionVersion: 1, tool: { agent: { hostId: "local", agentKind: "codexDesktop", sessionId },
+        toolCallId: "cmd" }, part: "output" }, read: null, offset: 0, maxBytes: 16384 };
+    try {
+      h.runtime.setToolContentStore(store, "local");
+      await activate(h);
+      h.notify("turn/started", { threadId: route.threadId, turn: { id: route.turnId, startedAt: 1 } });
+      h.notify("item/started", { ...route, item: started });
+      h.notify("item/commandExecution/outputDelta", { ...route, itemId: started.id, delta: "captured output" });
+      h.notify("item/completed", { ...route, item: finished });
+      h.notify("item/completed", { ...route, item: agent("answer") });
+      h.notify("turn/completed", { threadId: route.threadId, turn: { id: route.turnId, status: "completed" } });
+      const before = preview()!;
+      expect(before.entries.map(entry => entry.entryId)).toEqual(["cmd", "cmd:result", "answer"]);
+      expect(before.entries[1]?.data.message).toMatchObject({ toolSummary: { contents: expect.arrayContaining([
+        expect.objectContaining({ part: "output", readCapability: "range" }),
+      ]) } });
+      const captured = await h.runtime.toolContents.read("device", read);
+      expect(captured.text).toBe("captured output");
+
+      h.runtime.announce(route.threadId);
+      await vi.waitFor(() => expect(nativeReads(h)).toHaveLength(1));
+      h.resolveNext({ data: turns });
+      await vi.waitFor(() => expect(preview()?.cursor.leafId).toBe("cmd:result"));
+      const corrected = preview()!;
+      expect(corrected.source?.epoch).not.toBe(before.source?.epoch);
+      expect(corrected.entries.map(entry => [entry.entryId, entry.parentId])).toEqual([
+        ["answer", null], ["cmd", "answer"], ["cmd:result", "cmd"],
+      ]);
+
+      // The completion retransmission must force a fresh projection, even though
+      // neither the native payload nor canonical content has changed.
+      h.notify("item/completed", { ...route, item: agent("answer") });
+      h.runtime.announce(route.threadId);
+      await vi.waitFor(() => expect(nativeReads(h)).toHaveLength(2));
+      const patchStart = h.events.length;
+      h.resolveNext({ data: turns });
+      await vi.waitFor(() => expect(h.events.slice(patchStart).some(event => event.type === "session.patch" && event.source.ready)).toBe(true));
+      const replayed = preview()!;
+      expect(replayed.entries).toEqual(corrected.entries);
+      expect(replayed.source?.epoch).toBe(corrected.source?.epoch);
+      expect(h.events.slice(patchStart).filter(event => event.type === "session.patch").every(event => event.source.ready)).toBe(true);
+
+      // A read pinned to the retired capture cannot leak old output into the new epoch.
+      await expect(h.runtime.toolContents.read("device", { ...read, requestId: "old-output", read: captured.read })).rejects
+        .toMatchObject({ reason: "content_version_invalid" });
+      const retained = await h.runtime.toolContents.read("device", { ...read, requestId: "retained-output" });
+      expect(retained.text).toBe("captured output");
+      expect(nativeReads(h)).toHaveLength(2);
+    } finally {
+      await h.runtime.stop();
+      await store.dispose();
+    }
+  });
+
+  // CODEX-SOURCE-05: an active native read omitting a completed tail is not a revert.
+  it("keeps a completed tail when the same running turn has not persisted it yet", async () => {
+    const h = makeHarness({ desktop: true });
+    const sessionId = "codex-desktop:th-1", route = { threadId: "th-1", turnId: "t" };
+    try {
+      await activate(h);
+      const user = { id: "user", type: "userMessage", content: [{ type: "text", text: "question" }] };
+      h.notify("turn/started", { threadId: route.threadId, turn: { id: route.turnId, startedAt: 1 } });
+      for (const item of [user, agent("answer")]) h.notify("item/completed", { ...route, item });
+      const before = syncHistory(h, { sessionId })!;
+      expect(before.cursor.leafId).toBe("answer");
+
+      h.runtime.announce(route.threadId);
+      await vi.waitFor(() => expect(nativeReads(h)).toHaveLength(1));
+      h.notify("item/completed", { ...route, item: agent("next") });
+      h.resolveNext({ data: [{ id: route.turnId, status: "inProgress", items: [user] }] });
+      await vi.waitFor(() => expect(syncHistory(h, { sessionId })?.cursor.leafId).toBe("next"));
+      const after = syncHistory(h, { sessionId })!;
+      expect(after.source?.epoch).toBe(before.source?.epoch);
+      expect(after.entries.map(({ entryId, parentId }) => [entryId, parentId])).toEqual([
+        ["user", null], ["answer", "user"], ["next", "answer"],
+      ]);
+    } finally { await h.runtime.stop(); }
+  });
+
   it("rereads a buffered completed item that differs from the overlapping native read", async () => {
     const h = makeHarness();
     await resume(h, [{ id: "t", status: "completed", items: [agent("a", "original")] }]);
@@ -1350,7 +1452,9 @@ describe("Codex recoverable source checkpoints", () => {
     await resume(h, [{ id: "t", status: "completed", items: [agent("a")] }]);
     h.notify("thread/reverted", { threadId: "th-1" });
     await vi.waitFor(() => expect(nativeReads(h)).toHaveLength(1));
-    expect(syncHistory(h)).toMatchObject({
+    // Inspect the raw adapter checkpoint; the Host dispatch waits for a ready preview.
+    h.runtime.handleCommand({ type: "session.sync", sessionId: "th-1", syncId: "raw-checkpoint", range: "preview" }, "raw", "th-1");
+    expect(h.events.find(event => event.type === "session.snapshot" && event.syncId === "raw-checkpoint")).toMatchObject({
       source: { ready: false }, checkpoint: { head: { leafId: null }, headCompleteness: "unknown", inventoryComplete: false },
       live: { complete: false },
     });
@@ -1448,14 +1552,16 @@ describe("Codex recoverable source checkpoints", () => {
 describe("Codex bounded canonical history", () => {
   const item = (id: string, text = id) => ({ id, type: "agentMessage", text });
 
-  it.each(["", "（code=-32600）"])("syncs an unmaterialized app-created thread as empty, then accepts its first message (%s)", async suffix => {
-    const h = makeHarness({ initialHistoryError: new Error(
+  it.each([false, true].flatMap(desktop => ["", "（code=-32600）"].map(suffix => ({ desktop, suffix }))))(
+    "syncs a pre-created App thread before its first message (desktop=$desktop, error suffix=$suffix)", async ({ desktop, suffix }) => {
+    const h = makeHarness({ desktop, initialHistoryError: new Error(
       `thread th-1 is not materialized yet; thread/turns/list is unavailable before first user message${suffix}`,
     ) });
     const activating = h.runtime.activate({ type: "new", cwd: "D:/repo" });
     h.resolveNext({ thread: { id: "th-1", cwd: "D:/repo", path: null, turns: [] } });
-    await activating;
-    expect(syncHistory(h)).toMatchObject({ entries: [], complete: true, source: { ready: true } });
+    const sessionId = desktop ? "codex-desktop:th-1" : "th-1";
+    expect(await activating).toMatchObject({ sessionId });
+    expect(syncHistory(h, { sessionId })).toMatchObject({ entries: [], complete: true, source: { ready: true } });
     expect(h.events.at(-1)).toMatchObject({ type: "command.result", commandId: "sync-command", ok: true });
 
     h.runtime.handleCommand({ type: "user_message", text: "Hello", messageId: "phone-1" }, "send-1", "th-1");
@@ -1467,7 +1573,7 @@ describe("Codex bounded canonical history", () => {
     } });
     h.notify("item/completed", { threadId: "th-1", turnId: "first", item: item("reply-1", "Hi") });
     h.notify("turn/completed", { threadId: "th-1", turn: { id: "first" } });
-    expect(syncHistory(h)).toMatchObject({ source: { ready: true }, cursor: { leafId: "reply-1" }, entries: [
+    expect(syncHistory(h, { sessionId })).toMatchObject({ source: { ready: true }, cursor: { leafId: "reply-1" }, entries: [
       { entryId: "user-1", parentId: null }, { entryId: "reply-1", parentId: "user-1" },
     ] });
     h.server.onExit?.(0);
@@ -1700,6 +1806,48 @@ describe("Codex bounded canonical history", () => {
 });
 
 describe("CodexRuntime", () => {
+  // LINUX-AGENT-HEADLESS-02: an auto request on a Linux CLI Host stays in app-server and never opens a TUI.
+  it("reports headless and skips TUI setup for a server-owned Linux profile", async () => {
+    const openHeadWindow = vi.fn();
+    const h = makeHarness({ headless: true, endpoint: "ws://127.0.0.1:12345", openHeadWindow });
+    const onCreated = vi.fn();
+    const activating = h.runtime.activate({ type: "new", cwd: "D:/repo" }, { spawnMode: "auto", onCreated });
+    h.resolveNext({ thread: { id: "th-headless", cwd: "D:/repo", turns: [] } });
+
+    await expect(activating).resolves.toEqual({ sessionId: "th-headless", spawnMode: "headless" });
+    expect(onCreated).toHaveBeenCalledWith({ sessionId: "th-headless", spawnMode: "headless" });
+    expect(openHeadWindow).not.toHaveBeenCalled();
+    expect(h.requests).not.toHaveBeenCalledWith("config/read", expect.anything(), expect.anything());
+    h.server.onExit?.(0);
+  });
+
+  // MOBILE-SPAWN-COMPAT-01: the released App puts `tui` on default creates and resumes.
+  it.each([false, true])("allows a legacy TUI default without opening a configured-off window (resume=%s)", async resume => {
+    vi.stubEnv("ORBIS_CODEX_HEAD", "0");
+    try {
+      const openHeadWindow = vi.fn();
+      const h = makeHarness({ endpoint: "ws://127.0.0.1:12345", openHeadWindow });
+      const thread = { id: "legacy-thread", cwd: h.rolloutRoot, turns: [] };
+      const target = resume ? { type: "resume" as const, sessionId: thread.id } : { type: "new" as const, cwd: thread.cwd };
+      const activating = h.runtime.activate(target, { spawnMode: "tui", legacyCodexSpawn: true });
+      h.resolveNext({ thread });
+      await expect(activating).resolves.toEqual({ sessionId: thread.id, spawnMode: "headless" });
+      expect(h.requests).toHaveBeenCalledWith(resume ? "thread/resume" : "thread/start", expect.anything());
+      expect(openHeadWindow).not.toHaveBeenCalled();
+      await expect(h.runtime.activate(target, { spawnMode: "tui" })).rejects.toMatchObject({ code: "spawn_failed" });
+      h.server.onExit?.(0);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("rejects an explicit TUI request before creating a thread on a headless Host", async () => {
+    const h = makeHarness({ headless: true, endpoint: "ws://127.0.0.1:12345" });
+    const activating = h.runtime.activate({ type: "new", cwd: "D:/repo" }, { spawnMode: "tui" });
+
+    await expect(activating).rejects.toMatchObject({ code: "spawn_failed" });
+    expect(h.requests).not.toHaveBeenCalledWith("thread/start", expect.anything(), expect.anything());
+    h.server.onExit?.(0);
+  });
+
   it("archive state follows native success; retries and external notifications preserve the same session", async () => {
     const h = makeHarness();
     h.runtime.markStarted();
@@ -1799,9 +1947,9 @@ describe("CodexRuntime", () => {
       "app-server-project-id-by-legacy-project-id-by-host": { "local:C:": { legacy: "p1" } },
     }));
     const row = { cwd: "D:/work/orbis", createdAt: 100, updatedAt: 200, projectId: null };
-    const pending = h.runtime.catalog();
+    const pending = h.runtime.catalogViews(false, true);
     h.resolveNext({ data: [{ ...row, id: "same-cwd" }], nextCursor: "page2" });
-    await vi.waitFor(() => expect(h.requests).toHaveBeenCalledWith("thread/list", expect.objectContaining({ cursor: "page2" })));
+    await vi.waitFor(() => expect(h.requests).toHaveBeenCalledWith("thread/list", expect.objectContaining({ cursor: "page2" }), 5_000, expect.anything()));
     const cwd = new Map([["native", "D:/worktree/other"], ["child", "d:\\WORK\\ORBIS\\nested"], ["sibling", "D:/work/orbis-other"],
       ["output", join(homedir(), "Documents", "Codex", "2026-11-27", "conversation", "outputs")], ["secondary", "D:/other/nested"],
       ["output-hint", "D:/elsewhere"],
@@ -1811,20 +1959,21 @@ describe("CodexRuntime", () => {
     })) });
     await vi.waitFor(() => expect(h.requests).toHaveBeenCalledWith("project/list", expect.anything()));
     h.resolveNext({ data: [{ id: "p1", name: "Orbis", roots: [{ path: "D:/work/orbis" }] }] });
-    const rows = await pending;
+    const { legacy, unified: { sessions: rows } } = await pending;
+    expect(legacy.map(row => row.sessionId)).toEqual(["codex-desktop:same-cwd"]);
     expect(rows.map(({ sessionId, codexProject }) => [sessionId, codexProject?.projectId])).toEqual([
-      ["codex-desktop:same-cwd", "p1"], ["codex-desktop:native", "p1"], ["codex-desktop:desktop", "p1"],
-      ["codex-desktop:child", "p1"], ["codex-desktop:sibling", undefined], ["codex-desktop:removed", undefined],
-      ["codex-desktop:remote", undefined], ["codex-desktop:output", undefined], ["codex-desktop:output-hint", undefined],
-      ["codex-desktop:secondary", "p1"], ["codex-desktop:calculus", undefined],
-      ["codex-desktop:calculus-alias", undefined],
+      ["same-cwd", "p1"], ["native", "p1"], ["desktop", "p1"],
+      ["child", "p1"], ["sibling", undefined], ["removed", undefined],
+      ["remote", undefined], ["output", undefined], ["output-hint", undefined],
+      ["secondary", "p1"], ["calculus", undefined],
+      ["calculus-alias", undefined],
     ]);
     expect(rows[1]?.codexProject).toEqual({ projectId: "p1", name: "Orbis", cwd: "D:/work/orbis" });
     expect(rows.filter(row => row.codexSection === "projectless").map(row => row.sessionId)).toEqual([
-      "codex-desktop:removed", "codex-desktop:output", "codex-desktop:calculus-alias",
+      "removed", "output", "calculus-alias",
     ]);
     expect(rows.filter(row => row.codexSection === "other").map(row => row.sessionId)).toEqual([
-      "codex-desktop:sibling", "codex-desktop:remote", "codex-desktop:output-hint", "codex-desktop:calculus",
+      "sibling", "remote", "output-hint", "calculus",
     ]);
   });
 
@@ -1984,7 +2133,26 @@ describe("CodexRuntime", () => {
     expect(h.runtime.directoryEntries().find((entry) => entry.sessionId === "th-2")?.sessionName).toBeUndefined();
 
     h.notify("thread/name/updated", { threadId: "th-1", threadName: null });
-    expect(metadata()?.sessionName).toBeUndefined();
+    expect(metadata()?.sessionName).toBe("");
+    expect(h.events).toContainEqual(expect.objectContaining({
+      type: "runtime.metadata", metadata: expect.objectContaining({ sessionId: "th-1", sessionName: "" }),
+    }));
+    h.notify("thread/name/updated", { threadId: "th-1" });
+    expect(metadata()?.sessionName).toBe("");
+  });
+
+  it("resume 名称缺失时按 thread ID 补读，明确的空名称保留清除状态", async () => {
+    const h = makeHarness({ desktop: true, threadRead: { thread: { id: "th-title", cwd: "D:/repo", name: "恢复补读标题" } } });
+    h.runtime.markStarted();
+    h.runtime.seedDesktopThreads(["th-title"]);
+    const activating = h.runtime.activate({ type: "resume", sessionId: "codex-desktop:th-title" });
+    h.resolveNext({ thread: { id: "th-title", cwd: "D:/repo", turns: [] } });
+    await activating;
+    expect(h.requests).toHaveBeenCalledWith("thread/read", { threadId: "th-title", includeTurns: false }, 5_000);
+    expect(h.runtime.directoryEntries().find(entry => entry.sessionId === "codex-desktop:th-title")?.sessionName).toBe("恢复补读标题");
+
+    h.notify("thread/name/updated", { threadId: "th-title", threadName: null });
+    expect(h.runtime.directoryEntries().find(entry => entry.sessionId === "codex-desktop:th-title")?.sessionName).toBe("");
   });
 
   it("catalog：thread/list 没有的会话由磁盘 rollout 补齐（host 重启后历史不丢）", async () => {
@@ -2107,6 +2275,38 @@ describe("CodexRuntime", () => {
     const entries = await pending;
     expect(entries.find((entry) => entry.sessionId === "owned")?.modelProvider).toBe("actual");
     expect(entries.find((entry) => entry.sessionId === "unknown")?.modelProvider).toBeUndefined();
+  });
+
+  // ADR-0096: "thread … already has an active writer" reached the phone verbatim. An orphaned Desktop
+  // backend is cleared once and the resume retried; a remaining writer gets an actionable reason.
+  it("resumes after clearing another writer once, and names a writer that remains", async () => {
+    const conflict = () => new CodexRequestError("thread th-1 already has an active writer（code=-32600）", "rejected");
+    const resumes = (h: ReturnType<typeof makeHarness>) => h.requests.mock.calls.filter(call => call[0] === "thread/resume").length;
+    const resolveWriterConflict = vi.fn(async () => true);
+    const h = makeHarness({ resolveWriterConflict });
+    const activating = h.runtime.activate({ type: "resume", sessionId: "th-1" });
+    await vi.waitFor(() => expect(resumes(h)).toBe(1));
+    h.rejectNext(conflict());
+    await vi.waitFor(() => expect(resumes(h)).toBe(2));
+    expect(resolveWriterConflict).toHaveBeenCalledOnce();
+    h.resolveNext({ thread: { id: "th-1", cwd: "D:/repo", turns: [] } });
+    await expect(activating).resolves.toMatchObject({ sessionId: "th-1" });
+
+    for (const cleared of [false, true]) {
+      const busy = makeHarness({ resolveWriterConflict: async () => cleared });
+      const failed = busy.runtime.activate({ type: "resume", sessionId: "th-1" }).catch((error: unknown) => error);
+      await vi.waitFor(() => expect(resumes(busy)).toBe(1));
+      busy.rejectNext(conflict());
+      if (cleared) { await vi.waitFor(() => expect(resumes(busy)).toBe(2)); busy.rejectNext(conflict()); }
+      expect(await failed).toMatchObject({ code: "session_busy", message: CODEX_WRITER_BUSY });
+    }
+    // Any other native error keeps its own meaning.
+    const other = makeHarness({ resolveWriterConflict });
+    const unrelated = other.runtime.activate({ type: "resume", sessionId: "th-1" }).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(resumes(other)).toBe(1));
+    other.rejectNext(new CodexRequestError("no rollout found", "rejected"));
+    expect(await unrelated).toMatchObject({ message: "no rollout found" });
+    expect(resolveWriterConflict).toHaveBeenCalledOnce();
   });
 
   it("activate：thread/resume 后回放 turns 条目图并发布 replace 快照", async () => {
@@ -4200,6 +4400,36 @@ describe("Codex all-state input lifecycle (AIN-04)", () => {
     h.runtime.handleCommand({ type: "slash.execute", name: "quit", args: "" }, "quit", "th-1");
     await vi.waitFor(() => expect(h.events).toContainEqual(expect.objectContaining({ type: "command.result", commandId: "quit", ok: false, status: "failure" })));
     expect(h.runtime.activeThreadIds()).toEqual(["th-1"]);
+    h.server.onExit?.(0);
+  });
+
+  it("fires onCatalogChange only on persistent session changes rather than transient status or token updates", async () => {
+    const h = makeHarness();
+    const metadataChanges = vi.fn();
+    const catalogChanges = vi.fn();
+    h.runtime.onMetadataChange = metadataChanges;
+    h.runtime.onCatalogChange = catalogChanges;
+    await activate(h);
+    catalogChanges.mockClear();
+    metadataChanges.mockClear();
+
+    h.notify("thread/status/changed", { threadId: "th-1", status: { type: "active" } });
+    h.notify("thread/tokenUsage/updated", { threadId: "th-1", tokenUsage: { last: { inputTokens: 42 }, modelContextWindow: 200000 } });
+    h.notify("thread/settings/updated", { threadId: "th-1", threadSettings: { approvalPolicy: "on-request" } });
+    expect(metadataChanges).toHaveBeenCalledTimes(3);
+    expect(catalogChanges).not.toHaveBeenCalled();
+
+    h.notify("thread/name/updated", { threadId: "th-1", threadName: "Renamed session" });
+    expect(catalogChanges).toHaveBeenCalledTimes(1);
+
+    h.notify("item/completed", { threadId: "th-1", turnId: "t1", item: { type: "userMessage", id: "u1", content: [{ type: "text", text: "hi" }] } });
+    expect(catalogChanges).toHaveBeenCalledTimes(2);
+
+    h.notify("turn/completed", { threadId: "th-1", turn: { id: "t1", status: "completed" } });
+    expect(catalogChanges).toHaveBeenCalledTimes(3);
+
+    h.notify("thread/settings/updated", { threadId: "th-1", threadSettings: { cwd: "/other/repo" } });
+    expect(catalogChanges).toHaveBeenCalledTimes(4);
     h.server.onExit?.(0);
   });
 });

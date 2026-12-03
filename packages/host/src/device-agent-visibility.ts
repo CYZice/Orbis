@@ -1,22 +1,45 @@
-import { DEVICE_FEATURE_DSH_DESKTOP, DEVICE_FEATURE_KIMI_CODE, type AgentKind } from "@orbis/protocol";
-import { isKimiId, KIMI_KIND } from "./kimi-sessions.js";
+import { DEVICE_FEATURE_AGY, DEVICE_FEATURE_DSH_DESKTOP, DEVICE_FEATURE_KIMI_CODE, DEVICE_FEATURE_KIMI_CODE_DESKTOP, DEVICE_FEATURE_OPENCLAW, DEVICE_FEATURE_HERMES, DEVICE_FEATURE_OPENCODE, AgentKindSchema, type AgentKind } from "@orbis/protocol";
+import { kimiKindFromId, KIMI_DESKTOP_KIND, KIMI_KIND } from "./kimi-sessions.js";
 export const DSH_DESKTOP_KIND = "dshDesktop" satisfies AgentKind;
-const isDshDesktopRuntime = (value: unknown): boolean => typeof value === "string" && value.startsWith("dsh-desktop:");
+export const OPENCODE_KIND = "opencode" satisfies AgentKind;
+export const OPENCODE_RUNTIME_PREFIX = "opencode:";
 
 type Obj = Record<string, unknown>;
 const object = (value: unknown): Obj | undefined => value && typeof value === "object" && !Array.isArray(value) ? value as Obj : undefined;
 
 /** Each distinct hidden-kind set is one directory/cursor projection. */
-export type AgentView = 0 | 1 | 2 | 3;
-const views = [[], [KIMI_KIND], [DSH_DESKTOP_KIND], [DSH_DESKTOP_KIND, KIMI_KIND]] as const satisfies ReadonlyArray<readonly AgentKind[]>;
-export const agentViews = [0, 1, 2, 3] as const;
-export const hiddenKinds = (view: AgentView): readonly AgentKind[] => views[view];
-export function deviceAgentView(features?: ReadonlySet<string>): AgentView {
-  return ((features?.has(DEVICE_FEATURE_KIMI_CODE) ? 0 : 1) | (features?.has(DEVICE_FEATURE_DSH_DESKTOP) ? 0 : 2)) as AgentView;
+const negotiatedAgents = [
+  [KIMI_KIND, DEVICE_FEATURE_KIMI_CODE], [KIMI_DESKTOP_KIND, DEVICE_FEATURE_KIMI_CODE_DESKTOP], [DSH_DESKTOP_KIND, DEVICE_FEATURE_DSH_DESKTOP], ["openclaw", DEVICE_FEATURE_OPENCLAW], ["hermes", DEVICE_FEATURE_HERMES], [OPENCODE_KIND, DEVICE_FEATURE_OPENCODE], ["agy", DEVICE_FEATURE_AGY],
+] as const;
+export type AgentView = number;
+export const agentViews = Array.from({ length: 1 << negotiatedAgents.length }, (_, view) => view);
+const policyOnlyKinds = AgentKindSchema.options.filter(kind => !negotiatedAgents.some(([candidate]) => candidate === kind));
+const hiddenKindOrder: readonly AgentKind[] = [...negotiatedAgents.map(([kind]) => kind), ...policyOnlyKinds];
+const kindBit = (kind: AgentKind): number => 1 << hiddenKindOrder.indexOf(kind);
+const policyMask = (disabled?: ReadonlySet<AgentKind>): number => disabled ? [...disabled].reduce((mask, kind) => mask | kindBit(kind), 0) : 0;
+export const hiddenKinds = (view: AgentView): readonly AgentKind[] => hiddenKindOrder.filter(kind => (view & kindBit(kind)) !== 0);
+export function deviceAgentView(features?: ReadonlySet<string>, disabled?: ReadonlySet<AgentKind>): AgentView {
+  return negotiatedAgents.reduce((view, [kind, feature]) => view | (features?.has(feature) ? 0 : kindBit(kind)), policyMask(disabled));
+}
+/** One Host policy applies to every device: enumerate capability variants, not every on/off combination. */
+export function policyAgentViews(disabled: ReadonlySet<AgentKind>): readonly AgentView[] {
+  const mask = policyMask(disabled);
+  return [...new Set([0, ...agentViews.map(view => view | mask)])];
+}
+export function negotiatedAgentFeature(kind: AgentKind): string | undefined {
+  return negotiatedAgents.find(([candidate]) => candidate === kind)?.[1];
 }
 export const allowsAgent = (view: AgentView, kind: unknown): boolean => !hiddenKinds(view).some(hidden => hidden === kind);
-export const allowsRuntime = (view: AgentView, id: unknown): boolean =>
-  (!(view & 1) || !isKimiId(id)) && (!(view & 2) || !isDshDesktopRuntime(id));
+const runtimePrefixes: Readonly<Partial<Record<AgentKind, string>>> = {
+  dshDesktop: "dsh-desktop:", dsh: "dsh:", openclaw: "openclaw:", hermes: "hermes:",
+  opencode: OPENCODE_RUNTIME_PREFIX, agy: "agy:", codex: "codex:", codexDesktop: "codex-desktop:", claude: "claude:",
+};
+export const allowsRuntime = (view: AgentView, id: unknown): boolean => typeof id !== "string" || !hiddenKinds(view).some(kind => {
+  if (kind === KIMI_KIND) return kimiKindFromId(id) === KIMI_KIND;
+  if (kind === KIMI_DESKTOP_KIND) return kimiKindFromId(id) === KIMI_DESKTOP_KIND;
+  const prefix = runtimePrefixes[kind];
+  return prefix !== undefined && (id.startsWith(prefix) || id === prefix.slice(0, -1));
+});
 export function allowsAgentIdentity(view: AgentView, value: object): boolean {
   const row = value as Obj;
   return allowsAgent(view, row.agentKind) && allowsAgent(view, row.kind) && allowsRuntime(view, row.sessionId) && allowsRuntime(view, row.runtimeId);
@@ -49,6 +72,8 @@ export function projectAgentMessage(view: AgentView, message: object): object | 
       const next: Obj = { ...value, runtimes: filter(view, value.runtimes) };
       for (const key of ["agents", "launchableAgents"]) if (Array.isArray(value[key])) next[key] = value[key].filter(kind => allowsAgent(view, kind));
       if (!allowsAgent(view, DSH_DESKTOP_KIND)) delete next.dshDesktop;
+      if (!allowsAgent(view, "codexDesktop")) next.codexDesktop = null;
+      if (!allowsAgent(view, "openclaw")) delete next.deviceFeatures;
       return next;
     }
     case "session.list.result": return { ...value, sessions: filter(view, value.sessions), currentProviders: filter(view, value.currentProviders) };
@@ -56,8 +81,40 @@ export function projectAgentMessage(view: AgentView, message: object): object | 
       const page = object(value.page);
       return page ? { ...value, page: { ...page, records: filter(view, page.records) } } : message;
     }
+    case "host.resources.snapshot": {
+      const snap = object(value.snapshot);
+      return snap ? { ...value, snapshot: projectResourceSnapshot(view, snap) } : message;
+    }
+    case "host.resources.result": {
+      const snap = object(value.snapshot);
+      return snap ? { ...value, snapshot: projectResourceSnapshot(view, snap) } : message;
+    }
     default: return message;
   }
+}
+
+function projectResourceSnapshot(view: AgentView, snap: Obj): Obj {
+  if (!view) return snap;
+  const processes = Array.isArray(snap.processes)
+    ? snap.processes.filter(row => safeIdentity(view, row))
+    : snap.processes;
+  const sharedServices = Array.isArray(snap.sharedServices)
+    ? snap.sharedServices.filter(row => safeIdentity(view, row))
+    : snap.sharedServices;
+  const workspaces = Array.isArray(snap.workspaces)
+    ? snap.workspaces.flatMap(wsRaw => {
+        const ws = object(wsRaw);
+        if (!ws) return [];
+        const sessions = Array.isArray(ws.sessions) ? ws.sessions.filter(row => safeIdentity(view, row)) : [];
+        const wsProcesses = Array.isArray(ws.processes) ? ws.processes.filter(row => safeIdentity(view, row)) : [];
+        if (sessions.length === 0 && wsProcesses.length === 0) return [];
+        return [{ ...ws, sessions, processes: wsProcesses }];
+      })
+    : snap.workspaces;
+  const orphanCount = Array.isArray(processes)
+    ? processes.filter(row => object(row)?.isOrphan === true).length
+    : snap.orphanCount;
+  return { ...snap, workspaces, sharedServices, processes, orphanCount };
 }
 
 export function projectBackendDomain(view: AgentView, domain: string, value: unknown): unknown {
@@ -69,7 +126,8 @@ export function projectBackendDomain(view: AgentView, domain: string, value: unk
     if (!allowsAgent(view, DSH_DESKTOP_KIND)) delete next.dshDesktop;
     return next;
   }
-  if (domain === "providers") return { ...row, providers: filter(view, row.providers) };
+  if (domain === "providers" && Array.isArray(row.providers)) return { ...row, providers: row.providers.filter(value =>
+    safeIdentity(view, value) || (object(value)?.agentKind === "codex" && allowsAgent(view, "codexDesktop"))) };
   if (domain === "operations") return { ...row, items: filter(view, row.items) };
   return value;
 }

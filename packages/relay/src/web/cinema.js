@@ -4,7 +4,7 @@
 const motionPreference = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
 const reducedMotion = () => motionPreference?.matches ?? false;
 const byId = id => document.getElementById(id);
-const agentImage = (file, className = "") => `<img class="${className}" src="assets/promo/agents/${file}.svg" alt="" draggable="false">`;
+const agentImage = (file, className = "") => `<img class="${className}" src="assets/promo/agents/${file}" alt="" draggable="false">`;
 
 function revealHeadline() {
   const title = byId("hero-title");
@@ -28,17 +28,17 @@ function revealHeadline() {
 }
 
 const agents = [
-  { name: "Claude Code", image: "lobe-claudecode-color" },
-  { name: "Codex", image: "lobe-codex-color" },
-  { name: "Pi", image: "pi" },
-  { name: "Codex Desktop", image: "lobe-codex-color" },
-  { name: "DeepSeek", image: "deepseek" },
-  { name: "ZCode", image: "lobe-zai", preview: true },
-  { name: "OpenCode", image: "lobe-opencode", preview: true },
-  { name: "Kimi Code", image: "lobe-kimi-color", preview: true },
-  { name: "Oh My Pi", image: "omp-icon", preview: true },
-  { name: "Hermes", image: "lobe-hermesagent", preview: true },
-  { name: "OpenClaw", image: "lobe-openclaw-color", preview: true },
+  { name: "Claude Code", image: "lobe-claudecode-color.svg" },
+  { name: "Codex", image: "lobe-codex-color.svg" },
+  { name: "Pi", image: "pi.svg" },
+  { name: "Codex Desktop", image: "lobe-codex-color.svg", detail: "续接电脑上的 Codex 桌面会话" },
+  { name: "DeepSeek", image: "deepseek.svg", detail: "终端版与桌面版" },
+  { name: "Antigravity", image: "antigravity.svg", detail: "通过 Antigravity CLI 接入" },
+  { name: "OpenCode", image: "opencode-light.svg", darkImage: "opencode-dark.svg", detail: "通过共享服务接入" },
+  { name: "Kimi Code", image: "kimi-code.svg", detail: "Web 与桌面版 · 桌面版支持 Windows x64" },
+  { name: "Oh My Pi", image: "omp-icon.svg", preview: true, detail: "尚未开放接入" },
+  { name: "Hermes", image: "lobe-hermesagent.svg", detail: "通过 Hermes Gateway 接入" },
+  { name: "OpenClaw", image: "lobe-openclaw-color.svg", detail: "通过本机或远程 Gateway 接入" },
 ];
 
 function setupOrbit() {
@@ -54,7 +54,10 @@ function setupOrbit() {
     const pick=document.createElement("button");pick.type="button";pick.className="agent-pick";
     pick.dataset.preview=String(Boolean(agent.preview));pick.title=agent.name;
     pick.setAttribute("aria-label",`${agent.name}，${agent.preview?"即将接入":"已接入"}`);
-    pick.innerHTML=agentImage(agent.image);pick.addEventListener("click",()=>selectNearest(index));picks.append(pick);
+    pick.innerHTML=agent.darkImage
+      ? agentImage(agent.image, "agent-mark-on-light")+agentImage(agent.darkImage, "agent-mark-on-dark")
+      : agentImage(agent.image);
+    pick.addEventListener("click",()=>selectNearest(index));picks.append(pick);
   }
   const buttons=[...picks.children];
   function decorateCards() {
@@ -72,6 +75,7 @@ function setupOrbit() {
     const index=normalized(Math.round(value)),agent=agents[index];
     root.dataset.selected=String(index);
     byId("agent-name").textContent=agent.name;byId("agent-availability").textContent=agent.preview?"即将接入":"已接入";
+    byId("agent-detail").textContent=agent.detail??"在 Host 启用后即可连接";
     byId("agent-name").parentElement.classList.toggle("is-preview",Boolean(agent.preview));
     buttons.forEach((button,i)=>button.setAttribute("aria-pressed",String(i===index)));
   }

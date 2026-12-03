@@ -1,19 +1,8 @@
 import Foundation
 import Combine
 
-func connectionProtocolText(_ relayKind: RelayTransportKind?, path: String?, connected: Bool) -> String {
-    guard connected else { return L10n.tr("暂不可用") }
-    // LAN uses its own WebSocket even when the standby Relay uses QUIC.
-    if path == "lan" { return "WS" }
-    return relayKind?.rawValue.uppercased() ?? L10n.tr("暂不可用")
-}
-
-func relayTransportModeDescription(_ mode: RelayTransportMode) -> String {
-    switch mode {
-    case .auto: return L10n.tr("自动模式使用 WS")
-    case .ws: return L10n.tr("强制使用 WS")
-    case .quic: return L10n.tr("强制使用 QUIC；准备失败时保留当前连接并报告错误")
-    }
+func connectionProtocolText(connected: Bool) -> String {
+    connected ? "WS" : L10n.tr("暂不可用")
 }
 
 func connectionLatencyText(_ rttMs: Double?, connected: Bool) -> String {
@@ -98,7 +87,7 @@ func runtimeStatusTitle(_ status: String) -> String {
     case "background": return L10n.tr("子代理运行中")
     case "background_commands": return L10n.tr("空闲")
     case "tasks_unknown": return L10n.tr("后台任务状态待核对")
-    case "waiting", "waiting_interaction", "waiting_local_interaction": return L10n.tr("等待确认")
+    case "waiting", "waiting_interaction", "waiting_local_interaction": return L10n.tr("等待交互")
     case "error": return L10n.tr("异常")
     case "idle": return L10n.tr("空闲")
     case "unknown": return L10n.tr("状态待核对")
@@ -123,8 +112,19 @@ func sessionMessagePreview(_ raw: String?) -> String? {
 }
 
 func sessionTitle(runtime: RuntimeSummary?, session: SessionSummary?, messages: [ChatMessage] = []) -> String {
-    for candidate in [runtime?.sessionName, session?.name] {
-        if let title = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty { return title }
+    let explicitTitleClear = runtime?.sessionName == "" || session?.name == ""
+    if !explicitTitleClear {
+        for candidate in [runtime?.sessionName, session?.name] {
+            if let title = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !title.isEmpty, title != session?.sessionId, title != runtime?.sessionId, title != runtime?.directorySessionId {
+                return title
+            }
+        }
+    }
+    let unreconciledRuntimeClear = runtime?.sessionName == "" && session?.name != ""
+    if !unreconciledRuntimeClear,
+       let cached = session?.cachedDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !cached.isEmpty {
+        return cached
     }
     if let preview = sessionMessagePreview(session?.firstMessage) { return preview }
     for message in messages where message.role == "user" {
@@ -147,7 +147,8 @@ func remoteBrowsePath(parent: String?, name: String) -> String {
 /// Include the pairing namespace and session identity: a different computer,
 /// re-pairing, or a runtime moving to another session must never inherit a draft.
 func localSessionKey(host: HostPairing?, runtime: RuntimeSummary) -> String {
-    let components = [host?.relay.relayUrl ?? "", host?.relay.deviceId ?? "", host?.hostId ?? "", runtime.runtimeId, runtime.sessionId ?? ""]
+    let components = [host?.relay.relayUrl ?? "", host?.relay.deviceId ?? "", host?.hostId ?? "",
+                      runtime.codexCatalogId == nil ? runtime.runtimeId : "codex-history", runtime.directorySessionId ?? ""]
     return components.map { "\($0.utf8.count):\($0)" }.joined()
 }
 
@@ -234,35 +235,262 @@ func resolvedAgentKind(runtimeId: String, declared: String?, catalogKind: String
 }
 
 let kimiCodeKind = "kimiCode"
+let kimiCodeDesktopKind = "kimiCodeDesktop"
 private let kimiCodeFeature = "agent.kimiCode"
+private let kimiCodeDesktopFeature = "agent.kimiCodeDesktop"
+
+func readyAdmitsAgentEnablement(_ ready: [String: Any]) -> Bool {
+    let feature = "agent.enablement.v1"
+    return (ready["hostFeatures"] as? [String] ?? []).contains(feature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(feature)
+}
+
+let agentDialReviewFeature = "agent.enablement.review.v1"
+func readyAdmitsAgentDialReview(_ ready: [String: Any]) -> Bool {
+    readyAdmitsAgentEnablement(ready) && (ready["hostFeatures"] as? [String] ?? []).contains(agentDialReviewFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(agentDialReviewFeature)
+}
+
+let agentExtensionsFeature = "agent.extensions.v1"
+func readyAdmitsAgentExtensions(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(agentExtensionsFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(agentExtensionsFeature)
+}
+
+struct AgentExtensionsSnapshotData: Equatable {
+    struct TargetInfo: Equatable, Identifiable {
+        let target: String
+        let installed: Bool
+        let remote: Bool
+        let supportsMcp: Bool
+        let supportsSkills: Bool
+        let mcpReloadEffect: String
+        let skillReloadEffect: String
+        var id: String { target }
+    }
+    struct TargetBinding: Equatable, Identifiable {
+        let target: String
+        let enabled: Bool
+        let state: String
+        let detail: String?
+        var id: String { target }
+    }
+    struct SkillItem: Equatable, Identifiable {
+        let id: String
+        let directory: String
+        let name: String
+        let description: String?
+        let source: String
+        let targets: [TargetBinding]
+    }
+    struct McpItem: Equatable, Identifiable {
+        let id: String
+        let name: String
+        let transport: String
+        let endpointSummary: String
+        let envKeys: [String]
+        let headerKeys: [String]
+        let description: String?
+        let source: String
+        let targets: [TargetBinding]
+    }
+    struct UnmanagedItem: Equatable, Identifiable {
+        let kind: String
+        let target: String
+        let itemId: String
+        let name: String
+        let transport: String?
+        let description: String?
+        var id: String { "\(kind):\(target):\(itemId)" }
+    }
+
+    let revision: Int
+    let skillDeployMode: String
+    let targets: [TargetInfo]
+    let skills: [SkillItem]
+    let mcpServers: [McpItem]
+    let unmanaged: [UnmanagedItem]
+
+    var driftedCount: Int {
+        mcpServers.reduce(0) { $0 + $1.targets.filter { $0.state == "drifted" }.count } +
+            skills.reduce(0) { $0 + $1.targets.filter { $0.state == "drifted" }.count }
+    }
+
+    private static func parseBindings(_ raw: [[String: Any]]?) -> [TargetBinding]? {
+        guard let raw else { return [] }
+        var out: [TargetBinding] = []
+        for item in raw {
+            guard let target = item["target"] as? String, !target.isEmpty,
+                  let enabled = item["enabled"] as? Bool,
+                  let state = item["state"] as? String, !state.isEmpty else { return nil }
+            out.append(TargetBinding(target: target, enabled: enabled, state: state, detail: item["detail"] as? String))
+        }
+        return out
+    }
+
+    static func parse(_ raw: [String: Any]?) -> AgentExtensionsSnapshotData? {
+        guard let raw,
+              let revision = (raw["revision"] as? Int) ?? (raw["revision"] as? NSNumber)?.intValue,
+              revision >= 0 else { return nil }
+        let deployMode = raw["skillDeployMode"] as? String ?? "auto"
+        let targets = (raw["targets"] as? [[String: Any]] ?? []).compactMap { obj -> TargetInfo? in
+            guard let target = obj["target"] as? String, !target.isEmpty else { return nil }
+            return TargetInfo(
+                target: target,
+                installed: obj["installed"] as? Bool == true,
+                remote: obj["remote"] as? Bool == true,
+                supportsMcp: obj["supportsMcp"] as? Bool == true,
+                supportsSkills: obj["supportsSkills"] as? Bool == true,
+                mcpReloadEffect: obj["mcpReloadEffect"] as? String ?? "next_session",
+                skillReloadEffect: obj["skillReloadEffect"] as? String ?? "next_session"
+            )
+        }
+        var skills: [SkillItem] = []
+        for obj in (raw["skills"] as? [[String: Any]] ?? []) {
+            guard let id = obj["id"] as? String, !id.isEmpty,
+                  let bindings = parseBindings(obj["targets"] as? [[String: Any]]) else { return nil }
+            let dir = (obj["directory"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+            let name = (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+            skills.append(SkillItem(
+                id: id,
+                directory: dir,
+                name: name,
+                description: obj["description"] as? String,
+                source: obj["source"] as? String ?? "manual",
+                targets: bindings
+            ))
+        }
+        var mcpServers: [McpItem] = []
+        for obj in (raw["mcpServers"] as? [[String: Any]] ?? []) {
+            guard let id = obj["id"] as? String, !id.isEmpty,
+                  let bindings = parseBindings(obj["targets"] as? [[String: Any]]) else { return nil }
+            let name = (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+            let transport = obj["transport"] as? String ?? "stdio"
+            let endpoint = obj["endpointSummary"] as? String ?? transport
+            mcpServers.append(McpItem(
+                id: id,
+                name: name,
+                transport: transport,
+                endpointSummary: endpoint,
+                envKeys: obj["envKeys"] as? [String] ?? [],
+                headerKeys: obj["headerKeys"] as? [String] ?? [],
+                description: obj["description"] as? String,
+                source: obj["source"] as? String ?? "manual",
+                targets: bindings
+            ))
+        }
+        let unmanaged = (raw["unmanaged"] as? [[String: Any]] ?? []).compactMap { obj -> UnmanagedItem? in
+            guard let kind = obj["kind"] as? String, !kind.isEmpty,
+                  let target = obj["target"] as? String, !target.isEmpty,
+                  let id = obj["id"] as? String, !id.isEmpty else { return nil }
+            return UnmanagedItem(
+                kind: kind,
+                target: target,
+                itemId: id,
+                name: (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id,
+                transport: obj["transport"] as? String,
+                description: obj["description"] as? String
+            )
+        }
+        return AgentExtensionsSnapshotData(
+            revision: revision,
+            skillDeployMode: deployMode,
+            targets: targets,
+            skills: skills,
+            mcpServers: mcpServers,
+            unmanaged: unmanaged
+        )
+    }
+}
 
 func deviceAgentFeatures(_ ready: [String: Any]) -> [String] {
     let advertised = ready["hostFeatures"] as? [String] ?? []
     guard advertised.contains("device.features") else { return [] }
-    return ["agent.dshDesktop"] + [kimiCodeFeature, messageRenderFeature].filter { advertised.contains($0) }
+    return ["agent.dshDesktop"] + [
+        kimiCodeFeature,
+        kimiCodeDesktopFeature,
+        messageRenderFeature,
+        "agent.openclaw",
+        "agent.hermes",
+        "agent.opencode",
+        agyFeature,
+        "agent.enablement.v1",
+        agentDialReviewFeature,
+        agentExtensionsFeature,
+        "state.compact-bootstrap.v1",
+        "claude.send-now.v1",
+        runtimeCloseFeature,
+        runtimeViewCloseFeature,
+        codexUnifiedHistoryFeature,
+        hostResourcesFeature,
+    ].filter { advertised.contains($0) }
+}
+
+let agyFeature = "agent.agy"
+func readyAdmitsAgy(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(agyFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(agyFeature)
+}
+
+let runtimeCloseFeature = "runtime.close.v1"
+let runtimeViewCloseFeature = "runtime.view-close.v1"
+func readyAdmitsRuntimeClose(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(runtimeCloseFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(runtimeCloseFeature)
+}
+
+let codexUnifiedHistoryFeature = "codex.history-unified.v1"
+
+func readyAdmitsCodexHistory(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(codexUnifiedHistoryFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(codexUnifiedHistoryFeature)
 }
 
 /// A full authenticated ready follows the declaration; a filtered fallback is not an acknowledgment.
 func hasNegotiatedKimiCode(_ ready: [String: Any]) -> Bool {
-    ready["dshDesktop"] != nil && deviceAgentFeatures(ready).contains(kimiCodeFeature)
+    ready["dshDesktop"] != nil && deviceAgentFeatures(ready).contains(kimiCodeFeature) && (ready["deviceFeatures"] as? [String] ?? []).contains(kimiCodeFeature)
+}
+func hasNegotiatedKimiCodeDesktop(_ ready: [String: Any]) -> Bool {
+    ready["dshDesktop"] != nil && deviceAgentFeatures(ready).contains(kimiCodeDesktopFeature) && (ready["deviceFeatures"] as? [String] ?? []).contains(kimiCodeDesktopFeature)
+}
+
+func resolvedKimiCodeKind(kind: String?, id: String?) -> String? {
+    if kind == kimiCodeDesktopKind { return kimiCodeDesktopKind }
+    if id?.hasPrefix("kimi-code-desktop:") == true { return kimiCodeDesktopKind }
+    if kind == kimiCodeKind { return kimiCodeKind }
+    if id?.hasPrefix("kimi-code:desktop-") == true { return kimiCodeDesktopKind }
+    if id?.hasPrefix("kimi-code:") == true { return kimiCodeKind }
+    return nil
+}
+
+func supportsKimiCode(kind: String?, id: String? = nil, web: Bool, desktop: Bool) -> Bool {
+    switch resolvedKimiCodeKind(kind: kind, id: id) {
+    case kimiCodeKind: return web
+    case kimiCodeDesktopKind: return desktop
+    default: return true
+    }
 }
 
 func isKimiCode(kind: String?, id: String?) -> Bool {
-    kind == kimiCodeKind || id?.hasPrefix("kimi-code:") == true
+    resolvedKimiCodeKind(kind: kind, id: id) != nil
 }
 
 func kimiSpawnMode(_ kind: String?, otherwise mode: String = "tui") -> String {
-    kind == kimiCodeKind ? "headless" : mode
+    kind == kimiCodeKind || kind == kimiCodeDesktopKind ? "headless" : mode
 }
 
 func runtimeAgentKind(_ runtimeId: String) -> String? {
     func owned(by prefix: String) -> Bool { runtimeId == prefix || runtimeId.hasPrefix(prefix + ":") }
     if owned(by: "codex-desktop") { return "codexDesktop" }
     if owned(by: "codex") { return "codex" }
+    if runtimeId.hasPrefix("hermes:") { return "hermes" }
     if runtimeId.hasPrefix("dsh-desktop:") { return "dshDesktop" }
     if runtimeId.hasPrefix("dsh:") { return "dsh" }
     if runtimeId.hasPrefix("claude:") { return "claude" }
-    if isKimiCode(kind: nil, id: runtimeId) { return kimiCodeKind }
+    if let kimi = resolvedKimiCodeKind(kind: nil, id: runtimeId) { return kimi }
+    if runtimeId.hasPrefix("openclaw:") { return "openclaw" }
+    if runtimeId.hasPrefix("opencode:") { return "opencode" }
+    if runtimeId.hasPrefix("agy:") { return "agy" }
     return nil
 }
 
@@ -689,6 +917,7 @@ struct InteractionDraftValue: Codable, Equatable {
     var answers: [String: Set<String>] = [:]
     var other: [String: String] = [:]
     var notes: [String: String] = [:]
+    var questionPage: Int? = nil
     func response(for request: InteractionRequest) -> [String: Any] {
         var result: [String: Any] = ["kind": request.kind]
         switch request.kind {
@@ -872,7 +1101,8 @@ final class PreparedMarkdownDocument: @unchecked Sendable {
         var mathFragments = 0
         func inline(_ text: String) -> AttributedString {
             let value = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
-            lastHTML = mathFragments < 32 ? math.flatMap { MathMarkupEngine.shared.html(value, prepared: $0) } : nil
+            // MATH-01: the scanner caps renderable formulas at 128; match that bound so later Markdown rows are not left as source.
+            lastHTML = mathFragments < 128 ? math.flatMap { MathMarkupEngine.shared.html(value, prepared: $0) } : nil
             if lastHTML != nil { mathFragments += 1 }
             return math?.restore(value) ?? value
         }
@@ -1116,32 +1346,56 @@ actor HomeCardWorker {
         self.beforeResolve = beforeResolve; self.beforeSort = beforeSort
     }
     func resolve(runtimes: [RuntimeSummary], sessions: [String: SessionSummary],
-                 messages: [String: [ChatMessage]], pending: [String: [InteractionRequest]]) -> (cards: [HomeRuntimeCard], fallback: Set<String>) {
+                 messages: [String: [ChatMessage]], pending: [String: [InteractionRequest]]) -> (cards: [HomeRuntimeCard], fallback: Set<String>, capturedPreviews: [String: String]) {
         beforeResolve?()
         var fallback = Set<String>()
+        var capturedPreviews: [String: String] = [:]
+        func modifiedAt(_ runtime: RuntimeSummary) -> Int64 {
+            runtime.directorySessionId.flatMap { sessions[$0]?.modifiedAt }
+                ?? runtime.sessionId.flatMap { sessions[$0]?.modifiedAt }
+                ?? 0
+        }
         let cards = runtimes.map { runtime in
-            let session = runtime.sessionId.flatMap { sessions[$0] }
-            if [runtime.sessionName, session?.name, session?.firstMessage].allSatisfy({ $0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true }) {
+            let catalogId = runtime.directorySessionId ?? runtime.sessionId
+            let session = catalogId.flatMap { sessions[$0] } ?? runtime.sessionId.flatMap { sessions[$0] }
+            let hasCachedTitle = !(session?.cachedDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let noAuthoritativeMeta = [runtime.sessionName, session?.name, session?.firstMessage].allSatisfy {
+                $0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+            }
+            let runtimeMessages = messages[runtime.runtimeId] ?? []
+            if !hasCachedTitle && noAuthoritativeMeta {
                 fallback.insert(runtime.runtimeId)
+                let targetId = session?.sessionId ?? catalogId
+                if let targetId, !targetId.isEmpty {
+                    for message in runtimeMessages where message.role == "user" {
+                        if let preview = sessionMessagePreview(message.content.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n")) {
+                            capturedPreviews[targetId] = preview
+                            if let wireId = runtime.sessionId, wireId != targetId, sessions[wireId] != nil {
+                                capturedPreviews[wireId] = preview
+                            }
+                            break
+                        }
+                    }
+                }
             }
             return HomeRuntimeCard(runtime: runtime,
-                title: sessionTitle(runtime: runtime, session: session, messages: messages[runtime.runtimeId] ?? []),
+                title: sessionTitle(runtime: runtime, session: session, messages: runtimeMessages),
                 agentKind: runtime.agentKind ?? session?.agentKind ?? "",
                 hasPendingInteraction: !(pending[runtime.runtimeId] ?? []).isEmpty)
         }
-        let times = cards.map { $0.runtime.sessionId.flatMap { sessions[$0]?.modifiedAt } ?? 0 }
-        if cards == previousFacts, times == previousTimes { return (previous, fallback) }
+        let times = cards.map { modifiedAt($0.runtime) }
+        if cards == previousFacts, times == previousTimes { return (previous, fallback, capturedPreviews) }
         previousFacts = cards; previousTimes = times
         beforeSort?()
         let sorted = cards.sorted { lhs, rhs in
-            let left = lhs.runtime.sessionId.flatMap { sessions[$0]?.modifiedAt } ?? 0
-            let right = rhs.runtime.sessionId.flatMap { sessions[$0]?.modifiedAt } ?? 0
+            let left = modifiedAt(lhs.runtime)
+            let right = modifiedAt(rhs.runtime)
             if left != right { return left > right }
             let order = lhs.title.localizedStandardCompare(rhs.title)
             return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
         }
         if previous != sorted { previous = sorted }
-        return (previous, fallback)
+        return (previous, fallback, capturedPreviews)
     }
 }
 
@@ -1174,14 +1428,20 @@ actor SessionDirectoryCatalogWorker {
     init(beforeRows: (@Sendable () -> Void)? = nil) { self.beforeRows = beforeRows }
 
     func resolve(sessions: [SessionSummary], runtimes: [RuntimeSummary], messages: [String: [ChatMessage]],
-                 archived: [String: Bool], kimiCodeSupported: Bool = false) -> SessionDirectoryCatalog {
-        let sessions = kimiCodeSupported ? sessions : sessions.filter { !isKimiCode(kind: $0.agentKind, id: $0.sessionId) }
-        let bySession = Dictionary(runtimes.compactMap { runtime in runtime.sessionId.map { ($0, runtime) } },
+                 archived: [String: Bool], kimiCodeSupported: Bool = false, kimiCodeDesktopSupported: Bool = false, unifiedCodex: Bool = false) -> SessionDirectoryCatalog {
+        let sessions = sessions.filter { row in
+            guard supportsKimiCode(kind: row.agentKind, id: row.sessionId, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return false }
+            if ["codex", "codexDesktop"].contains(row.agentKind ?? "") || row.sessionId.hasPrefix("codex-history:") {
+                return row.sessionId.hasPrefix("codex-history:") == unifiedCodex
+            }
+            return true
+        }
+        let bySession = Dictionary(runtimes.compactMap { runtime in (unifiedCodex ? runtime.directorySessionId : runtime.sessionId).map { ($0, runtime) } },
                                    uniquingKeysWith: { first, _ in first })
         let sameSessions = source == sessions
         if !sameSessions { sessionIndex = Dictionary(sessions.map { ($0.sessionId, $0) }, uniquingKeysWith: { first, _ in first }) }
         let titles = bySession.mapValues { runtime in
-            sessionTitle(runtime: runtime, session: runtime.sessionId.flatMap { sessionIndex[$0] }, messages: messages[runtime.runtimeId] ?? [])
+            sessionTitle(runtime: runtime, session: runtime.directorySessionId.flatMap { sessionIndex[$0] }, messages: messages[runtime.runtimeId] ?? [])
         }
         if let previous, sameSessions, overrides == archived, runtimeTitles == titles,
            previous.runtimeBySession == bySession { return previous }
@@ -1208,9 +1468,10 @@ struct SessionDirectoryFilter: Hashable {
     let currentProvider: String?
     let language: String
     var queryRevision: UUID? = nil
+    var enabledAgentKinds: Set<String>? = nil
     func sameView(as other: Self) -> Bool {
         hostId == other.hostId && query == other.query && kind == other.kind && archived == other.archived &&
-            provider == other.provider && currentProvider == other.currentProvider && language == other.language
+            provider == other.provider && currentProvider == other.currentProvider && language == other.language && enabledAgentKinds == other.enabledAgentKinds
     }
 }
 
@@ -1242,15 +1503,66 @@ actor SessionDirectoryWorker {
     func resolve(catalog: SessionDirectoryCatalog, filter: SessionDirectoryFilter, knownProviders: [String] = [], hasUnknown: Bool = false) -> SessionDirectoryProjection {
         if let previous, previous.filter == filter { return previous }
         beforeResolve?()
-        let options = sessionProviderOptions(catalog.sessions, kind: filter.kind ?? "codex", current: filter.currentProvider,
+        let admitted = catalog.sessions.filter { session in
+            session.agentKind.map { filter.enabledAgentKinds?.contains($0) != false } ?? true
+        }
+        let options = sessionProviderOptions(admitted, kind: filter.kind ?? "codex", current: filter.currentProvider,
             knownProviders: knownProviders, hasUnknown: hasUnknown)
         let provider = options.contains { $0.key == filter.provider } ? filter.provider : "current"
-        let visible = filter.kind == "codex" || filter.kind == "codexDesktop" ? catalog.sessions.filter {
+        let visible = filter.kind == "codex" || filter.kind == "codexDesktop" ? admitted.filter {
             matchesSessionProvider($0, filter: provider, current: filter.currentProvider)
-        } : catalog.sessions
+        } : admitted
         let directories = sessionDirectories(visible, query: filter.query, kind: filter.kind, archived: filter.archived,
                                              title: { catalog.titles[$0.sessionId] ?? $0.sessionId })
         let result = SessionDirectoryProjection(filter: filter, directories: directories, options: options, provider: provider)
         previous = result; return result
+    }
+}
+
+
+/// CHAT-PATH-01: recognizes a just-typed @ at the editor caret and replaces it with a computer path.
+enum ComputerPathMention {
+    struct Insertion: Equatable {
+        let text: String
+        let caretUTF16: Int
+    }
+
+    static func triggerRange(previous: String, current: String, caretUTF16: Int, markedText: Bool) -> NSRange? {
+        guard !markedText else { return nil }
+        let old = previous as NSString
+        let new = current as NSString
+        var prefix = 0
+        while prefix < min(old.length, new.length), old.character(at: prefix) == new.character(at: prefix) {
+            prefix += 1
+        }
+        var oldEnd = old.length
+        var newEnd = new.length
+        while oldEnd > prefix, newEnd > prefix, old.character(at: oldEnd - 1) == new.character(at: newEnd - 1) {
+            oldEnd -= 1
+            newEnd -= 1
+        }
+        guard newEnd - prefix == 1, new.character(at: prefix) == 64, caretUTF16 == prefix + 1 else { return nil }
+        return NSRange(location: prefix, length: 1)
+    }
+
+    static func insertion(path: String, into text: String, replacing range: NSRange) -> Insertion? {
+        let source = text as NSString
+        guard range.location >= 0, NSMaxRange(range) <= source.length,
+              source.substring(with: range) == "@" else { return nil }
+        let prefix = source.substring(to: range.location)
+        let suffix = source.substring(from: NSMaxRange(range))
+        let mention = referenceText(path)
+        let leading = prefix.last.map { $0.isWhitespace ? "" : " " } ?? ""
+        let trailing = suffix.first.map { $0.isWhitespace ? "" : " " } ?? " "
+        let inserted = leading + mention + trailing
+        let result = prefix + inserted + suffix
+        return Insertion(text: result, caretUTF16: range.location + (leading + mention + trailing).utf16.count)
+    }
+
+    static func referenceText(_ path: String) -> String {
+        if path.contains(where: \.isWhitespace) || path.contains("\"") {
+            return "@\"" + path.replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        return "@" + path
     }
 }

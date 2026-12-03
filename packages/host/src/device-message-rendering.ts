@@ -5,7 +5,8 @@ import {
 } from "@orbis/protocol";
 import { tmpdir } from "node:os";
 import { codexUserAttachmentEnvelope } from "./codex-user-attachment-envelope.js";
-import { MessageFileReferences } from "./message-file-references.js";
+import { MessageFileReferences, validMessageFilePathText } from "./message-file-references.js";
+import { projectWorkspaceOutputs } from "./workspace-output-references.js";
 
 const maxStreams = 64;
 const maxStreamLength = 256 * 1024;
@@ -69,8 +70,14 @@ export class DeviceMessageRendering {
           file: { fileName: name, referenceId: file.referenceId } };
     };
     const project = (value: ChatMessage, streaming = false): ChatMessage => {
+      const registered = new Map<string, string>();
+      const register = (path: string) => {
+        const file = resolve(path);
+        if (file) registered.set(file.referenceId, file.key);
+        return file;
+      };
       const source = normalizeWritingMessage(value);
-      const projected = options.codex ? normalizeCodexMessage(source, resolve, streaming) : source;
+      const projected = options.codex ? normalizeCodexMessage(source, register, streaming) : source;
       let normalized = { ...projected, content: projected.content.map(block => projectMediaBlock(block, projected.role)) };
       if (options.codex && value.role === "user") {
         const images = new Set(normalized.content.flatMap(block => block.type === "render" && block.renderKind === "file_reference" && block.file
@@ -94,15 +101,26 @@ export class DeviceMessageRendering {
         }) };
       }
       if (!options.rich) return downgradeMessageForLegacy(normalized);
-      if (streaming || !options.generatedImagePath || !normalized.content.some(block => block.type === "render" && block.renderKind === "codex_generated_image")) return normalized;
-      const path = options.generatedImagePath(normalized.messageId);
-      const name = path?.split(/[\\/]/u).at(-1);
-      if (!path || !name || name.length > 255 || Array.from(path).some(ch => ch.codePointAt(0)! < 32 || /[\u007f\u202a-\u202e\u2066-\u2069]/u.test(ch))) return normalized;
-      const file = resolve(path);
-      if (!file) return normalized;
-      return { ...normalized, content: normalized.content.map(block => block.type === "render" && block.renderKind === "codex_generated_image"
-        ? { type: "render", renderKind: "file_reference", purpose: "output", text: name, file: { fileName: name, referenceId: file.referenceId } }
-        : block) };
+      if (streaming || value.role !== "assistant") return normalized;
+      const known = new Set(normalized.content.flatMap(block => {
+        const key = block.type === "render" && block.purpose === "output" && registered.get(block.file?.referenceId ?? "");
+        return key ? [key] : [];
+      }));
+      if (options.generatedImagePath && normalized.content.some(block => block.type === "render" && block.renderKind === "codex_generated_image")) {
+        const path = options.generatedImagePath(normalized.messageId);
+        const name = path?.split(/[\\/]/u).at(-1);
+        if (path && name && name.length <= 255 && validMessageFilePathText(path)) {
+          const file = resolve(path);
+          if (file) normalized = { ...normalized, content: normalized.content.flatMap((block): ChatMessage["content"] => {
+            if (block.type !== "render" || block.renderKind !== "codex_generated_image") return [block];
+            if (known.has(file.key)) return [];
+            known.add(file.key);
+            return [{ type: "render", renderKind: "file_reference", purpose: "output", text: name,
+              file: { fileName: name, referenceId: file.referenceId } }];
+          }) };
+        }
+      }
+      return options.cwd ? projectWorkspaceOutputs(normalized, options.cwd, resolve, known) : normalized;
     };
     let next: RuntimeEvent = event;
     switch (event.type) {
@@ -165,7 +183,7 @@ export class DeviceMessageRendering {
       }
       case "session.entry.result": {
         const entry = event.entry;
-        if (entry && (hasSpecialBlock(entry) || options.codex && entryContainsDirective(entry))) {
+        if (entry && (hasSpecialBlock(entry) || (options.cwd && options.rich) || (options.codex && entryContainsDirective(entry)))) {
           const original = projectEntry(entry);
           if (original) {
             const rendered = project(original);

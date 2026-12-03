@@ -1,4 +1,7 @@
 #include "HostController.h"
+#include <algorithm>
+#include <memory>
+#include <utility>
 #include "CredentialStore.h"
 #include "QaActivation.h"
 #include "StartupSettings.h"
@@ -8,7 +11,9 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QFileDialog>
 #include <QFutureWatcher>
 #include <QJsonArray>
@@ -16,12 +21,22 @@
 #include <QNetworkReply>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopedValueRollback>
 #include <QStandardPaths>
 #include <QUrlQuery>
 #include <QVersionNumber>
 #include <QUuid>
 #include <QCryptographicHash>
 #include <QtConcurrentRun>
+
+static QThreadPool *bridgeDecoderPool() {
+    static auto pool = [] {
+        auto worker = std::make_unique<QThreadPool>();
+        worker->setMaxThreadCount(1);
+        return worker;
+    }();
+    return pool.get();
+}
 
 static QString friendlyError(const QString &code) {
     static const QHash<QString, QString> messages{
@@ -45,10 +60,197 @@ static bool validRelay(const QString &value) {
         && (url.scheme() == "wss" || (url.scheme() == "ws" && (url.host() == "localhost" || url.host() == "127.0.0.1" || url.host() == "::1")));
 }
 
+static constexpr auto kGitHubRepo = "WGooold/Orbis";
+static constexpr auto kGitHubRepoUrl = "https://github.com/WGooold/Orbis";
+static constexpr int kGitHubStarTimeoutMs = 15000;
+static constexpr qint64 kGitHubStarNagCooldownMs = 3LL * 24 * 60 * 60 * 1000;
+static constexpr int kHostUpdateAutoCheckIntervalTicks = 4 * 60 * 60;
+static constexpr qint64 kHostUpdateStaleCheckMs = 30LL * 60 * 1000;
+static constexpr qint64 kHostUpdateNagCooldownMs = 24LL * 60 * 60 * 1000;
+
+#ifdef Q_OS_MACOS
+static QString resolveWritableMacBundlePath(const QString &executablePath) {
+    const QFileInfo exeInfo(executablePath);
+    const QString canonicalExe = exeInfo.canonicalFilePath().isEmpty() ? exeInfo.absoluteFilePath() : exeInfo.canonicalFilePath();
+    const int marker = canonicalExe.indexOf(QLatin1StringView("/Contents/MacOS/"));
+    if (marker <= 0) return {};
+    const QString bundlePath = canonicalExe.left(marker);
+    if (!bundlePath.endsWith(QLatin1StringView(".app"))) return {};
+    if (bundlePath.startsWith(QLatin1StringView("/Volumes/")) || bundlePath.contains(QLatin1StringView("/AppTranslocation/"))) return {};
+    const QFileInfo bundleInfo(bundlePath);
+    const QFileInfo parentInfo(bundleInfo.dir().absolutePath());
+    if (!bundleInfo.exists() || !bundleInfo.isWritable() || !parentInfo.exists() || !parentInfo.isWritable()) return {};
+    return bundlePath;
+}
+
+static bool launchMacDmgBundleUpdater(const QString &dmgPath, const QString &bundlePath, qint64 waitPid) {
+    if (bundlePath.isEmpty() || !dmgPath.endsWith(QLatin1StringView(".dmg"), Qt::CaseInsensitive)) {
+        return QProcess::startDetached(QStringLiteral("open"), {dmgPath});
+    }
+    const QString scriptPath = QFileInfo(dmgPath).dir().filePath(QStringLiteral("install-macos-update.sh"));
+    static constexpr auto kScript = R"SH(#!/bin/sh
+set -u
+DMG_PATH="$1"
+TARGET_APP="$2"
+WAIT_PID="$3"
+
+fallback_open_dmg() {
+  /usr/bin/open "$DMG_PATH" >/dev/null 2>&1 || true
+  exit 0
+}
+
+if [ ! -f "$DMG_PATH" ] || [ -z "$TARGET_APP" ]; then
+  fallback_open_dmg
+fi
+
+i=0
+while [ "$i" -lt 150 ] && kill -0 "$WAIT_PID" 2>/dev/null; do
+  /bin/sleep 0.2
+  i=$((i + 1))
+done
+
+PARENT_DIR=$(/usr/bin/dirname "$TARGET_APP")
+if [ ! -w "$PARENT_DIR" ] || { [ -e "$TARGET_APP" ] && [ ! -w "$TARGET_APP" ]; }; then
+  fallback_open_dmg
+fi
+
+MOUNT_DIR=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/orbis-dmg-mount.XXXXXX" 2>/dev/null || echo "")
+if [ -z "$MOUNT_DIR" ]; then
+  fallback_open_dmg
+fi
+
+cleanup_mount() {
+  /usr/bin/hdiutil detach "$MOUNT_DIR" >/dev/null 2>&1 || /usr/bin/hdiutil detach -force "$MOUNT_DIR" >/dev/null 2>&1 || true
+  /bin/rmdir "$MOUNT_DIR" >/dev/null 2>&1 || true
+}
+
+if ! /usr/bin/hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR" >/dev/null 2>&1; then
+  /bin/rmdir "$MOUNT_DIR" >/dev/null 2>&1 || true
+  fallback_open_dmg
+fi
+
+SRC_APP=$(/usr/bin/find "$MOUNT_DIR" -maxdepth 1 -type d -name '*.app' | /usr/bin/head -n 1)
+if [ -z "$SRC_APP" ] || ! /usr/bin/codesign --verify --deep --strict "$SRC_APP" >/dev/null 2>&1; then
+  cleanup_mount
+  fallback_open_dmg
+fi
+
+STAGE_APP="${TARGET_APP}.orbis-new.$$"
+BACKUP_APP="${TARGET_APP}.orbis-old.$$"
+/bin/rm -rf "$STAGE_APP" "$BACKUP_APP" >/dev/null 2>&1 || true
+
+if ! /usr/bin/ditto "$SRC_APP" "$STAGE_APP" >/dev/null 2>&1 || ! /usr/bin/codesign --verify --deep --strict "$STAGE_APP" >/dev/null 2>&1; then
+  /bin/rm -rf "$STAGE_APP" >/dev/null 2>&1 || true
+  cleanup_mount
+  fallback_open_dmg
+fi
+/usr/bin/xattr -dr com.apple.quarantine "$STAGE_APP" >/dev/null 2>&1 || true
+
+if [ -e "$TARGET_APP" ]; then
+  if ! /bin/mv "$TARGET_APP" "$BACKUP_APP"; then
+    /bin/rm -rf "$STAGE_APP" >/dev/null 2>&1 || true
+    cleanup_mount
+    fallback_open_dmg
+  fi
+fi
+
+if /bin/mv "$STAGE_APP" "$TARGET_APP"; then
+  /bin/rm -rf "$BACKUP_APP" >/dev/null 2>&1 || true
+  cleanup_mount
+  /bin/rm -rf "$(/usr/bin/dirname "$DMG_PATH")" >/dev/null 2>&1 || true
+  /usr/bin/open "$TARGET_APP" >/dev/null 2>&1 || true
+  exit 0
+fi
+
+if [ -e "$BACKUP_APP" ]; then
+  /bin/mv "$BACKUP_APP" "$TARGET_APP" >/dev/null 2>&1 || true
+fi
+/bin/rm -rf "$STAGE_APP" >/dev/null 2>&1 || true
+cleanup_mount
+fallback_open_dmg
+)SH";
+    QSaveFile scriptFile(scriptPath);
+    if (!scriptFile.open(QIODevice::WriteOnly) || scriptFile.write(kScript) < 0 || !scriptFile.commit()) {
+        return QProcess::startDetached(QStringLiteral("open"), {dmgPath});
+    }
+    QFile::setPermissions(scriptPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    if (QProcess::startDetached(QStringLiteral("/bin/sh"), {scriptPath, dmgPath, bundlePath, QString::number(waitPid)}, QDir::tempPath())) {
+        return true;
+    }
+    return QProcess::startDetached(QStringLiteral("open"), {dmgPath});
+}
+#endif
+
+static QString findGitHubCli() {
+#ifdef Q_OS_WIN
+    auto gh = QStandardPaths::findExecutable("gh.exe");
+    if (!gh.isEmpty()) return gh;
+    const QStringList candidates{
+        QStringLiteral("C:/Program Files/GitHub CLI/gh.exe"),
+        QDir(qEnvironmentVariable("LOCALAPPDATA")).filePath("Programs/GitHub CLI/gh.exe")
+    };
+#else
+    auto gh = QStandardPaths::findExecutable("gh");
+    if (!gh.isEmpty()) return gh;
+    const QStringList candidates{
+        QStringLiteral("/opt/homebrew/bin/gh"),
+        QStringLiteral("/usr/local/bin/gh"),
+        QStringLiteral("/opt/local/bin/gh"),
+        QStringLiteral("/usr/bin/gh")
+    };
+#endif
+    for (const auto &candidate : candidates) {
+        const QFileInfo info(candidate);
+        if (!candidate.isEmpty() && info.exists() && info.isExecutable()) return candidate;
+    }
+    return {};
+}
+
+static HostController::GitHubStarCommandResult runGitHubCliCommand(HostController::GitHubStarAction action) {
+    HostController::GitHubStarCommandResult result;
+    const auto gh = findGitHubCli();
+    if (gh.isEmpty()) return result;
+    QProcess process;
+    process.setProgram(gh);
+    if (action == HostController::GitHubStarAction::Check) {
+        process.setArguments({"api", "--include", QStringLiteral("user/starred/%1").arg(QLatin1StringView(kGitHubRepo))});
+    } else {
+        process.setArguments({"api", "-X", "PUT", QStringLiteral("user/starred/%1").arg(QLatin1StringView(kGitHubRepo))});
+    }
+    process.start();
+    if (!process.waitForStarted(3000)) return result;
+    result.launched = true;
+    if (!process.waitForFinished(kGitHubStarTimeoutMs)) {
+        process.kill();
+        process.waitForFinished(1000);
+        return result;
+    }
+    result.normalExit = process.exitStatus() == QProcess::NormalExit;
+    result.exitCode = process.exitCode();
+    result.output = QString::fromUtf8(process.readAllStandardOutput()) + '\n' + QString::fromUtf8(process.readAllStandardError());
+    return result;
+}
+
+static QString classifyGitHubStarCheck(const HostController::GitHubStarCommandResult &result) {
+    if (!result.launched) return QStringLiteral("web");
+    static const QRegularExpression okRe(QStringLiteral("HTTP/\\S+\\s+(?:200|204)\\b"));
+    if (result.normalExit && result.exitCode == 0 && okRe.match(result.output).hasMatch()) {
+        return QStringLiteral("starred");
+    }
+    static const QRegularExpression notFoundRe(QStringLiteral("HTTP(?:/\\S+)?\\s+404\\b"));
+    if (notFoundRe.match(result.output).hasMatch()) {
+        return QStringLiteral("notStarred");
+    }
+    return QStringLiteral("web");
+}
+
 HostController::HostController(QString runtimeRoot, QString dataDir, QString hostStateDir, QString credentialDir, bool automaticIntegrations, QObject *parent)
     : QObject(parent), m_runtimeRoot(std::move(runtimeRoot)), m_dataDir(std::move(dataDir)), m_hostStateDir(std::move(hostStateDir)), m_credentialDir(std::move(credentialDir)),
       m_settings(m_dataDir + "/settings.ini", QSettings::IniFormat) {
     m_activationPool.setMaxThreadCount(1);
+    m_agyVaultPool.setMaxThreadCount(1);
+    m_githubStarPool.setMaxThreadCount(1);
+    m_githubUrlOpener = [](const QUrl &url) { return QDesktopServices::openUrl(url); };
     m_automaticIntegrations = automaticIntegrations;
 #ifdef ORBIS_QA_BUILD
     m_qaMode = true;
@@ -71,7 +273,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
 #endif
     m_installLauncher = [](const QString &path) {
 #ifdef Q_OS_MACOS
-        return QProcess::startDetached("open", {path});
+        return launchMacDmgBundleUpdater(path, resolveWritableMacBundlePath(QCoreApplication::applicationFilePath()), QCoreApplication::applicationPid());
 #else
         return QProcess::startDetached(path, {"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/ORBISHOSTCLOSED=1", "/ORBISRELAUNCH=1"});
 #endif
@@ -79,7 +281,8 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
     m_exitDeadline.setSingleShot(true);
     connect(&m_exitDeadline, &QTimer::timeout, this, [this] {
         m_exitError = "后台收尾超时，请重试；尚未安装更新";
-        m_exitWorker.kill();
+        if (m_finishExitAfterDrain) failExit(m_exitError);
+        else m_exitWorker.kill();
     });
     connect(&m_exitWorker, &QProcess::started, this, [this] {
         const QJsonObject request{{"bridgePid", double(m_bridge.processId())}, {"runtimeRoot", m_runtimeRoot},
@@ -88,6 +291,12 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
     });
     connect(&m_exitWorker, &QProcess::readyReadStandardOutput, this, [this] {
         m_exitOutput += m_exitWorker.readAllStandardOutput();
+        if (m_exitOutput.size() > HostBridgeOutput::readChunkBytes) {
+            m_exitError = "后台收尾返回了过大的消息";
+            m_exitOutput.clear();
+            m_exitWorker.kill();
+            return;
+        }
         int newline;
         while ((newline = m_exitOutput.indexOf('\n')) >= 0) {
             const auto result = QJsonDocument::fromJson(m_exitOutput.left(newline)).object();
@@ -103,9 +312,17 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
         if (error == QProcess::FailedToStart) failExit("无法启动后台收尾程序，请修复 Host 安装后重试");
     });
     connect(&m_exitWorker, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        if (code != 0 || status != QProcess::NormalExit || !m_exitWorkerDone) {
+            failExit(m_exitError.isEmpty() ? "后台收尾失败，请重试；尚未安装更新" : m_exitError);
+            return;
+        }
+        // The helper may observe process exit before Qt has delivered the last pipe frames.
+        if (m_bridge.state() != QProcess::NotRunning || m_bridgeExitCode) {
+            m_finishExitAfterDrain = true;
+            return;
+        }
         m_exitDeadline.stop();
-        if (code == 0 && status == QProcess::NormalExit && m_exitWorkerDone) finishExit();
-        else failExit(m_exitError.isEmpty() ? "后台收尾失败，请重试；尚未安装更新" : m_exitError);
+        finishExit();
     });
     QDir().mkpath(m_dataDir);
     if (m_credentialDir.isEmpty()) m_credentialDir = m_dataDir;
@@ -114,7 +331,12 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
     // Keychain or a re-signed app). It used to run here on the UI thread, before the window existed.
     if (!m_qaMode) loadStoredActivation();
     connect(&m_bridge, &QProcess::started, this, [this] {
-        command("initialize", {{"claudeIntegrationEnabled", m_automaticIntegrations && claudeIntegrationEnabled()}}, [this](const QJsonValue &result) {
+        command("initialize", {{"claudeIntegrationEnabled", m_automaticIntegrations && claudeIntegrationEnabled()}, {"dshEnabled", dshEnabled()}, {"codexEnabled", m_settings.contains("codexEnabled") && codexEnabled()},
+            {"piIntegrationEnabled", m_settings.contains("piIntegrationEnabled") && piIntegrationEnabled()},
+            {"legacyClaudeEnabled", m_settings.contains("claudeIntegrationEnabled") && claudeIntegrationEnabled()},
+            {"legacyKimiEnabled", m_settings.contains("kimiCodeEnabled") ? QJsonValue(m_settings.value("kimiCodeEnabled").toBool()) : QJsonValue(QJsonValue::Null)},
+            {"agentEntryOverrides", QJsonObject::fromVariantMap(agentEntryOverrides())},
+            {"agyAuth", agyAuthSettings(m_settings.value("agyAuthMethod", "oauth-personal").toString(), {}, {})}}, [this](const QJsonValue &result) {
             const auto obj = result.toObject();
             const auto actualId = obj.value("hostId").toString();
             m_hostName = obj.value("hostName").toString(); m_appDownloadQr = obj.value("appDownloadQr").toString();
@@ -122,7 +344,27 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
             m_hostPub = obj.value("hostPub").toString();
             m_devices = obj.value("devices").toArray().toVariantList();
             refreshDeviceUpdateIndicators();
+            m_agentVersionRequirements = obj.value("agentVersionRequirements").toObject().toVariantMap();
+            applyAgentEnablement(obj.value("agentEnablement").toObject());
+            if (obj.value("agentExtensions").isObject()) applyAgentExtensions(obj.value("agentExtensions").toObject());
+            m_openClaw = obj.value("openClaw").toObject().toVariantMap();
+            m_hermesRemote = obj.value("hermesRemote").toObject().toVariantMap();
+            m_kimiCodeSupported = obj.value("kimiCodeSupported").toBool();
+            m_openCodeTuiTabsSupported = obj.value("openCodeTuiTabsEnabled").isBool();
+            m_openCodeTuiTabsEnabled = obj.value("openCodeTuiTabsEnabled").toBool();
+            m_kimiDesktopSupported = obj.value("kimiDesktopSupported").toBool();
+            m_kimiCodeDefaultSource = obj.value("kimiCodeDefaultSource").toString("web");
             m_bridgeReady = true;
+            const auto agy = obj.value("agySetup").toObject();
+            const auto stateDir = obj.value("stateDir").toString();
+            // Scope the vault slot to the core's actual state directory, not the
+            // activation directory shared by normal and preview desktop launches.
+            m_agyVaultPath = QDir::isAbsolutePath(stateDir) && !stateDir.isEmpty()
+                ? QDir(stateDir).filePath("antigravity-api-key.dat") : QString();
+            finishAgySetup(agy);
+            if (agy.value("source").toString() == "none") retryAgySetup();
+            emit openClawChanged();
+            emit hermesRemoteChanged();
             appendLog("Host 核心已就绪 · " + obj.value("nodeVersion").toString());
             detectAgents(true);
             checkUpdatesInternal(false);
@@ -140,65 +382,149 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
         });
     });
     connect(&m_bridge, &QProcess::readyReadStandardOutput, this, [this] {
-        m_stdout += m_bridge.readAllStandardOutput();
-        if (m_stdout.size() > 4 * 1024 * 1024) { m_stdout.clear(); setMessage("Host 返回了过大的消息"); return; }
-        int newline;
-        while ((newline = m_stdout.indexOf('\n')) >= 0) {
-            const auto line = m_stdout.left(newline); m_stdout.remove(0, newline + 1);
-            const auto document = QJsonDocument::fromJson(line);
-            if (!document.isObject()) continue;
-            const auto message = document.object();
-#ifdef ORBIS_SMOKE_INTERACTION
-            // Once the smoke fixture drives the card, real version checks must not replace it.
-            if (m_smokeOverridesClaudeStatus && message.value("event").toString() == "claudeStatus") continue;
-#endif
-            receiveLine(message);
+        if (m_tearingDown) return;
+        // QProcess buffers the pipe itself; contain a broken writer without silently
+        // dropping command replies and leaving callers pending on the old process.
+        if (!m_bridgeOverflow && m_bridge.bytesAvailable() > 8 * HostBridgeOutput::maxFrameBytes) {
+            m_bridgeOverflow = true;
+            m_bridge.kill();
         }
+        scheduleBridgeOutput();
     });
     connect(&m_bridge, &QProcess::readyReadStandardError, this, [this] { appendLog(QString::fromUtf8(m_bridge.readAllStandardError()).trimmed()); });
     connect(&m_bridge, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) { m_state = "error"; setMessage("无法启动内置 Host：" + m_bridge.errorString()); }
+        if (error != QProcess::FailedToStart) return;
+        m_state = "error";
+        setMessage("无法启动内置 Host：" + m_bridge.errorString());
+        if (m_finishExitAfterDrain) { m_bridgeExitCode = -1; scheduleBridgeOutput(); }
     });
     connect(&m_bridge, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) {
-        m_bridgeReady = false; m_desiredRunning = false; m_pending.clear(); m_methods.clear(); m_requestParams.clear(); ++m_draftGeneration; m_busy = 0; m_qr.clear();
-        // 在途命令随内核一起没了：进度说明也必须跟着消失，否则会永久停在“正在做什么”。
-        m_activity.clear(); m_activityOrder.clear(); m_claudeDetecting = false;
-        // 插件登记也属于这个内核进程；它退出后不再有“正在准备”。
-        m_preparations.clear();
-        // The relaunched core starts paused; a change that was waiting to resume the old one no longer applies.
-        m_settled.clear(); m_resumePending = false; m_relaySelectionPending = false; clearRunningFacts();
-        // 接入分档说的是「现在接上了吗」：Host 核心没了就没有现在，留着会在诊断页上
-        // 显示一个已经不成立的「已接入」。
-        m_codexDesktop.clear();
-        m_dshDesktopOpen = "idle";
-        m_claudeInstalled = false;
-        m_claudeCompatible = false;
-        m_claudeVersion.clear(); m_claudeMinimumVersion.clear(); m_claudeVersionError.clear();
-        m_claudeLatestVersion.clear(); m_claudeLatestError.clear();
-        m_claudeLatestChecking = false; m_claudeUpdateAvailable = false;
-        if (agentInstalling()) m_agentInstallStage = "error";
-        if (m_shutdown) return;
-        m_state = "error";
-        setMessage(QString("Host 核心已退出（%1）").arg(code));
-        if (++m_crashes <= 3) QTimer::singleShot(3000 * m_crashes, this, [this] { if (!m_shutdown) launchBridge(); });
+        if (m_tearingDown) { finishBridge(code); return; }
+        m_bridgeExitCode = code;
+        scheduleBridgeOutput();
     });
-    connect(&m_tick, &QTimer::timeout, this, [this] {
-        if (m_cooldown > 0) --m_cooldown;
-        if (!m_qr.isEmpty() && pairSeconds() <= 0) { m_qr.clear(); command("cancelPair"); }
-        if (!activated() && ++m_policyTicks >= 30) { m_policyTicks = 0; refreshRegistrationPolicy(); }
-        emit changed();
-    });
+    connect(&m_tick, &QTimer::timeout, this, &HostController::tick);
     m_tick.start(1000);
     QTimer::singleShot(0, this, &HostController::launchBridge);
+    QTimer::singleShot(0, this, &HostController::checkGitHubStarred);
 }
 
 HostController::~HostController() { shutdown(); }
 int HostController::pairSeconds() const { return int(qMax<qint64>(0, (m_pairExpires - QDateTime::currentMSecsSinceEpoch() + 999) / 1000)); }
+void HostController::tick() {
+    // HOST-PERF-02: countdowns don't invalidate the Host's unrelated QML bindings.
+    if (m_cooldown > 0) setCooldown(m_cooldown - 1);
+    if (!m_qr.isEmpty()) {
+        if (pairSeconds() <= 0) cancelPair();
+        else emit pairSecondsChanged();
+    }
+    if (!activated() && ++m_policyTicks >= 30) { m_policyTicks = 0; refreshRegistrationPolicy(); }
+    if (!m_qaMode && !m_shutdown && !m_exiting && !m_updating && ++m_updateCheckTicks >= kHostUpdateAutoCheckIntervalTicks) {
+        m_updateCheckTicks = 0;
+        checkUpdatesInternal(false);
+    }
+}
+void HostController::setCooldown(int seconds) {
+    if (m_cooldown == seconds) return;
+    m_cooldown = seconds;
+    emit cooldownChanged();
+}
+void HostController::setPairing(QString qr, qint64 expiresAt) {
+    if (qr.isEmpty()) expiresAt = 0;
+    if (m_qr == qr && m_pairExpires == expiresAt) return;
+    m_qr = std::move(qr);
+    m_pairExpires = expiresAt;
+    emit pairSecondsChanged();
+}
 void HostController::launchBridge() {
-    if (m_shutdown || m_exiting || m_bridge.state() != QProcess::NotRunning) return;
+    if (m_shutdown || m_exiting || m_bridgeExitCode || m_bridge.state() != QProcess::NotRunning) return;
     if (!configureBridge()) return;
-    m_stdout.clear();
     m_bridge.start();
+}
+void HostController::scheduleBridgeOutput() {
+    if (m_tearingDown || m_bridgeDrainScheduled || m_bridgeDecoding) return;
+    m_bridgeDrainScheduled = true;
+    QMetaObject::invokeMethod(this, &HostController::drainBridgeOutput, Qt::QueuedConnection);
+}
+void HostController::drainBridgeOutput() {
+    m_bridgeDrainScheduled = false;
+    if (m_tearingDown || m_bridgeDraining) return;
+    const QScopedValueRollback draining(m_bridgeDraining, true);
+
+    // HOST-PERF-04: one decode in flight. Apply complete messages in FIFO order,
+    // yielding between bounded UI turns even if the child sent a burst of updates.
+    QElapsedTimer turn;
+    turn.start();
+    if (!m_bridgeOverflow) {
+        while (m_nextBridgeFrame < m_bridgeFrames.size()) {
+            const auto frame = std::move(m_bridgeFrames[m_nextBridgeFrame++]);
+            if (frame.oversized) setMessage("Host 返回了过大的消息");
+            else receiveLine(frame.object, frame.status ? &*frame.status : nullptr);
+            if (turn.hasExpired(2)) { scheduleBridgeOutput(); return; }
+        }
+    }
+    m_bridgeFrames.clear();
+    m_nextBridgeFrame = 0;
+    if (m_bridgeOverflow || (m_bridgeRead.unread.isEmpty() && !m_bridge.bytesAvailable())) {
+        if (m_bridgeExitCode) finishBridge(*m_bridgeExitCode);
+        return;
+    }
+
+    auto chunk = m_bridgeRead.unread.isEmpty() ? m_bridge.read(HostBridgeOutput::readChunkBytes) : QByteArray{};
+    auto *watcher = new QFutureWatcher<HostBridgeOutput::Batch>(this);
+    m_bridgeDecoding = true;
+    connect(watcher, &QFutureWatcher<HostBridgeOutput::Batch>::finished, this, [this, watcher] {
+        m_bridgeDecoding = false;
+        auto batch = watcher->result(); // The future already finished; this doesn't wait.
+        watcher->deleteLater();
+        if (m_tearingDown) return;
+        m_bridgeRead = std::move(batch.next);
+        m_bridgeFrames = std::move(batch.frames);
+        scheduleBridgeOutput();
+    });
+    watcher->setFuture(QtConcurrent::run(bridgeDecoderPool(), [state = std::exchange(m_bridgeRead, {}), chunk = std::move(chunk)]() mutable {
+        return HostBridgeOutput::decode(std::move(state), std::move(chunk));
+    }));
+}
+void HostController::finishBridge(int code) {
+    // Only retire the old core after its final complete replies. Incomplete EOF
+    // tails never carry over into the next process.
+    const bool overflow = std::exchange(m_bridgeOverflow, false);
+    m_bridgeExitCode.reset();
+    m_bridgeRead = {};
+    m_bridgeFrames.clear();
+    m_nextBridgeFrame = 0;
+    m_agentVersionRequirements.clear();
+    ++m_agyBridgeGeneration; m_agySetup.clear(); m_agyVaultPath.clear(); emit agySetupChanged();
+    m_agentEnablement.clear(); m_agentChoices.clear(); m_agentReview.reset(); m_agentInFlight.reset(); m_agentWriteId = -1; m_agentChoiceRecheck = false; m_agentReadPending = false;
+    emit agentEnablementChanged();
+    m_agentExtensions.clear(); emit agentExtensionsChanged();
+    m_kimiCodeSupported = false;
+    m_openCodeTuiTabsSupported = m_openCodeTuiTabsEnabled = false;
+    m_bridgeReady = false; m_desiredRunning = false; m_pending.clear(); m_methods.clear(); m_requestParams.clear(); ++m_draftGeneration; m_busy = 0; setPairing({});
+    // 在途命令、插件登记和接入状态都属于已经退出的内核。
+    m_activity.clear(); m_activityOrder.clear(); m_claudeDetecting = false; m_claudeCliIssue.clear(); m_hermesCli.clear(); m_agents.clear();
+    m_preparations.clear();
+    m_settled.clear(); m_resumePending = false; m_relaySelectionPending = false; clearRunningFacts();
+    m_codexDesktop.clear();
+    m_dshDesktopOpen = "idle";
+    m_claudeInstalled = false;
+    m_claudeCompatible = false;
+    m_claudeVersion.clear(); m_claudeMinimumVersion.clear(); m_claudeVersionError.clear();
+    m_claudeLatestVersion.clear(); m_claudeLatestError.clear();
+    m_claudeLatestChecking = false; m_claudeUpdateAvailable = false;
+    if (agentInstalling()) m_agentInstallStage = "error";
+    clearDownload();
+    if (std::exchange(m_finishExitAfterDrain, false)) {
+        m_exitDeadline.stop();
+        finishExit();
+        return;
+    }
+    if (std::exchange(m_restoreBridgeAfterDrain, false)) { launchBridge(); return; }
+    if (m_shutdown) return;
+    m_state = "error";
+    setMessage(overflow ? QString("Host 输出积压过多，已停止内核") : QString("Host 核心已退出（%1）").arg(code));
+    if (++m_crashes <= 3) QTimer::singleShot(3000 * m_crashes, this, [this] { if (!m_shutdown) launchBridge(); });
 }
 bool HostController::configureBridge() {
     QString node = m_runtimeRoot + "/node/node";
@@ -226,7 +552,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "detect";
+    return isProviderBackgroundRequest(method) || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "resources.read" || method == "resources.action" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method == "openclaw.config.read";
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -242,19 +568,32 @@ static QPair<QString, QString> activityFor(const QString &method, const QJsonObj
     if (method == "replaceIdentity") return { "activation", "正在重新登记这台电脑" };
     if (method == "restartDshServer") return { "dsh", "正在重启 DSH Server" };
     // Not "agents": rows read that kind as "detection in progress", which a version switch is not.
+    if (method == "selectAgentEntry") return { "agentEntry", "正在验证 Agent 路径" };
     if (method == "activateInstallation") return { "agentVersion", "正在切换 Agent 版本" };
     if (method == "claudeIntegration") return { "claude", "正在更新 Claude Code 插件" };
     if (method == "revoke" || method == "renameDevice") return { "device", "正在保存设备变更" };
+    if (method.startsWith("agent.enablement.write")) return { "agentEnablement", "正在保存 Agent 设置" };
+    if (method == "openclaw.save") return { "openClaw", "正在保存 OpenClaw 配置" };
+    if (method == "openclaw.config.read") return { "openClawConfig", "正在读取 Gateway 配置" };
+    if (method == "openclaw.config.apply") return { "openClawConfig", "正在应用 Gateway 配置" };
+    if (method == "hermes.remote.save") return { "hermesRemote", "正在保存 Hermes SSH 配置" };
     if (method == "rename") return { "host", "正在保存电脑名称" };
     if (method.startsWith("provider.")) {
         if (method == "provider.save") return { "provider", "正在保存供应商" };
         if (method == "provider.saveCodexPreferences") return { "provider", "正在保存通用配置" };
+        if (method == "provider.default") return { "provider", "正在设置默认供应商" };
         if (method == "provider.switch") return { "provider", "正在切换供应商" };
         if (method == "provider.remove") return { "provider", "正在删除供应商" };
         if (method == "provider.open") return { "provider", "正在打开供应商" };
         if (method == "provider.copy") return { "provider", "正在复制供应商" };
-        if (method == "provider.piDefault") return { "provider", "正在保存默认供应商" };
-        return { "provider", "正在读取供应商配置" };
+        // Reads have their own kind: an empty list shows as loading, and the list caption only names changes.
+        return { "providerList", "正在读取供应商配置" };
+    }
+    if (method.startsWith("extensions.")) {
+        if (method == "extensions.read" || method == "extensions.mcp.get") return { "extensionsRead", "正在读取扩展配置" };
+        if (method == "extensions.import") return { "extensions", "正在导入扩展配置" };
+        if (method == "extensions.resync") return { "extensions", "正在同步扩展配置" };
+        return { "extensions", "正在保存扩展设置" };
     }
     return {};
 }
@@ -310,7 +649,8 @@ int HostController::command(const QString &method, const QJsonObject &params, Ca
     if (m_exiting && method != "shutdown") return -1;
     if (m_bridge.state() != QProcess::Running) { setMessage("Host 核心尚未就绪"); return -1; }
     int id = m_nextId++;
-    m_pending.insert(id, std::move(done)); m_methods.insert(id, method); m_requestParams.insert(id, params);
+    m_pending.insert(id, std::move(done)); m_methods.insert(id, method);
+    if (method != "openclaw.save" && method != "hermes.remote.save" && !method.startsWith("agy.setup.")) m_requestParams.insert(id, params);
     if (!isBackgroundRequest(method)) ++m_busy;
     const auto activity = activityFor(method, params);
     if (!activity.first.isEmpty() || !activity.second.isEmpty()) { m_activity.insert(id, activity); m_activityOrder.append(id); }
@@ -340,7 +680,7 @@ void HostController::runSettled() {
 }
 bool HostController::pauseForChange() {
     if (!m_desiredRunning) return false;
-    m_desiredRunning = false; m_resumePending = true; m_qr.clear(); m_pairExpires = 0;
+    m_desiredRunning = false; m_resumePending = true; setPairing({});
     command("stop");
     return true;
 }
@@ -353,7 +693,9 @@ void HostController::resumeAfterChange() {
 }
 void HostController::clearRunningFacts() {
     // Desktop connections belong to this Host run; their lifecycles report again on the next start.
-    m_backends.clear(); m_runtimeCount = 0; m_codexDesktop.clear(); m_dshDesktop.clear();
+    m_backends.clear(); m_activeAgentSessions.clear(); m_runtimeCount = 0; m_codexDesktop.clear(); m_dshDesktop.clear(); m_kimiCodeState.clear(); m_kimiCodeDesktopState.clear();
+    m_openClawConnection.clear();
+    if (!m_openClawNative.isEmpty()) { m_openClawNative.clear(); emit openClawNativeChanged(); }
     // 终端 Codex 与 DeepSeek 后端的准备属于这一次运行：停了就不再有“正在准备”。
     // Claude 插件登记属于 Host 核心本身，暂停连接不影响它。
     m_preparations.remove("codex"); m_preparations.remove("dsh");
@@ -361,27 +703,47 @@ void HostController::clearRunningFacts() {
     for (const auto &entry : m_devices) { auto device = entry.toMap(); device.insert("path", "offline"); devices.append(device); }
     m_devices = devices;
 }
-void HostController::receiveLine(const QJsonObject &line) {
+void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput::Status *projectedStatus) {
+#ifdef ORBIS_SMOKE_INTERACTION
+    if (m_smokeOverridesClaudeStatus && !m_injectingSmokeClaudeStatus && line.value("event").toString() == "claudeStatus") return;
+#endif
     if (line.contains("id")) {
         int id = line.value("id").toInt();
         if (!m_pending.contains(id)) return;
-        auto callback = m_pending.take(id); auto method = m_methods.take(id); m_requestParams.remove(id);
+        auto callback = m_pending.take(id); auto method = m_methods.take(id); const auto params = m_requestParams.take(id);
         if (!isBackgroundRequest(method)) m_busy = qMax(0, m_busy - 1);
         if (m_activity.remove(id)) m_activityOrder.removeAll(id);
-        if (line.contains("error")) {
+        if (line.contains("error") && method.startsWith("agy.setup.")) {
+            // Credential operations report a local, fixed status, never arbitrary bridge error text.
+            if (callback) callback(QJsonValue());
+        } else if (line.contains("error")) {
+            if (method.startsWith("agent.enablement.write")) failAgentChoice();
+            else if (method == "agent.enablement.read") m_agentReadPending = false;
             if (method == "start") { m_desiredRunning = false; m_state = "error"; }
-            if (method == "updateAgent" || method == "installAll") { if (m_agentInstallStage != "cancelled") m_agentInstallStage = "error"; detectAgents(); }
-            setMessage(line.value("error").toString());
+            if (method == "updateAgent" || method == "installAll") { if (m_agentInstallStage != "cancelled") m_agentInstallStage = "error"; clearDownload(); detectAgents(); }
+            if (method == "resources.read") {
+                m_resourcesReadPending = false;
+                m_resourceError = line.value("error").toString();
+                emit resourcesChanged();
+            } else if (method == "resources.action") {
+                m_resourceActionPending = qMax(0, m_resourceActionPending - 1);
+                m_resourceError = line.value("error").toString();
+                emit resourcesChanged();
+            } else if (method.startsWith("openclaw.config.")) m_openClawNativeFeedback = line.value("error").toString();
+            else if (method == "selectAgentEntry") emit agentEntryFinished(params.value("kind").toString(), line.value("error").toString());
+            else setMessage(line.value("error").toString());
             if (method == "start" && line.value("error").toString().startsWith("Relay 认证失败：unauthorized ")) invalidateActivation();
         }
         else if (callback) callback(line.value("result"));
         runSettled();
+        if (!m_agentChoices.isEmpty() && !m_agentInFlight && !m_agentReview && agentChoicesAvailable()) pumpAgentChoices();
     } else {
         const auto event = line.value("event").toString();
         if (event == "state") {
             m_state = line.value("state").toString();
             if (m_state == "error") m_desiredRunning = false;
-            if (m_state == "connected") bindHostKey();
+            if (m_state == "connected") { bindHostKey(); evaluateGitHubStarPrompt(); }
+            else m_activeAgentSessions.clear(); // Wait for a fresh status snapshot after reconnect.
             if (m_state == "stopped" || m_state == "error") clearRunningFacts();
             if (line.contains("message")) setMessage(line.value("message").toString());
             // Older bundled bridges report only the original authentication message.
@@ -389,37 +751,65 @@ void HostController::receiveLine(const QJsonObject &line) {
                 line.value("message").toString().startsWith("Relay 认证失败：unauthorized "))) invalidateActivation();
         }
         else if (event == "log") { appendLog(line.value("message").toString()); return; }
+        else if (event == "agyLoginUrl") {
+            const auto authMethod = line.value("authMethod").toString();
+            const QUrl url(line.value("authorizationUrl").toString(), QUrl::StrictMode);
+            const QUrlQuery query(url);
+            const auto redirect = query.queryItemValue("redirect_uri", QUrl::FullyDecoded);
+            const auto stateValues = query.allQueryItemValues("state");
+            const auto responseValues = query.allQueryItemValues("response_type");
+            const auto redirectValues = query.allQueryItemValues("redirect_uri");
+            const QUrl callback(redirect, QUrl::StrictMode);
+            if (authMethod == "oauth-business" && url.scheme() == "https" && url.host() == "accounts.google.com" &&
+                url.path() == "/o/oauth2/v2/auth" && url.userInfo().isEmpty() && url.fragment().isEmpty() &&
+                stateValues.size() == 1 && !stateValues.first().trimmed().isEmpty() &&
+                responseValues == QStringList{"code"} && redirectValues.size() == 1 &&
+                callback.isValid() && callback.scheme() == "http" && callback.host() == "127.0.0.1" && callback.port() >= 1024 &&
+                callback.path() == "/" && callback.query().isEmpty() && callback.userInfo().isEmpty() && callback.fragment().isEmpty()) {
+                m_agySetup.insert("authorizationUrl", url.toString(QUrl::FullyEncoded));
+                m_agySetup.insert("authMethod", authMethod);
+                m_agySetup.insert("verification", "loginRequired");
+                emit agySetupChanged();
+            }
+        }
         else if (event == "providersChanged" && line.value("kind").toString() == m_providerKind) loadProviders(m_providerKind);
         else if (event == "agentInstall") {
-            m_agentInstallKind = line.value("kind").toString();
-            m_agentInstallStage = line.value("stage").toString();
+            const auto kind = line.value("kind").toString();
+            const auto stage = line.value("stage").toString();
+            if (m_agentInstallStage == "cancelling" && stage == "downloading") return;
+            const bool continuingDownload = kind == m_agentInstallKind && m_agentInstallStage == "downloading" && m_downloadReceived >= 0;
+            m_agentInstallKind = kind;
+            m_agentInstallStage = stage;
             if (line.contains("version")) m_agentInstallVersion = line.value("version").toString();
-            // 下载进度（同一次安装里由多个事件陆续上报）：终态时收起来。
-            const auto download = line.value("download").toObject();
-            if (m_agentInstallStage == "downloading" && !download.isEmpty()) {
-                const auto label = m_agentInstallKind == "pi" ? "Pi" : m_agentInstallKind == "dsh" ? "DeepSeek Harness" : "Codex";
-                setDownload(label, qint64(download.value("receivedBytes").toDouble()), qint64(download.value("totalBytes").toDouble()));
-            } else if (m_agentInstallStage != "downloading") {
-                clearDownload();
-            }
+            if (stage == "downloading") {
+                const auto download = line.value("download").toObject();
+                const auto label = kind == "pi" ? "Pi" : kind == "dsh" ? "DeepSeek Harness" : kind == "claude" ? "Claude Code" : "Codex";
+                if (!download.isEmpty()) setDownload(label, qint64(download.value("receivedBytes").toDouble()), qint64(download.value("totalBytes").toDouble()));
+                else if (!continuingDownload) setDownload(label, 0, 0);
+            } else clearDownload();
         }
         else if (event == "agentInstalled") {
             const auto kind = line.value("kind").toString();
             if (QStringList{"pi", "codex", "dsh"}.contains(kind)) {
-                m_settings.setValue(kind + "Entry", line.value("entry").toString()); m_settings.sync();
+                m_settings.setValue(kind + "Entry", line.value("entry").toString());
+                m_settings.remove(kind + "ManualEntry"); m_settings.sync();
             }
         }
+        else if (event == "agentEnablement") { applyAgentEnablement(line.value("snapshot").toObject(), true); }
+        else if (event == "agentExtensions") { applyAgentExtensions(line.value("snapshot").toObject()); }
         else if (event == "status") {
-            m_devices = line.value("devices").toArray().toVariantList(); refreshDeviceUpdateIndicators(); m_runtimeCount = line.value("runtimeCount").toInt();
-            // The running service's own model; offline status events (rename/revoke while paused) carry none.
-            QVariantList backends;
-            for (const auto &domain : line.value("model").toObject().value("domains").toArray()) {
-                if (domain.toObject().value("domain").toString() == "backends")
-                    backends = domain.toObject().value("value").toObject().value("backends").toArray().toVariantList();
-            }
-            m_backends = backends;
+            const auto projected = projectedStatus ? *projectedStatus : HostBridgeOutput::projectStatus(line);
+            m_devices = projected.devices;
+            refreshDeviceUpdateIndicators();
+            evaluateGitHubStarPrompt();
+            m_runtimeCount = line.value("runtimeCount").toInt();
+            m_backends = projected.backends;
+            m_openClawConnection = m_desiredRunning ? projected.openClawConnection : QVariantMap{};
+            m_activeAgentSessions = m_state == "connected" ? projected.activeAgentSessions : QVariantMap{};
+            m_kimiCodeState = m_desiredRunning && kimiCodeEnabled() ? line.value("kimiCodeState").toString() : QString();
+            m_kimiCodeDesktopState = m_desiredRunning && agentEnabled("kimiCodeDesktop") ? line.value("kimiCodeDesktopState").toString() : QString();
         }
-        // Codex 桌面版 app-server 的接入分档（ADR-0022）：分档真的变了才会到这条事件。
+        // Codex Desktop app-server 的接入分档（ADR-0022）：分档真的变了才会到这条事件。
         else if (event == "codexDesktop") { m_codexDesktop = line.value("status").toObject().toVariantMap(); }
         // HOST-PREP-01/04/05：Agent 后端与插件登记在后台准备（Codex 可能要下配套包，Claude 要跑插件命令，
         // DeepSeek 要起本地服务）。它们只影响对应 Agent 何时可用，中继连接与手机早已就绪，
@@ -460,9 +850,11 @@ void HostController::receiveLine(const QJsonObject &line) {
             m_dshDesktopOpen = line.value("state").toString("idle");
             if (line.contains("error")) setMessage(line.value("error").toString());
         }
+        else if (event == "hermesCli") { m_hermesCli = line.toVariantMap(); }
         else if (event == "claudeStatus") {
             // 检测进行中时“未安装”只代表还没测完，界面不能把它当成结论。
             m_claudeDetecting = line.value("detecting").toBool(false);
+            m_claudeCliIssue = line.value("cliIssue").toString();
             m_claudeInstalled = line.value("installed").toBool();
             m_claudeCompatible = line.value("compatible").toBool(m_claudeInstalled);
             m_claudeVersion = line.value("version").toString();
@@ -473,7 +865,7 @@ void HostController::receiveLine(const QJsonObject &line) {
             m_claudeLatestChecking = line.value("latestChecking").toBool();
             m_claudeUpdateAvailable = line.value("updateAvailable").toBool();
         }
-        else if (event == "paired") { m_qr.clear(); m_pairExpires = 0; setMessage("手机配对成功，现在可以在手机上使用 Orbis"); emit paired(); emit notification("Orbis", "新手机已配对"); }
+        else if (event == "paired") { setPairing({}); setMessage("手机配对成功，现在可以在手机上使用 Orbis"); emit paired(); emit notification("Orbis", "新手机已配对"); evaluateGitHubStarPrompt(); }
     }
     emit changed();
 }
@@ -538,7 +930,7 @@ void HostController::requestCode(const QString &email) {
     if (!m_bridgeReady || m_cooldown > 0 || busy()) return;
     api("/v1/registration/code", {{"email", normalized}, {"hostId", m_hostId}}, [this, normalized](const QJsonValue &value) {
         m_challenge = value.toObject().value("challengeId").toString(); m_challengeEmail = normalized;
-        m_cooldown = value.toObject().value("retryAfterSeconds").toInt(60);
+        setCooldown(value.toObject().value("retryAfterSeconds").toInt(60));
         setMessage("验证码已发送，请检查 QQ 邮箱和垃圾邮件文件夹");
     });
 }
@@ -629,7 +1021,7 @@ void HostController::saveActivation(const QJsonValue &value, const QString &succ
         if (m_shutdown || generation != m_activationGeneration) { emit changed(); return; }
         if (!error.isEmpty()) { setMessage(error); emit changed(); return; }
         m_email = obj.value("email").toString(); m_credential = obj.value("credential").toString();
-        m_challenge.clear(); m_challengeEmail.clear(); m_cooldown = 0; m_recoverWithEmail = false; m_registrationRefused = false;
+        m_challenge.clear(); m_challengeEmail.clear(); setCooldown(0); m_recoverWithEmail = false; m_registrationRefused = false;
         setMessage(successMessage); if (start) startHost(); emit changed();
     });
     watcher->setFuture(QtConcurrent::run(&m_activationPool, [path, obj] {
@@ -710,7 +1102,7 @@ void HostController::restoreActivation(const QString &relay, std::function<void(
         }
         m_settings.setValue("relayUrl", CredentialStore::normalizedRelay(relay)); m_settings.sync();
         m_email = result.first.value("email").toString(); m_credential = result.first.value("credential").toString();
-        m_challenge.clear(); m_challengeEmail.clear(); m_cooldown = 0; m_qr.clear(); m_pairExpires = 0;
+        m_challenge.clear(); m_challengeEmail.clear(); setCooldown(0); setPairing({});
         m_recoverWithEmail = false; m_verificationRequired = true; m_registrationAvailable = false;
         m_registrationRefused = false; m_keyRecoveryArmed = true;
         refreshRegistrationPolicy(); done(); emit changed();
@@ -723,13 +1115,13 @@ void HostController::restoreActivation(const QString &relay, std::function<void(
 void HostController::invalidateActivation() {
     if (m_credential.isEmpty()) return;
     if (m_qaMode) {
-        m_credential.clear(); m_qr.clear(); m_pairExpires = 0;
+        m_credential.clear(); setPairing({});
         m_state = "error";
         setMessage("测试环境激活凭证不匹配，请使用同一套测试包");
         emit changed(); return;
     }
     const QJsonObject recovery{{"email", m_email}, {"hostId", m_hostId}, {"relayUrl", relayUrl()}};
-    m_credential.clear(); m_qr.clear(); m_challenge.clear(); m_challengeEmail.clear(); m_cooldown = 0;
+    m_credential.clear(); setPairing({}); m_challenge.clear(); m_challengeEmail.clear(); setCooldown(0);
     m_verificationRequired = !m_email.isEmpty();
     m_keyRecoveryArmed = true;
     setMessage("激活凭据已失效，请重新激活");
@@ -785,7 +1177,17 @@ void HostController::refreshRegistrationPolicy() {
         reply->deleteLater();
     });
 }
-QJsonObject HostController::agentSettings() const { return {{"piEntry", piEntry()}, {"codexEntry", codexEntry()}, {"dshEntry", dshEntry()}, {"dshWebUrl", dshWebUrl()}}; }
+static const QStringList manualCliKinds{"pi", "codex", "dsh", "claude", "hermes"};
+QVariantMap HostController::agentEntryOverrides() const {
+    QVariantMap entries;
+    for (const auto &kind : manualCliKinds) entries.insert(kind, m_settings.value(kind + "ManualEntry").toString());
+    return entries;
+}
+QJsonObject HostController::agentSettings() const {
+    return {{"piEntry", piEntry()}, {"codexEntry", codexEntry()}, {"dshEntry", dshEntry()}, {"dshWebUrl", dshWebUrl()},
+        {"agentEntryOverrides", QJsonObject::fromVariantMap(agentEntryOverrides())}};
+}
+
 void HostController::startHost() {
     // HOST-LIVE-02: late change continuations must not claim a restart while
     // command() rejects new work for exit; cleanup failure must remain recoverable.
@@ -794,11 +1196,474 @@ void HostController::startHost() {
     auto params = agentSettings(); params.insert("relayUrl", relayUrl()); params.insert("credential", m_credential); params.insert("codexEnabled", codexEnabled());
     params.insert("dshEnabled", dshEnabled()); params.insert("piIntegrationEnabled", piIntegrationEnabled());
     params.insert("claudeIntegrationEnabled", claudeIntegrationEnabled());
+    if (kimiCodeAvailable() && m_settings.contains("kimiCodeSource")) params.insert("kimiCodeSource", kimiCodeSource());
     command("start", params);
 }
-void HostController::stopHost() { m_desiredRunning = false; m_resumePending = false; m_settings.setValue("runHost", false); m_qr.clear(); command("stop"); }
-void HostController::pair() { command("pair", {}, [this](const QJsonValue &value) { m_qr = value.toObject().value("qr").toString(); m_pairExpires = qint64(value.toObject().value("expiresAt").toDouble()); emit changed(); }); }
-void HostController::cancelPair() { m_qr.clear(); m_pairExpires = 0; command("cancelPair"); }
+bool HostController::kimiCodeEnabled() const {
+    for (const auto &value : m_agentEnablement.value("agents").toList()) {
+        auto row = value.toMap();
+        if (row.value("kind").toString() == "kimiCode") return row.value("enabled").toBool();
+    }
+    return false;
+}
+bool HostController::agentEnabled(const QString &kind) const {
+    for (const auto &value : m_agentEnablement.value("agents").toList()) {
+        const auto row = value.toMap();
+        if (row.value("kind").toString() == kind) return row.value("enabled").toBool();
+    }
+    return false;
+}
+static QVariantMap agentChoicesIn(const QVariantMap &snapshot) {
+    QVariantMap choices;
+    for (const auto &entry : snapshot.value("agents").toList()) {
+        const auto row = entry.toMap(); choices.insert(row.value("kind").toString(), row.value("enabled"));
+    }
+    return choices;
+}
+static bool hasAgentSnapshot(const QJsonObject &snapshot) {
+    return snapshot.value("revision").isDouble() && snapshot.value("agents").isArray();
+}
+void HostController::applyAgentEnablement(const QJsonObject &snapshot, bool announce) {
+    if (!hasAgentSnapshot(snapshot)) return;
+    const auto revision = snapshot.value("revision").toDouble();
+    if (!m_agentEnablement.isEmpty() && revision <= m_agentEnablement.value("revision").toDouble()) return;
+    const auto previous = announce ? agentChoicesIn(m_agentEnablement) : QVariantMap{};
+    m_agentEnablement = snapshot.toVariantMap();
+    if (!kimiCodeEnabled()) m_kimiCodeState.clear();
+    if (!agentEnabled("kimiCodeDesktop")) m_kimiCodeDesktopState.clear();
+    emit agentEnablementChanged();
+    emit changed();
+    const auto values = previous.isEmpty() ? QVariantMap{} : agentChoicesIn(m_agentEnablement);
+    for (auto it = previous.cbegin(); it != previous.cend(); ++it) {
+        if (values.contains(it.key()) && values.value(it.key()) != it.value()
+            && (!m_agentInFlight || !m_agentInFlight->kinds.contains(it.key())))
+            emit agentWriteFeedback({it.key()}, values.value(it.key()).toBool() ? "externalOn" : "externalOff", revision);
+    }
+    if (m_bridgeReady && !m_exiting) detectAgents();
+}
+QVariantMap HostController::agentChanges() const {
+    QVariantMap items;
+    const auto insert = [&](const AgentChoice &job, bool queued) {
+        for (const auto &kind : job.kinds)
+            items.insert(kind, QVariantMap{{"target", job.target}, {"previous", job.previous.value(kind)}, {"queued", queued}, {"withdrawable", queued && !job.batch}});
+    };
+    for (const auto &job : m_agentChoices) insert(job, true);
+    if (m_agentInFlight) insert(*m_agentInFlight, false);
+    return items;
+}
+void HostController::setAgentEnabled(const QString &kind, bool enabled, double expectedRevision) {
+    enqueueAgentChoices({kind}, enabled, expectedRevision, false);
+}
+void HostController::setAgentsEnabled(const QStringList &kinds, bool enabled, double expectedRevision) {
+    enqueueAgentChoices(kinds, enabled, expectedRevision, kinds.size() > 1);
+}
+void HostController::confirmAgentReviews() {
+    if (!m_agentReview || !agentChoicesAvailable()) return;
+    auto job = *std::exchange(m_agentReview, std::nullopt);
+    m_agentChoices.prepend(job);
+    pumpAgentChoices();
+}
+void HostController::dismissAgentReviews() {
+    m_agentReview.reset();
+    pumpAgentChoices();
+}
+void HostController::refreshAgentChoices() {
+    if (!m_bridgeReady || m_agentReadPending || m_agentInFlight || m_agentReview) return;
+    m_agentReadPending = true;
+    m_agentChoiceRecheck = true;
+    if (command("agent.enablement.read", {}, [this](const QJsonValue &value) {
+        m_agentReadPending = false;
+        const auto snapshot = value.toObject();
+        if (!hasAgentSnapshot(snapshot)) { emit changed(); return; }
+        applyAgentEnablement(snapshot, true);
+        m_agentChoiceRecheck = false;
+        pumpAgentChoices();
+    }) < 0) m_agentReadPending = false;
+    emit changed();
+}
+void HostController::failAgentChoice() {
+    if (!m_agentInFlight) return;
+    const auto kinds = m_agentInFlight->kinds;
+    m_agentInFlight.reset(); m_agentWriteId = -1; m_agentChoices.clear();
+    m_agentChoiceRecheck = true;
+    emit agentWriteFeedback(kinds, "failed", m_agentEnablement.value("revision").toDouble());
+    // The bridge's read is ordered after the write. Never replay an uncertain write.
+    refreshAgentChoices();
+}
+void HostController::enqueueAgentChoices(const QStringList &kinds, bool enabled, double expectedRevision, bool batch) {
+    if (!agentChoicesAvailable() || m_agentReview || kinds.isEmpty()) return;
+    const auto revision = m_agentEnablement.value("revision").toDouble();
+    if (expectedRevision >= 0 && expectedRevision != revision) { emit agentWriteFeedback(kinds, "conflict", revision); return; }
+    const auto values = agentChoicesIn(m_agentEnablement);
+    AgentChoice job{{}, enabled, batch, expectedRevision, {}, {}};
+    for (const auto &kind : kinds) {
+        if (job.kinds.contains(kind)) continue;
+        if (!values.contains(kind) || (m_agentInFlight && m_agentInFlight->kinds.contains(kind))) return;
+        auto existing = std::find_if(m_agentChoices.begin(), m_agentChoices.end(), [&](const auto &choice) { return choice.kinds.contains(kind); });
+        if (existing != m_agentChoices.end()) {
+            if (!batch && !existing->batch && existing->target != enabled) { m_agentChoices.erase(existing); emit changed(); }
+            return;
+        }
+        if (values.value(kind).toBool() != enabled) { job.kinds.append(kind); job.previous.insert(kind, values.value(kind)); }
+    }
+    if (!job.kinds.isEmpty()) m_agentChoices.append(job);
+    pumpAgentChoices();
+}
+void HostController::pumpAgentChoices() {
+    if (!agentChoicesAvailable() || m_agentInFlight || m_agentReview) { emit changed(); return; }
+    while (!m_agentChoices.isEmpty()) {
+        auto job = m_agentChoices.takeFirst();
+        const auto revision = m_agentEnablement.value("revision").toDouble();
+        const auto values = agentChoicesIn(m_agentEnablement);
+        const auto current = [&](const QString &kind) { return values.contains(kind) && values.value(kind) == job.previous.value(kind); };
+        if ((job.expectedRevision >= 0 && job.expectedRevision != revision) || !std::all_of(job.kinds.cbegin(), job.kinds.cend(), current)) {
+            emit agentWriteFeedback(job.kinds, "conflict", revision);
+            continue;
+        }
+        m_agentInFlight = job;
+        QJsonObject params{{"enabled", job.target}, {"expectedRevision", revision}};
+        if (job.batch) {
+            params.insert("kinds", QJsonArray::fromStringList(job.kinds));
+            if (!job.reviews.isEmpty()) params.insert("reviews", QJsonObject::fromVariantMap(job.reviews));
+        } else {
+            const auto kind = job.kinds.first();
+            params.insert("kind", kind);
+            params.insert("scoped", true);
+            if (job.reviews.contains(kind)) params.insert("review", job.reviews.value(kind).toString());
+        }
+        const int id = command(job.batch ? "agent.enablement.writeBatch" : "agent.enablement.write", params, [this, job, revision](const QJsonValue &value) {
+            const auto result = value.toObject();
+            const auto status = result.value("status").toString();
+            const auto snapshot = result.value("snapshot").toObject();
+            if (status != "review" && (!hasAgentSnapshot(snapshot) || (status != "conflict" && status != "applied" && status != "unchanged"))) { failAgentChoice(); return; }
+            m_agentInFlight.reset(); m_agentWriteId = -1;
+            const auto priorRevision = m_agentEnablement.value("revision").toDouble();
+            const auto currentlyAt = priorRevision;
+            if (status == "review") {
+                const auto reviews = job.batch ? result.value("reviews").toArray() : QJsonArray{result.value("review")};
+                auto reviewed = job;
+                reviewed.expectedRevision = revision;
+                reviewed.reviews.clear();
+                QVariantList details;
+                for (const auto &entry : reviews) {
+                    const auto row = entry.toObject();
+                    const auto kind = row.value("kind").toString();
+                    const auto token = row.value("token").toString();
+                    if (job.kinds.contains(kind) && !reviewed.reviews.contains(kind) && row.value("revision").toDouble(-1) == revision && token.size() == 64) {
+                        reviewed.reviews.insert(kind, token);
+                        details.append(row.toVariantMap());
+                    }
+                }
+                if (!job.target && currentlyAt == revision && !reviews.isEmpty() && details.size() == reviews.size()) {
+                    m_agentReview = reviewed;
+                    emit agentReviewsRequested(job.kinds, details, revision);
+                } else emit agentWriteFeedback(job.kinds, "conflict", currentlyAt);
+            } else {
+                applyAgentEnablement(snapshot);
+                const auto received = snapshot.value("revision").toDouble();
+                const bool stale = received < priorRevision || status == "applied" && received != revision + 1;
+                if (status == "conflict" || stale)
+                    emit agentWriteFeedback(job.kinds, "conflict", m_agentEnablement.value("revision").toDouble());
+                else if (status == "applied") emit agentWriteFeedback(job.kinds, job.target ? "enabled" : "disabled", received);
+            }
+            pumpAgentChoices();
+        });
+        if (id < 0) { failAgentChoice(); return; }
+        m_agentWriteId = id;
+        QTimer::singleShot(60'000, this, [this, id] {
+            if (m_agentWriteId != id) return;
+            m_pending.remove(id); m_methods.remove(id); m_requestParams.remove(id); m_activity.remove(id); m_activityOrder.removeAll(id);
+            failAgentChoice(); runSettled();
+        });
+        return;
+    }
+    emit changed();
+}
+static QString normalizedAgyKey(const QString &value) {
+    static const QRegularExpression format("^[A-Za-z0-9._-]{16,512}$");
+    if (value.size() > 512) return {};
+    const auto key = value.trimmed();
+    return format.match(key).hasMatch() ? key : QString();
+}
+
+QJsonObject HostController::agyAuthSettings(const QString &requestedMethod, const QString &project,
+                                             const QString &location, const QString &key) const {
+    const auto storedMethod = m_settings.value("agyAuthMethod", "oauth-personal").toString();
+    const auto method = requestedMethod.isEmpty() ? storedMethod : requestedMethod;
+    QJsonObject auth{{"authMethod", method}, {"apiKey", key}};
+    if (method == "oauth-business" || method == "agent-platform") {
+        auth.insert("gcpProject", project.isEmpty() ? m_settings.value("agyGcpProject").toString() : project.trimmed());
+        auth.insert("gcpLocation", location.isEmpty() ? m_settings.value("agyGcpLocation").toString() : location.trimmed());
+    } else {
+        auth.insert("gcpProject", QString());
+        auth.insert("gcpLocation", QString());
+    }
+    return auth;
+}
+
+bool HostController::canEditAgySetup() const {
+    const auto source = m_agySetup.value("source").toString();
+    return m_bridgeReady && !m_qaMode && !m_exiting && !m_agySetup.value("busy").toBool()
+        && !source.isEmpty() && source != "environment" && source != "unsupported";
+}
+
+static bool agyGoogleMethod(const QString &method) {
+    return method == "oauth-personal" || method == "oauth-business";
+}
+
+void HostController::beginAgySetup() {
+    m_agySetup.insert("busy", true);
+    m_agySetup.remove("verification");
+    emit agySetupChanged();
+}
+
+void HostController::finishAgySetup(const QJsonObject &info, const QString &verification) {
+    const auto source = info.value("source").toString();
+    if (QStringList{"none", "saved", "environment", "unsupported", "vaultError"}.contains(source)) m_agySetup.insert("source", source);
+    for (const auto key : {"requiredVersion", "authMethod", "gcpProject", "gcpLocation"}) {
+        if (info.contains(key)) m_agySetup.insert(QString::fromLatin1(key), info.value(key).toString());
+    }
+    if (verification == "loginRequired") m_agySetup.insert("authorizationUrl", info.value("authorizationUrl").toString());
+    else {
+        m_agySetup.remove("authorizationUrl");
+        m_agySetup.remove("loginInProgress");
+        m_agySetup.remove("loginCancelling");
+    }
+    if (info.contains("installed")) m_agySetup.insert("installed", info.value("installed").toBool());
+    m_agySetup.insert("busy", false);
+    m_agySetup.insert("verification", verification);
+    emit agySetupChanged();
+}
+
+void HostController::persistAgyAuth(const QJsonObject &config) {
+    m_settings.setValue("agyAuthMethod", config.value("authMethod").toString("oauth-personal"));
+    m_settings.setValue("agyGcpProject", config.value("gcpProject").toString());
+    m_settings.setValue("agyGcpLocation", config.value("gcpLocation").toString());
+    m_settings.sync();
+}
+
+void HostController::runAgyVault(AgyVaultAction action, const QString &key, std::function<void(std::optional<QString>)> done) {
+    const auto path = m_agyVaultPath;
+    if (path.isEmpty()) { done(std::nullopt); return; }
+    const auto generation = m_agyBridgeGeneration;
+    auto *watcher = new QFutureWatcher<std::optional<QString>>(this);
+    connect(watcher, &QFutureWatcher<std::optional<QString>>::finished, this, [this, watcher, generation, done = std::move(done)] {
+        auto result = watcher->result();
+        watcher->deleteLater();
+        if (generation == m_agyBridgeGeneration && m_bridgeReady && !m_exiting) done(std::move(result));
+    });
+    watcher->setFuture(QtConcurrent::run(&m_agyVaultPool, [path, action, key, testVault = m_agyVaultForTest]() -> std::optional<QString> {
+        if (testVault) return testVault(action, path, key);
+        constexpr auto scope = CredentialStore::Scope::Agy;
+        if (action == AgyVaultAction::Save)
+            return CredentialStore::save(path, {{"key", key}}, nullptr, scope) ? std::optional<QString>(key) : std::nullopt;
+        if (action == AgyVaultAction::Remove)
+            return CredentialStore::clear(path, nullptr, scope) ? std::optional<QString>(QString()) : std::nullopt;
+        QString error;
+        const auto data = CredentialStore::load(path, &error, scope);
+        const auto stored = normalizedAgyKey(data.value("key").toString());
+        if (!error.isEmpty() || (!data.isEmpty() && stored.isEmpty())) return std::nullopt;
+        return stored;
+    }));
+}
+
+void HostController::loadAgyCredential() {
+    if (!canEditAgySetup()) return;
+    beginAgySetup();
+    runAgyVault(AgyVaultAction::Load, {}, [this](auto key) {
+        if (!key) { finishAgySetup({{"source", "vaultError"}}, "vaultError"); return; }
+        auto method = m_settings.value("agyAuthMethod").toString();
+        if (method.isEmpty() && !key->isEmpty()) method = "gemini-api-key"; // Existing Key-only install.
+        if (method != "agent-platform" && key->isEmpty()) { finishAgySetup({{"source", "none"}}); return; }
+        const auto auth = agyAuthSettings(method, {}, {}, *key);
+        const auto id = command("agy.setup.verify", {{"auth", auth}}, [this, auth](const QJsonValue &result) {
+            const auto checked = result.toObject().value("verification").toString();
+            if (checked == "verified") applyAgyCredential(auth, checked);
+            else finishAgySetup({}, checked == "rejected" || checked == "invalid" ? checked : QStringLiteral("unavailable"));
+        });
+        if (id < 0) finishAgySetup({}, "unavailable");
+    });
+}
+
+void HostController::applyAgyCredential(const QJsonValue &auth, const QString &verification) {
+    const auto id = command("agy.setup.apply", {{"auth", auth}}, [this, auth, verification](const QJsonValue &result) {
+        if (!result.isObject()) { finishAgySetup({}, "applyError"); return; }
+        persistAgyAuth(auth.toObject());
+        finishAgySetup(result.toObject(), verification);
+    });
+    if (id < 0) finishAgySetup({}, "applyError");
+}
+
+void HostController::saveAgyCredential(const QString &key, const QString &authMethod, const QString &project, const QString &location) {
+    if (!canEditAgySetup() || m_agySetup.value("loginInProgress").toBool()) return;
+    const auto method = authMethod.isEmpty() ? QStringLiteral("gemini-api-key") : authMethod;
+    const auto candidate = normalizedAgyKey(key);
+    if ((method != "gemini-api-key" && method != "agent-platform") || (!key.isEmpty() && candidate.isEmpty()) ||
+        (candidate.isEmpty() && (method == "gemini-api-key" || project.trimmed().isEmpty() || location.trimmed().isEmpty()))) {
+        finishAgySetup({}, "invalid"); return;
+    }
+    const auto auth = agyAuthSettings(method, project, location, candidate);
+    beginAgySetup();
+    const auto id = command("agy.setup.verify", {{"auth", auth}}, [this, auth, candidate](const QJsonValue &result) {
+        const auto checked = result.toObject().value("verification").toString();
+        if (checked != "verified") {
+            finishAgySetup({}, checked == "rejected" ? "candidateRejected" : checked == "invalid" ? "invalid" : "unavailable");
+            return;
+        }
+        runAgyVault(candidate.isEmpty() ? AgyVaultAction::Remove : AgyVaultAction::Save, candidate, [this, auth](auto saved) {
+            if (!saved) { finishAgySetup({}, "vaultError"); return; }
+            applyAgyCredential(auth, "verified");
+        });
+    });
+    if (id < 0) finishAgySetup({}, "unavailable");
+}
+
+void HostController::finishAgyLogin(const QJsonValue &result) {
+    const auto info = result.toObject();
+    if (info.value("verification").toString() == "verified" && agyGoogleMethod(info.value("authMethod").toString())) {
+        persistAgyAuth(info);
+        finishAgySetup(info, "verified");
+    } else finishAgySetup({}, m_agySetup.value("loginCancelling").toBool() ? "cancelled" : "loginFailed");
+}
+
+void HostController::startAgyLogin(const QString &method, const QString &project, const QString &location) {
+    if (!canEditAgySetup() || m_agySetup.value("loginInProgress").toBool()) return;
+    if (!agyGoogleMethod(method) || (method == "oauth-business" && (project.trimmed().isEmpty() || location.trimmed().isEmpty()))) {
+        finishAgySetup({}, "invalid"); return;
+    }
+    m_agySetup.insert("loginInProgress", true);
+    m_agySetup.insert("loginMode", method);
+    beginAgySetup();
+    const auto id = command("agy.setup.login.start", {{"auth", agyAuthSettings(method, project, location)}}, [this, method](const QJsonValue &result) {
+        const auto info = result.toObject();
+        const QUrl url(info.value("authorizationUrl").toString(), QUrl::StrictMode);
+        if (method == "oauth-personal" && !m_agySetup.value("loginCancelling").toBool() && url.isValid() &&
+                url.scheme() == "https" && url.host() == "accounts.google.com" && url.userInfo().isEmpty()) {
+            finishAgySetup(info, "loginRequired");
+        } else finishAgyLogin(result);
+    });
+    if (id < 0) finishAgySetup({}, "loginFailed");
+}
+
+void HostController::completeAgyLogin(const QString &code) {
+    if (!canEditAgySetup() || m_agySetup.value("verification").toString() != "loginRequired") return;
+    beginAgySetup();
+    const auto id = command("agy.setup.login.complete", {{"code", code}}, [this](const QJsonValue &result) { finishAgyLogin(result); });
+    if (id < 0) finishAgySetup({}, "loginFailed");
+}
+
+void HostController::cancelAgyLogin() {
+    if (!m_bridgeReady || !m_agySetup.value("loginInProgress").toBool() || m_agySetup.value("loginCancelling").toBool()) return;
+    m_agySetup.insert("loginCancelling", true);
+    const bool wasBusy = m_agySetup.value("busy").toBool();
+    beginAgySetup();
+    const auto id = command("agy.setup.login.cancel", {}, [this, wasBusy](const QJsonValue &result) {
+        if (!wasBusy) finishAgySetup({}, result.isObject() ? "cancelled" : "loginFailed");
+        // An in-flight start/complete owns its result, including success that won the race.
+    });
+    if (id < 0) finishAgySetup({}, "loginFailed");
+}
+
+void HostController::retryAgySetup() {
+    const auto source = m_agySetup.value("source").toString();
+    if (!m_bridgeReady || m_exiting || m_qaMode || m_agySetup.value("busy").toBool() || m_agySetup.value("loginInProgress").toBool()) return;
+    const auto savedMethod = m_settings.value("agyAuthMethod").toString();
+    if (source != "environment" && !agyGoogleMethod(savedMethod) &&
+        (source != "saved" || m_agySetup.value("verification").toString() == "applyError")) { loadAgyCredential(); return; }
+    beginAgySetup();
+    const auto id = command("agy.setup.retry", {}, [this](const QJsonValue &result) {
+        const auto verified = result.toObject().value("verification").toString();
+        finishAgySetup(result.toObject(), QStringList{"verified", "rejected", "invalid"}.contains(verified) ? verified : QStringLiteral("unavailable"));
+    });
+    if (id < 0) finishAgySetup({}, "unavailable");
+}
+
+void HostController::removeAgyCredential() {
+    if (!canEditAgySetup() || m_agySetup.value("loginInProgress").toBool()) return;
+    const auto source = m_agySetup.value("source").toString();
+    if (source != "saved" && source != "vaultError") return;
+    beginAgySetup();
+    if (source == "saved" && agyGoogleMethod(m_agySetup.value("authMethod").toString())) {
+        const auto id = command("agy.setup.logout", {}, [this](const QJsonValue &result) {
+            finishAgySetup(result.toObject(), result.isObject() ? "removed" : "applyError");
+        });
+        if (id < 0) finishAgySetup({}, "applyError");
+    } else runAgyVault(AgyVaultAction::Remove, {}, [this](auto removed) {
+        if (!removed) { finishAgySetup({}, "vaultError"); return; }
+        applyAgyCredential(QJsonValue(QJsonValue::Null), "removed");
+    });
+}
+
+void HostController::saveOpenClaw(const QString &url, const QString &token, const QString &access, bool clearToken, const QString &auth) {
+    if (!m_bridgeReady || busy() || m_openClaw.value("source").toString() != "file") return;
+    QJsonObject params{{"url", url}, {"token", token}, {"clearToken", clearToken}};
+    if (!access.isEmpty()) params.insert("access", access);
+    if (!auth.isEmpty()) params.insert("auth", auth);
+    command("openclaw.save", params, [this](const QJsonValue &result) {
+        m_openClaw = result.toObject().toVariantMap();
+        m_openClawConnection.clear();
+        m_openClawNative.clear();
+        emit openClawNativeChanged();
+        emit openClawChanged();
+        // Preserve the current connection when validation or persistence failed.
+        reconnectOpenClaw();
+        setMessage(m_openClaw.value("url").toString().isEmpty() ? "OpenClaw 连接配置已移除" : "OpenClaw 配置已保存");
+    });
+}
+void HostController::readOpenClawNative() {
+    if (!m_bridgeReady || !m_desiredRunning || busy() || m_methods.values().contains("openclaw.config.read") || !m_openClawConnection.value("canEdit").toBool()) return;
+    m_openClawNative.clear(); m_openClawNativeFeedback.clear();
+    emit openClawNativeChanged();
+    command("openclaw.config.read", {}, [this](const QJsonValue &value) {
+        const auto result = value.toObject();
+        if (!m_desiredRunning || !m_openClawConnection.value("canEdit").toBool()) return;
+        if (result.value("ticket").toString().isEmpty() || !result.value("fields").isArray()) {
+            m_openClawNativeFeedback = "Gateway 配置未确认，请重新读取。";
+            return;
+        }
+        m_openClawNative = result.toVariantMap();
+        emit openClawNativeChanged();
+    });
+}
+void HostController::applyOpenClawNative(const QVariantMap &changes) {
+    const auto ticket = m_openClawNative.value("ticket").toString();
+    if (!m_bridgeReady || !m_desiredRunning || busy() || ticket.isEmpty() || !m_openClawConnection.value("canEdit").toBool() || changes.isEmpty()) return;
+    m_openClawNativeFeedback.clear();
+    command("openclaw.config.apply", {{"ticket", ticket}, {"changes", QJsonObject::fromVariantMap(changes)}}, [this](const QJsonValue &value) {
+        const auto result = value.toObject();
+        const auto state = result.value("state").toString();
+        m_openClawNative.clear();
+        m_openClawNativeFeedback = state == "unchanged" ? "Gateway 配置没有变化。"
+            : state != "saved" ? "未确认是否保存，请重新读取配置。"
+            : result.value("restarting").toBool() ? "已保存。等待 Gateway 重启后重新读取。" : "已保存。";
+        emit openClawNativeChanged();
+    });
+}
+void HostController::reconnectOpenClaw() {
+    if (!m_bridgeReady || busy() || m_openClaw.isEmpty()) return;
+    if (pauseForChange()) afterQueuedCommands([this] { resumeAfterChange(); });
+}
+void HostController::saveHermesRemote(const QString &host, int port, const QString &profile) {
+    if (!m_bridgeReady || busy() || m_hermesRemote.value("source").toString() != "file") return;
+    command("hermes.remote.save", {{"host", host}, {"port", port}, {"profile", profile}}, [this](const QJsonValue &result) {
+        m_hermesRemote = result.toObject().toVariantMap();
+        emit hermesRemoteChanged();
+        reconnectHermesRemote();
+        setMessage(m_hermesRemote.value("host").toString().isEmpty() ? "Hermes 已恢复为本机接入" : "Hermes SSH 配置已保存");
+    });
+}
+void HostController::reconnectHermesRemote() {
+    if (!m_bridgeReady || busy() || m_hermesRemote.isEmpty()) return;
+    if (pauseForChange()) afterQueuedCommands([this] { resumeAfterChange(); });
+}
+void HostController::stopHost() { m_desiredRunning = false; m_resumePending = false; m_settings.setValue("runHost", false); setPairing({}); command("stop"); }
+void HostController::pair() {
+    command("pair", {}, [this](const QJsonValue &value) {
+        const auto result = value.toObject();
+        setPairing(result.value("qr").toString(), qint64(result.value("expiresAt").toDouble()));
+    });
+}
+void HostController::cancelPair() { setPairing({}); command("cancelPair"); }
 void HostController::revoke(const QString &deviceId) { command("revoke", {{"deviceId", deviceId}}, [this](const QJsonValue &) { setMessage("设备已撤销，连接立即失效"); }); }
 void HostController::renameDevice(const QString &deviceId, const QString &label) { command("renameDevice", {{"deviceId", deviceId}, {"label", label}}); }
 void HostController::detectAgents(bool checkLatest) {
@@ -814,7 +1679,7 @@ void HostController::updateAgent(const QString &kind) {
         const auto result = value.toObject();
         if (kind != "claude") { m_settings.setValue(kind + "Entry", result.value("entry").toString()); m_settings.sync(); }
         const auto warning = result.value("restartWarning").toString();
-        m_agentInstallStage = warning.isEmpty() ? "done" : "restartFailed"; m_agentInstallVersion = result.value("version").toString();
+        m_agentInstallStage = warning.isEmpty() ? "done" : "restartFailed"; clearDownload(); m_agentInstallVersion = result.value("version").toString();
         setMessage(kind == "claude" ? "Claude Code 已更新到最新版本 " + result.value("version").toString() + "。请重新打开 Claude Code 会话。" : warning.isEmpty() ? kind + " " + result.value("version").toString() + " 已更新到最新版本" +
             (result.value("restarted").toBool() ? "，后台已自动重启。请从 Host 重新打开网页。" : "") : warning); detectAgents();
     });
@@ -822,7 +1687,7 @@ void HostController::updateAgent(const QString &kind) {
 }
 void HostController::cancelInstall() {
     if (!agentInstalling() || m_agentInstallStage == "cancelling" || m_agentInstallStage == "restarting") return;
-    m_agentInstallStage = "cancelling"; emit changed();
+    m_agentInstallStage = "cancelling"; clearDownload(); emit changed();
     command("cancelInstall");
 }
 void HostController::installAllAgents(const QString &action) {
@@ -836,6 +1701,7 @@ void HostController::installAllAgents(const QString &action) {
         QStringList details; for (const auto &failure : failures) details.append(failure.toString());
         for (const auto &warning : warnings) details.append(warning.toString());
         m_agentInstallStage = result.value("cancelled").toBool() ? "cancelled" : !failures.isEmpty() ? "error" : !warnings.isEmpty() ? "restartFailed" : "done";
+        clearDownload();
         setMessage(QString("%1：成功 %2 项，失败 %3 项%4").arg(m_agentInstallStage == "cancelled" ? "批量操作已取消" : "批量操作完成").arg(result.value("succeeded").toInt()).arg(failures.size()).arg(details.isEmpty() ? "" : "\n" + details.join('\n')));
         detectAgents();
     });
@@ -858,11 +1724,39 @@ void HostController::enableCodexTerminal() {
         setMessage("终端接入已修复。请重新打开终端。");
     });
 }
+void HostController::setOpenCodeTuiTabs(bool enabled) {
+    if (!m_bridgeReady || busy() || !openCodeTuiTabsSupported() || enabled == m_openCodeTuiTabsEnabled || (enabled && !agentEnabled("opencode"))) return;
+    command("openCodeTuiTabs", {{"enabled", enabled}}, [this](const QJsonValue &value) {
+        const auto choice = value.toObject().value("enabled");
+        if (!choice.isBool()) { setMessage("无法确认 OpenCode 会话栏设置"); return; }
+        m_openCodeTuiTabsEnabled = choice.toBool();
+        setMessage(m_openCodeTuiTabsEnabled ? "已启用 OpenCode 会话栏同步" : "已停止同步新会话，已有标签保持不变");
+    });
+}
+void HostController::selectAgentEntry(const QString &kind, const QString &entry) {
+    if (!m_bridgeReady || busy() || !manualCliKinds.contains(kind)) return;
+    pauseForChange();
+    command("selectAgentEntry", {{"kind", kind}, {"entry", entry}}, [this, kind](const QJsonValue &value) {
+        const auto selected = value.toObject().value("entry");
+        if (!selected.isString()) { emit agentEntryFinished(kind, "无法确认所选路径"); return; }
+        if (selected.toString().isEmpty()) {
+            m_settings.remove(kind + "ManualEntry");
+            m_settings.remove(kind + "Entry");
+        } else m_settings.setValue(kind + "ManualEntry", selected.toString());
+        m_settings.sync();
+        emit agentEntryFinished(kind, {});
+        detectAgents();
+    });
+    if (m_resumePending) afterQueuedCommands([this] { resumeAfterChange(); });
+}
 void HostController::selectCodexEntry(const QString &entry) {
     command("selectCodexEntry", {{"entry", entry}}, [this](const QJsonValue &value) {
         m_settings.setValue("codexEntry", value.toObject().value("entry").toString()); m_settings.sync();
         setMessage("已切换到 Codex " + value.toObject().value("version").toString()); detectAgents();
     });
+}
+static bool isNativeProviderKind(const QString &kind) {
+    return QStringList{"opencode", "openclaw", "hermes", "kimiCode"}.contains(kind);
 }
 void HostController::setProviders(const QVariantList &providers) {
     if (m_providers == providers) return;
@@ -873,6 +1767,7 @@ void HostController::setProviderPresets(const QVariantList &presets) {
     m_providerPresets = presets; emit providerPresetsChanged();
 }
 void HostController::loadProviders(const QString &kind) {
+    if (!m_bridgeReady) return;
     if (m_providerKind != kind) { setProviders({}); setProviderPresets({}); ++m_draftGeneration; }
     m_providerKind = kind; emit changed();
     command("provider.list", {{"kind", kind}}, [this, kind](const QJsonValue &value) {
@@ -928,14 +1823,24 @@ void HostController::querySubscription(const QString &id) {
         }
         if (!current) return;
         const auto quota = value.toObject();
+        QVariantMap summary;
         QStringList lines;
         for (const auto &item : quota.value("windows").toArray()) {
             const auto window = item.toObject();
-            const auto label = window.value("name").toString() == "five_hour" ? QStringLiteral("5 小时配额") : QStringLiteral("周配额");
+            const auto name = window.value("name").toString();
+            const auto label = name == "five_hour" ? QStringLiteral("5 小时配额") : QStringLiteral("周配额");
+            if (window.value("remainingPercent").isDouble()) {
+                summary.insert(name == "five_hour" ? QStringLiteral("fiveHour") : QStringLiteral("sevenDay"),
+                               qRound(window.value("remainingPercent").toDouble()));
+            }
             QString line = label + "：" + (window.value("remainingPercent").isDouble()
                 ? "剩余 " + QString::number(window.value("remainingPercent").toDouble(), 'f', 1) + "%" : "暂不可用");
             if (window.value("resetsAt").isDouble()) line += "\n重置时间：" + QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(window.value("resetsAt").toDouble())).toString("yyyy-MM-dd HH:mm");
             lines.append(line);
+        }
+        if (!summary.isEmpty()) {
+            m_providerQuotas.insert(kind + ":" + id, summary);
+            emit providersChanged();
         }
         lines.append("查询时间：" + QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(quota.value("checkedAt").toDouble())).toString("yyyy-MM-dd HH:mm"));
         emit providerInfoReady("当前订阅配额", lines.join("\n\n"));
@@ -971,7 +1876,15 @@ void HostController::switchProvider(const QString &id, bool enabled) {
     command("provider.switch", {{"kind", kind}, {"id", id}, {"enabled", enabled}}, [this, kind](const QJsonValue &value) {
         if (kind != m_providerKind) return;
         setProviders(value.toArray().toVariantList());
-        setMessage(kind == "pi" ? "Pi 显式供应商已更新；已有 Pi 请重新打开，再用 /model 选择模型。" : "供应商已切换。请重新打开会话；独立终端也需重启。");
+        setMessage(isNativeProviderKind(kind) ? "供应商已更新。请重新打开会话；已运行的服务可能需要重启。" : kind == "pi" ? "Pi 显式供应商已更新；已有 Pi 请重新打开，再用 /model 选择模型。" : "供应商已切换。请重新打开会话；独立终端也需重启。");
+    });
+}
+void HostController::setDefaultProvider(const QString &id) {
+    const auto kind = m_providerKind;
+    command("provider.default", {{"kind", kind}, {"id", id}}, [this, kind](const QJsonValue &value) {
+        if (kind != m_providerKind) return;
+        setProviders(value.toArray().toVariantList());
+        setMessage("默认供应商已更新。请重新打开会话；已运行的服务可能需要重启。");
     });
 }
 void HostController::removeProvider(const QString &id) {
@@ -982,9 +1895,154 @@ void HostController::copyProvider(const QString &id) {
     const auto kind = m_providerKind;
     command("provider.copy", {{"kind", kind}, {"id", id}}, [this, kind](const QJsonValue &value) { if (kind == m_providerKind) { setProviders(value.toArray().toVariantList()); setMessage("供应商已复制，请编辑副本后启用"); } });
 }
+void HostController::applyAgentExtensions(const QJsonObject &snapshot) {
+    if (snapshot.isEmpty()) return;
+    const double currentRevision = m_agentExtensions.contains("revision") ? m_agentExtensions.value("revision").toDouble() : -1.0;
+    if (!m_agentExtensions.isEmpty() && snapshot.value("revision").toDouble(-1) < currentRevision) return;
+    m_agentExtensions = snapshot.toVariantMap();
+    emit agentExtensionsChanged();
+}
+void HostController::loadExtensions() {
+    if (!m_bridgeReady) return;
+    command("extensions.read", {}, [this](const QJsonValue &value) { applyAgentExtensions(value.toObject()); });
+}
+void HostController::loadExtensionMcp(const QString &id) {
+    if (!m_bridgeReady || id.trimmed().isEmpty()) return;
+    const auto generation = ++m_draftGeneration;
+    command("extensions.mcp.get", {{"id", id}}, [this, generation](const QJsonValue &value) {
+        if (generation == m_draftGeneration) emit extensionMcpLoaded(value.toObject().toVariantMap());
+    });
+}
+void HostController::saveExtensionMcp(const QVariantMap &draft) {
+    if (!m_bridgeReady) return;
+    QJsonObject params = QJsonObject::fromVariantMap(draft);
+    if (!params.contains("expectedRevision") && m_agentExtensions.contains("revision"))
+        params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.mcp.save", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const auto status = res.value("status").toString();
+        const auto msg = res.value("message").toString();
+        if (status == "conflict") { setMessage(msg.isEmpty() ? "扩展配置发生冲突，请刷新后重试" : msg); return; }
+        emit extensionSaved("mcp");
+        setMessage(msg.isEmpty() ? "MCP 服务已保存并同步到已启用目标" : "MCP 服务已保存：" + msg);
+    });
+}
+void HostController::deleteExtensionMcp(const QString &id) {
+    if (!m_bridgeReady || id.trimmed().isEmpty()) return;
+    QJsonObject params{{"id", id}};
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.mcp.delete", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        if (res.value("status").toString() == "conflict") setMessage(res.value("message").toString("扩展配置已变化，请重试"));
+        else setMessage("MCP 服务已删除");
+    });
+}
+void HostController::toggleExtensionMcp(const QString &serverId, const QString &target, bool enabled) {
+    if (!m_bridgeReady) return;
+    QJsonObject params{{"serverId", serverId}, {"target", target}, {"enabled", enabled}};
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.mcp.toggle", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const auto msg = res.value("message").toString();
+        if (res.value("status").toString() == "conflict") setMessage(msg.isEmpty() ? "无法切换该目标 MCP 状态" : msg);
+        else if (!msg.isEmpty()) setMessage(msg);
+    });
+}
+void HostController::installExtensionSkill(const QVariantMap &draft) {
+    if (!m_bridgeReady) return;
+    QJsonObject params = QJsonObject::fromVariantMap(draft);
+    if (!params.contains("expectedRevision") && m_agentExtensions.contains("revision"))
+        params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.skill.install", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const auto status = res.value("status").toString();
+        const auto msg = res.value("message").toString();
+        if (status == "conflict") { setMessage(msg.isEmpty() ? "Skill 安装冲突，请检查同名目录" : msg); return; }
+        emit extensionSaved("skill");
+        setMessage(msg.isEmpty() ? "Skill 已安装并同步目标" : "Skill 已安装：" + msg);
+    });
+}
+void HostController::deleteExtensionSkill(const QString &id, bool keepSsotFiles) {
+    if (!m_bridgeReady || id.trimmed().isEmpty()) return;
+    QJsonObject params{{"id", id}, {"keepSsotFiles", keepSsotFiles}};
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.skill.delete", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        if (res.value("status").toString() == "conflict") setMessage(res.value("message").toString("扩展配置已变化，请重试"));
+        else setMessage("Skill 已移除");
+    });
+}
+void HostController::toggleExtensionSkill(const QString &skillId, const QString &target, bool enabled) {
+    if (!m_bridgeReady) return;
+    QJsonObject params{{"skillId", skillId}, {"target", target}, {"enabled", enabled}};
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.skill.toggle", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const auto msg = res.value("message").toString();
+        if (res.value("status").toString() == "conflict") setMessage(msg.isEmpty() ? "无法切换该目标 Skill 状态" : msg);
+        else if (!msg.isEmpty()) setMessage(msg);
+    });
+}
+void HostController::setExtensionDeployMode(const QString &mode) {
+    if (!m_bridgeReady) return;
+    QJsonObject params{{"mode", mode}};
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.deployMode.set", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        if (res.value("status").toString() == "conflict") setMessage(res.value("message").toString("扩展配置已变化，请重试"));
+        else setMessage("Skill 部署模式已更新，新启用的目标将按新模式部署");
+    });
+}
+void HostController::importExtensions(const QStringList &sources) {
+    if (!m_bridgeReady) return;
+    QJsonObject params;
+    if (!sources.isEmpty()) params.insert("sources", QJsonArray::fromStringList(sources));
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.import", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const int mcpCount = res.value("importedMcpIds").toArray().size() + res.value("updatedMcpIds").toArray().size();
+        const int skillCount = res.value("importedSkillIds").toArray().size() + res.value("updatedSkillIds").toArray().size();
+        if (res.value("status").toString() == "conflict") setMessage("扩展配置已变化，请重试导入");
+        else if (mcpCount == 0 && skillCount == 0) setMessage("没有发现新的本机或 CC Switch 扩展配置");
+        else setMessage(QString("已导入或更新 %1 个 MCP、%2 个 Skill").arg(mcpCount).arg(skillCount));
+    });
+}
+void HostController::resyncExtensions(const QString &target) {
+    if (!m_bridgeReady) return;
+    QJsonObject params;
+    if (!target.trimmed().isEmpty()) params.insert("target", target.trimmed());
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.resync", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const auto msg = res.value("message").toString();
+        if (res.value("status").toString() == "conflict") setMessage(msg.isEmpty() ? "部分扩展目标存在冲突，未覆盖手动修改项" : msg);
+        else setMessage(msg.isEmpty() ? "已重新同步扩展配置" : msg);
+    });
+}
+QString HostController::pickSkillDirectory() {
+    const auto dir = QFileDialog::getExistingDirectory(nullptr, "选择本地目录",
+        m_settings.value("lastSkillSourceDir", QDir::homePath()).toString());
+    if (!dir.isEmpty()) m_settings.setValue("lastSkillSourceDir", dir);
+    return dir;
+}
+static QString terminalAgentLabel(const QString &kind) {
+    if (kind == "pi") return "Pi";
+    if (kind == "claude") return "Claude Code";
+    if (kind == "opencode") return "OpenCode";
+    return "Codex";
+}
 QString HostController::selectWorkspace(const QString &kind) {
     const auto cwd = QFileDialog::getExistingDirectory(nullptr,
-        QString("选择 %1 工作区").arg(kind == "pi" ? "Pi" : kind == "claude" ? "Claude Code" : "Codex"),
+        QString("选择 %1 工作区").arg(terminalAgentLabel(kind)),
         m_settings.value("lastWorkspace", QDir::homePath()).toString());
     if (!cwd.isEmpty()) m_settings.setValue("lastWorkspace", cwd);
     return cwd;
@@ -1000,18 +2058,36 @@ void HostController::restartDshServer() {
 }
 void HostController::openAgent(const QString &kind) {
     if (kind == "pi" || kind == "claude") { openAgentTui(kind); return; }
+    if (kind == "kimiCode" || kind == "kimiCodeDesktop" || kind == "opencode" || kind == "hermes" || kind == "openclaw" || kind == "agy") {
+        if (!m_bridgeReady || busy() || !m_desiredRunning ||
+            (kind == "agy" && !agentEnabled(kind)) ||
+            (kind == "kimiCode" && (!kimiCodeAvailable() || !kimiCodeEnabled())) ||
+            (kind == "kimiCodeDesktop" && (!kimiDesktopSupported() || !agentEnabled(kind)))) return;
+        const auto label = kind == "kimiCode" ? "Kimi Code Web" : kind == "kimiCodeDesktop" ? "Kimi Code Desktop" : kind == "opencode" ? "OpenCode" : kind == "hermes" ? "Hermes Agent" : kind == "agy" ? "Antigravity CLI" : "OpenClaw";
+        command("openAgent", {{"kind", kind}}, [this, label](const QJsonValue &) { setMessage(QString("%1 已接入").arg(label)); });
+        return;
+    }
     command("openAgent", {{"kind", kind}});
 }
 void HostController::openAgentTui(const QString &kind) {
-    if (!m_bridgeReady || busy()) return;
+    const auto canOpen = [&] {
+        if (kind != "opencode") return m_bridgeReady && !busy();
+        return agentChoicesAvailable() && agentEnabled(kind) && m_desiredRunning &&
+            std::any_of(m_backends.cbegin(), m_backends.cend(), [&](const QVariant &value) {
+                const auto backend = value.toMap();
+                return backend.value("kind").toString() == kind && backend.value("ready").toBool();
+            });
+    };
+    if (!canOpen()) return;
     QJsonObject params{{"kind", kind}, {"mode", "tui"}};
-    if (kind == "pi" || kind == "codex" || kind == "claude") {
+    if (kind == "pi" || kind == "codex" || kind == "claude" || kind == "opencode") {
         const auto cwd = selectWorkspace(kind);
-        if (cwd.isEmpty()) return;
+        // The modal picker processes bridge events; OpenCode may no longer be ready after selection.
+        if (cwd.isEmpty() || (kind == "opencode" && !canOpen())) return;
         params.insert("cwd", cwd);
     }
     command("openAgent", params, [this, kind](const QJsonValue &) {
-        setMessage(kind == "dsh" ? "已打开 DeepSeek Harness 网页工作台" : QString("已打开 %1 终端界面。请在新窗口中继续操作。").arg(kind == "pi" ? "Pi" : kind == "claude" ? "Claude Code" : "Codex"));
+        setMessage(kind == "dsh" ? "已打开 DeepSeek Harness 网页工作台" : QString("已打开 %1 终端界面。请在新窗口中继续操作。").arg(terminalAgentLabel(kind)));
     });
 }
 void HostController::setAutoStart(bool enabled) {
@@ -1036,7 +2112,7 @@ void HostController::setAutoStart(bool enabled) {
     setMessage(enabled ? "已开启登录启动" : "已关闭登录启动");
 }
 
-void HostController::saveSettings(const QString &relay, bool startup, bool codex, const QString &name, bool dsh, const QString &dshUrl, bool piIntegration, bool claudeIntegration) {
+void HostController::saveSettings(const QString &relay, bool startup, bool codex, const QString &name, bool dsh, const QString &dshUrl, bool piIntegration, bool claudeIntegration, const QString &kimiSource) {
     if (busy()) return;
     const auto normalized = CredentialStore::normalizedRelay(relay);
     if (!validRelay(normalized)) { setMessage("中继地址必须使用 wss://；本机测试可使用 ws://127.0.0.1"); return; }
@@ -1056,11 +2132,11 @@ void HostController::saveSettings(const QString &relay, bool startup, bool codex
         // Drain the old runtime first: an authentication refusal from that connection
         // must finish persisting before the worker selects another Relay's active slot.
         pauseForChange(); m_relaySelectionPending = true; emit changed();
-        afterQueuedCommands([this, normalized, startup, codex, name, dsh, dshUrl, piIntegration, claudeIntegration] {
+        afterQueuedCommands([this, normalized, startup, codex, name, dsh, dshUrl, piIntegration, claudeIntegration, kimiSource] {
             m_relaySelectionPending = false;
-            restoreActivation(normalized, [this, normalized, startup, codex, name, dsh, dshUrl, piIntegration, claudeIntegration] {
-                afterQueuedCommands([this, normalized, startup, codex, name, dsh, dshUrl, piIntegration, claudeIntegration] {
-                    saveSettings(normalized, startup, codex, name, dsh, dshUrl, piIntegration, claudeIntegration);
+            restoreActivation(normalized, [this, normalized, startup, codex, name, dsh, dshUrl, piIntegration, claudeIntegration, kimiSource] {
+                afterQueuedCommands([this, normalized, startup, codex, name, dsh, dshUrl, piIntegration, claudeIntegration, kimiSource] {
+                    saveSettings(normalized, startup, codex, name, dsh, dshUrl, piIntegration, claudeIntegration, kimiSource);
                 });
             });
         });
@@ -1074,8 +2150,10 @@ void HostController::saveSettings(const QString &relay, bool startup, bool codex
     // terminal integrations and login startup keep applying live without touching the connection.
     const auto hostName = name.trimmed();
     const bool rename = !hostName.isEmpty() && hostName != m_hostName;
-    if (normalized != relayUrl() || rename || codex != codexEnabled() || dsh != dshEnabled() || dshUrl.trimmed() != dshWebUrl()) pauseForChange();
+    const bool kimiSourceChanged = kimiCodeAvailable() && (kimiSource == "web" || (kimiSource == "desktop" && kimiDesktopSupported())) && kimiSource != kimiCodeSource();
+    if ((kimiSourceChanged && kimiCodeEnabled()) || normalized != relayUrl() || rename || codex != codexEnabled() || dsh != dshEnabled() || dshUrl.trimmed() != dshWebUrl()) pauseForChange();
     m_settings.setValue("relayUrl", normalized); m_settings.setValue("codexEnabled", codex);
+    if (kimiSourceChanged) m_settings.setValue("kimiCodeSource", kimiSource);
     m_settings.setValue("dshEnabled", dsh); m_settings.setValue("dshWebUrl", dshUrl.trimmed());
 #ifdef Q_OS_MACOS
     // 立即生效，不等下次启动 Host：用户关掉它往往是为了接着删除应用。
@@ -1124,16 +2202,26 @@ void HostController::exportDiagnostics() {
     if (file.open(QIODevice::WriteOnly) && file.write(diagnostics().toUtf8()) >= 0 && file.commit()) setMessage("诊断信息已导出"); else setMessage("无法写入诊断文件");
 }
 void HostController::checkUpdates() { checkUpdatesInternal(true); }
+void HostController::checkUpdatesIfStale() {
+    if (m_qaMode || m_shutdown || m_exiting || m_updating || m_updateCheckPending) return;
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    if (m_lastUpdateCheckAt > 0 && now - m_lastUpdateCheckAt < kHostUpdateStaleCheckMs) return;
+    checkUpdatesInternal(false);
+}
 void HostController::checkUpdatesInternal(bool announce) {
     if (m_qaMode) {
         if (announce) setMessage("测试版通过 QA 更新");
         return;
     }
+    if (m_updateCheckPending && !announce) return;
+    m_updateCheckPending = true;
+    m_updateCheckTicks = 0;
     const QUrl releaseUrl("https://api.github.com/repos/CYZice/Orbis/releases/latest");
     QNetworkRequest request(releaseUrl); request.setRawHeader("Accept", "application/vnd.github+json");
     request.setRawHeader("User-Agent", "OrbisHost/" ORBIS_VERSION); request.setTransferTimeout(15000);
     auto *reply = m_network.get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply, announce] {
+        m_updateCheckPending = false;
         const auto payload = reply->readAll();
         const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const auto document = QJsonDocument::fromJson(payload);
@@ -1142,6 +2230,7 @@ void HostController::checkUpdatesInternal(bool announce) {
             if (announce) setMessage("暂时无法获取公开版本信息，请在下载页查看发布状态");
         }
         else {
+            m_lastUpdateCheckAt = QDateTime::currentMSecsSinceEpoch();
             m_androidLatestVersion.clear();
             m_androidLatestVersionCode = 0;
             refreshDeviceUpdateIndicators();
@@ -1209,6 +2298,62 @@ void HostController::checkUpdatesInternal(bool announce) {
         reply->deleteLater();
     });
 }
+void HostController::applySiteUpdateDocument(const QJsonObject &result, bool announce) {
+    m_androidLatestVersion = result.value("androidVersion").toString();
+    m_androidLatestVersionCode = result.value("androidVersionCode").toInt();
+    refreshDeviceUpdateIndicators();
+    auto tag = result.value("version").toString(); if (tag.startsWith('v')) tag.remove(0, 1);
+    QString installerUrl, checksumUrl;
+#ifdef Q_OS_MACOS
+    const auto releaseFiles = result.value("macos").toArray();
+#if defined(Q_PROCESSOR_ARM_64)
+    const QString suffix = "-macos-arm64.dmg";
+#else
+    const QString suffix = "-macos-x64.dmg";
+#endif
+    // macOS versions are independent of the Windows updater's version field.
+    tag.clear();
+    for (const auto &fileValue : releaseFiles) {
+        const auto name = fileValue.toObject().value("name").toString();
+        if (!name.startsWith("OrbisHost-") || !name.endsWith(suffix)) continue;
+        const auto candidate = name.mid(10, name.size() - 10 - suffix.size());
+        if (QVersionNumber::fromString(candidate) > QVersionNumber::fromString(tag)) tag = candidate;
+    }
+    const auto expectedName = QString("OrbisHost-%1%2").arg(tag, suffix);
+#else
+    const auto releaseFiles = result.value("windows").toArray();
+    const auto expectedName = QString("OrbisHost-%1-windows-x64-setup.exe").arg(tag);
+#endif
+    const QUrl base = QUrl(m_siteUrl).resolved(QUrl("../"));
+    for (const auto &fileValue : releaseFiles) {
+        const auto file = fileValue.toObject();
+        if (file.value("name").toString() != expectedName) continue;
+        installerUrl = base.resolved(QUrl(file.value("url").toString())).toString();
+        checksumUrl = base.resolved(QUrl(file.value("checksumUrl").toString())).toString();
+        break;
+    }
+    if (QVersionNumber::fromString(tag) > QVersionNumber::fromString(version()) && !installerUrl.isEmpty() && !checksumUrl.isEmpty()) {
+        const bool versionChanged = m_updateVersion != tag;
+        m_updateVersion = tag; m_updateInstallerUrl = installerUrl; m_updateChecksumUrl = checksumUrl;
+        if (versionChanged || announce) m_hostUpdatePromptDismissed = false;
+        if (announce) {
+            setMessage("发现新版本 " + tag + "，点击“立即升级”下载安装");
+        } else if (m_notifiedUpdateVersion != tag) {
+            m_notifiedUpdateVersion = tag;
+            const auto deferredVersion = m_settings.value("updateNagVersion").toString();
+            const auto deferredUntil = m_settings.value("updateNagDeferredUntil", 0).toLongLong();
+            if (deferredVersion != tag || QDateTime::currentMSecsSinceEpoch() >= deferredUntil) {
+                emit notification("Orbis Host 发现新版本", QString("新版本 v%1 已发布，打开 Orbis 即可一键升级").arg(tag));
+            }
+        }
+    }
+    else {
+        m_updateVersion.clear(); m_updateInstallerUrl.clear(); m_updateChecksumUrl.clear();
+        if (announce) setMessage("当前已是最新公开版本");
+    }
+    evaluateHostUpdatePrompt();
+    emit changed();
+}
 void HostController::refreshDeviceUpdateIndicators() {
     const auto latestVersion = QVersionNumber::fromString(m_androidLatestVersion);
     QVariantList updated;
@@ -1236,18 +2381,34 @@ void HostController::updateHost() {
 void HostController::confirmHostUpdate() {
     if (m_exiting || m_updating || !hostUpdateAvailable()) return;
     m_updating = true;
+    evaluateHostUpdatePrompt();
     const auto generation = ++m_updateGeneration;
     const auto checksumUrl = m_updateChecksumUrl;
     const auto installerUrl = m_updateInstallerUrl;
     const auto updateVersion = m_updateVersion;
+    m_hostUpdateReceived = 0; m_hostUpdateTotal = 0;
     setMessage("正在下载 Host 更新 " + m_updateVersion + "…");
     QNetworkRequest installerRequest{QUrl(m_updateInstallerUrl)};
     installerRequest.setRawHeader("User-Agent", "OrbisHost/" ORBIS_VERSION);
     installerRequest.setTransferTimeout(120000);
     auto *installerReply = m_network.get(installerRequest);
     m_updateReplies = {installerReply};
+    // The update body stays buffered until verification. readyRead also exposes
+    // the first chunk when Qt's throttled downloadProgress has not fired yet.
+    connect(installerReply, &QNetworkReply::readyRead, this, [this, installerReply, generation] {
+        if (generation != m_updateGeneration || m_hostUpdateReceived < 0) return;
+        const auto status = installerReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (status < 200 || status >= 300) return;
+        const auto received = installerReply->bytesAvailable();
+        const auto length = installerReply->header(QNetworkRequest::ContentLengthHeader).toLongLong();
+        const auto total = length > 0 && length >= received ? length : 0;
+        if (m_hostUpdateReceived == received && m_hostUpdateTotal == total) return;
+        m_hostUpdateReceived = received; m_hostUpdateTotal = total;
+        emit changed();
+    });
     connect(installerReply, &QNetworkReply::finished, this, [this, installerReply, generation, checksumUrl, installerUrl, updateVersion] {
         if (generation != m_updateGeneration) { installerReply->deleteLater(); return; }
+        m_hostUpdateReceived = -1; m_hostUpdateTotal = 0;
         const auto installer = installerReply->readAll();
         const auto error = installerReply->error();
         const auto errorText = installerReply->errorString();
@@ -1255,8 +2416,10 @@ void HostController::confirmHostUpdate() {
         installerReply->deleteLater();
         if (error != QNetworkReply::NoError || (status != 0 && (status < 200 || status >= 300)) || installer.isEmpty()) {
             m_updating = false;
+            evaluateHostUpdatePrompt();
             setMessage("Host 更新下载失败：" + (errorText.isEmpty() ? QString("HTTP %1").arg(status) : errorText)); return;
         }
+        setMessage("正在校验 Host 更新 " + updateVersion + "…");
         QNetworkRequest checksumRequest{QUrl(checksumUrl)};
         checksumRequest.setRawHeader("User-Agent", "OrbisHost/" ORBIS_VERSION);
         checksumRequest.setTransferTimeout(15000);
@@ -1271,6 +2434,7 @@ void HostController::confirmHostUpdate() {
             checksumReply->deleteLater();
             if (error != QNetworkReply::NoError || (status != 0 && (status < 200 || status >= 300))) {
                 m_updating = false;
+                evaluateHostUpdatePrompt();
                 setMessage("Host 更新校验文件下载失败：" + (errorText.isEmpty() ? QString("HTTP %1").arg(status) : errorText)); return;
             }
             const auto expected = checksumText.section(QRegularExpression("\\s+"), 0, 0).toLower();
@@ -1288,7 +2452,7 @@ void HostController::confirmHostUpdate() {
                 const auto error = verified->result(); verified->deleteLater();
                 if (generation != m_updateGeneration) { QFile::remove(path); return; }
                 m_updating = false;
-                if (!error.isEmpty()) { setMessage(error); return; }
+                if (!error.isEmpty()) { evaluateHostUpdatePrompt(); setMessage(error); return; }
                 beginExit(path);
             });
             verified->setFuture(QtConcurrent::run([installer, expected, directory, path]() -> QString {
@@ -1319,6 +2483,7 @@ void HostController::cancelExit() { if (!m_exiting) emit exitCancelled(); }
 void HostController::confirmExit() {
     if (m_exiting) return;
     ++m_updateGeneration; m_updating = false;
+    m_hostUpdateReceived = -1; m_hostUpdateTotal = 0;
     for (const auto &reply : m_updateReplies) if (reply) reply->abort();
     m_updateReplies.clear();
     beginExit();
@@ -1327,6 +2492,7 @@ void HostController::beginExit(const QString &installer) {
     if (m_exiting || m_exitWorker.state() != QProcess::NotRunning) return;
     m_exiting = true; m_shutdown = true; m_tick.stop();
     m_exitInstaller = installer; m_exitError.clear(); m_exitOutput.clear(); m_exitWorkerDone = false;
+    m_finishExitAfterDrain = false;
     setMessage("正在停止相关后台…");
     m_exitWorker.setProcessEnvironment(m_bridge.processEnvironment());
     m_exitWorker.setProgram(m_bridge.program());
@@ -1336,13 +2502,19 @@ void HostController::beginExit(const QString &installer) {
 }
 void HostController::failExit(const QString &message) {
     m_exitDeadline.stop(); m_exiting = false; m_shutdown = false; m_updating = false;
+    m_finishExitAfterDrain = false;
     m_exitInstaller.clear();
     if (m_installerOnly) {
         m_shutdown = true; setMessage(message); emit exitFailed(); return;
     }
     m_tick.start();
     // Reopen only the bridge after partial cleanup; the user explicitly resumes connections.
-    if (m_bridge.state() == QProcess::NotRunning) { m_deferStartup = true; m_state = "stopped"; launchBridge(); }
+    if (m_bridge.state() == QProcess::NotRunning) {
+        m_deferStartup = true;
+        m_state = "stopped";
+        if (m_bridgeExitCode) m_restoreBridgeAfterDrain = true;
+        else launchBridge();
+    }
     setMessage(message);
     emit exitFailed();
 }
@@ -1353,8 +2525,112 @@ void HostController::finishExit() {
     m_exitApproved = true;
     emit exitReady();
 }
-void HostController::openDownloads() { QDesktopServices::openUrl(QUrl("https://orbising.com/")); }
+void HostController::openDownloads() { QDesktopServices::openUrl(QUrl("https://github.com/CYZice/Orbis/releases/latest")); }
 void HostController::openDataDirectory() { QDesktopServices::openUrl(QUrl::fromLocalFile(m_dataDir)); }
+void HostController::evaluateHostUpdatePrompt() {
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    const auto deferredVersion = m_settings.value("updateNagVersion").toString();
+    const auto deferredUntil = m_settings.value("updateNagDeferredUntil", 0).toLongLong();
+    const bool snoozed = !m_updateVersion.isEmpty() && deferredVersion == m_updateVersion && now < deferredUntil;
+    const bool allowAutoPrompt = m_automaticIntegrations || m_siteUrl != QLatin1StringView("https://orbising.com/v1/site");
+    const bool eligible = !m_qaMode && !m_shutdown && !m_tearingDown && !m_exiting && !m_updating
+        && allowAutoPrompt && hostUpdateAvailable() && !m_hostUpdatePromptDismissed && !snoozed;
+    if (m_hostUpdatePromptVisible != eligible) {
+        m_hostUpdatePromptVisible = eligible;
+        emit changed();
+    }
+    evaluateGitHubStarPrompt();
+}
+void HostController::dismissHostUpdatePrompt() {
+    deferHostUpdatePrompt();
+}
+void HostController::deferHostUpdatePrompt() {
+    m_hostUpdatePromptDismissed = true;
+    if (!m_updateVersion.isEmpty()) {
+        m_settings.setValue("updateNagVersion", m_updateVersion);
+        m_settings.setValue("updateNagDeferredUntil", QDateTime::currentMSecsSinceEpoch() + kHostUpdateNagCooldownMs);
+        m_settings.sync();
+    }
+    evaluateHostUpdatePrompt();
+}
+void HostController::evaluateGitHubStarPrompt() {
+    const bool eligible = !m_qaMode && !m_shutdown && !m_tearingDown && !m_hostUpdatePromptVisible && !m_githubStarPromptDismissed
+        && (m_githubStarState == "notStarred" || m_githubStarState == "web")
+        && !m_settings.value("starNagCompleted", false).toBool()
+        && QDateTime::currentMSecsSinceEpoch() >= m_settings.value("starNagDeferredUntil", 0).toLongLong()
+        && activated() && !m_devices.isEmpty() && m_state == "connected";
+    if (m_githubStarPromptVisible == eligible) return;
+    m_githubStarPromptVisible = eligible;
+    emit githubStarChanged();
+}
+void HostController::dismissGitHubStarPrompt() {
+    deferGitHubStarPrompt();
+}
+void HostController::deferGitHubStarPrompt() {
+    m_githubStarPromptDismissed = true;
+    m_settings.setValue("starNagDeferredUntil", QDateTime::currentMSecsSinceEpoch() + kGitHubStarNagCooldownMs);
+    m_settings.sync();
+    if (m_githubStarPromptVisible) {
+        m_githubStarPromptVisible = false;
+        emit githubStarChanged();
+    }
+}
+void HostController::checkGitHubStarred() {
+    if (m_shutdown || m_tearingDown || m_githubStarCheckStarted) return;
+    m_githubStarCheckStarted = true;
+    const auto runner = s_githubStarRunner ? s_githubStarRunner : GitHubStarRunner(runGitHubCliCommand);
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
+        const auto nextState = watcher->result();
+        watcher->deleteLater();
+        if (m_shutdown || m_tearingDown || m_githubStarState != "checking") return;
+        m_githubStarState = nextState;
+        if (nextState == "starred") {
+            m_settings.setValue("starNagCompleted", true);
+            m_settings.sync();
+            m_githubStarPromptVisible = false;
+        }
+        emit githubStarChanged();
+        evaluateGitHubStarPrompt();
+    });
+    watcher->setFuture(QtConcurrent::run(&m_githubStarPool, [runner] {
+        return classifyGitHubStarCheck(runner(GitHubStarAction::Check));
+    }));
+}
+void HostController::starOnGitHub() {
+    if (m_shutdown || m_tearingDown || m_githubStarState == "starring") return;
+    const QUrl repoUrl(QString::fromLatin1(kGitHubRepoUrl));
+    if (m_githubStarState != "notStarred") {
+        m_githubUrlOpener(repoUrl);
+        if (m_githubStarState == "web" && m_githubStarPromptVisible) deferGitHubStarPrompt();
+        return;
+    }
+    m_githubStarState = QStringLiteral("starring");
+    emit githubStarChanged();
+    const auto runner = s_githubStarRunner ? s_githubStarRunner : GitHubStarRunner(runGitHubCliCommand);
+    auto *watcher = new QFutureWatcher<bool>(this);
+    connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, repoUrl] {
+        const bool ok = watcher->result();
+        watcher->deleteLater();
+        if (m_shutdown || m_tearingDown) return;
+        if (ok) {
+            m_githubStarState = QStringLiteral("starred");
+            m_settings.setValue("starNagCompleted", true);
+            m_settings.sync();
+            m_githubStarPromptVisible = false;
+            emit githubStarChanged();
+        } else {
+            m_githubStarState = QStringLiteral("web");
+            if (m_githubStarPromptVisible) deferGitHubStarPrompt();
+            else emit githubStarChanged();
+            m_githubUrlOpener(repoUrl);
+        }
+    });
+    watcher->setFuture(QtConcurrent::run(&m_githubStarPool, [runner] {
+        const auto result = runner(GitHubStarAction::Star);
+        return result.launched && result.normalExit && result.exitCode == 0;
+    }));
+}
 void HostController::clearMessage() { m_message.clear(); emit changed(); }
 void HostController::setMessage(const QString &message) { m_message = message; appendLog(message); emit changed(); }
 void HostController::setDownload(const QString &label, qint64 received, qint64 total) {
@@ -1378,9 +2654,60 @@ void HostController::appendLog(QString message) {
 }
 void HostController::shutdown() {
     if (m_shutdown) return;
-    m_shutdown = true; m_tick.stop();
+    // Emergency/final teardown only; interactive Exit goes through beginExit()
+    // and keeps its event loop alive until the helper and output drain finish.
+    m_tearingDown = true; m_shutdown = true; m_tick.stop();
+    if (m_bridgeExitCode) finishBridge(*m_bridgeExitCode);
     if (m_bridge.state() == QProcess::Running) {
         command("shutdown"); m_bridge.closeWriteChannel();
         if (!m_bridge.waitForFinished(45000)) { m_bridge.terminate(); if (!m_bridge.waitForFinished(2000)) { m_bridge.kill(); m_bridge.waitForFinished(1000); } }
     }
+}
+
+void HostController::refreshResources(bool force) {
+    if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
+    if (m_resourcesReadPending && !force) return;
+    m_resourcesReadPending = true;
+    emit resourcesChanged();
+    const int id = command("resources.read", QJsonObject{{"force", force}}, [this](const QJsonValue &result) {
+        m_resourcesReadPending = false;
+        if (result.isObject()) {
+            m_resourceSnapshot = result.toObject().toVariantMap();
+            m_resourceError.clear();
+        }
+        emit resourcesChanged();
+    });
+    if (id < 0) {
+        m_resourcesReadPending = false;
+        emit resourcesChanged();
+    }
+}
+void HostController::runResourceAction(const QVariantMap &action) {
+    if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
+    ++m_resourceActionPending;
+    m_resourceError.clear();
+    emit resourcesChanged();
+    const QJsonObject payload{{"action", QJsonObject::fromVariantMap(action)}};
+    const int id = command("resources.action", payload, [this](const QJsonValue &result) {
+        m_resourceActionPending = qMax(0, m_resourceActionPending - 1);
+        const auto obj = result.toObject();
+        if (obj.contains("snapshot") && obj.value("snapshot").isObject()) {
+            m_resourceSnapshot = obj.value("snapshot").toObject().toVariantMap();
+        }
+        if (!obj.value("ok").toBool(true)) {
+            m_resourceError = obj.value("error").toString("操作未完成，请稍后重试");
+        } else {
+            m_resourceError.clear();
+        }
+        emit resourcesChanged();
+    });
+    if (id < 0) {
+        m_resourceActionPending = qMax(0, m_resourceActionPending - 1);
+        emit resourcesChanged();
+    }
+}
+void HostController::clearResourceError() {
+    if (m_resourceError.isEmpty()) return;
+    m_resourceError.clear();
+    emit resourcesChanged();
 }

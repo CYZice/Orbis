@@ -272,7 +272,9 @@ export class DshWebRuntime implements AgentBackend {
     this.#controlUnsubscribe = this.#client.subscribe("session/control", {}, raw => {
       const frame = object(raw);
       if (frame.type === "baseline") {
-        for (const [id, baseline] of Object.entries(object(object(frame.value).projections))) {
+        const projections = object(object(frame.value).projections);
+        this.#discovery.taskControlBaseline(projections);
+        for (const [id, baseline] of Object.entries(projections)) {
           this.#titleProjection(id, baseline, true);
           const session = this.#sessions.get(this.#publicId(id)); if (session) {
             this.#permissionProjection(session, baseline);
@@ -281,6 +283,10 @@ export class DshWebRuntime implements AgentBackend {
           }
         }
       } else if (frame.type === "projection" && typeof frame.sessionId === "string") {
+        // Newer DSH publishes all projection replacements from one committed event together.
+        const changes = Array.isArray(frame.changes) ? frame.changes.map(object) : [{ key: frame.key, val: frame.value }];
+        const taskChange = changes.find(change => change.key === "subagentCatalog");
+        if (taskChange) this.#discovery.taskControlUpdate(frame.sessionId, { asOfSeq: frame.seq, values: { subagentCatalog: taskChange.val } });
         const baseline = { asOfSeq: frame.seq, values: { [String(frame.key)]: frame.value } };
         if (frame.key === "title") this.#titleProjection(frame.sessionId, baseline);
         const session = this.#sessions.get(this.#publicId(frame.sessionId));
@@ -291,6 +297,7 @@ export class DshWebRuntime implements AgentBackend {
     }, () => {
       this.#controlUnsubscribe?.(); this.#controlUnsubscribe = undefined;
       if (!this.#ready) return;
+      this.#discovery.resetTaskControl();
       this.#controlRetry = setTimeout(() => { this.#controlRetry = undefined; this.#subscribeControl(); }, 2_000);
       this.#controlRetry.unref();
     });
@@ -366,10 +373,12 @@ export class DshWebRuntime implements AgentBackend {
       if (!id || !cwd || archiveIds.has(id) !== archived || item.origin === "subagent" || (!includeBlank && item.blank === true)) return [];
       const local = this.#sessions.get(this.#publicId(id));
       const title = this.#discovery.titles.read(id, item);
+      const normalizedTitle = typeof title === "string" ? title.trim().slice(0, 256) : undefined;
       return [{ sessionId: this.#publicId(id), agentKind: this.kind, hostname: localHostname(), cwd,
         archived,
         createdAt: local?.createdAt ?? Number(item.createdAt ?? item.updatedAt ?? Date.now()), modifiedAt: Number(item.updatedAt ?? item.createdAt ?? Date.now()),
-        messageCount: local?.entries.length ?? 0, ...(title === undefined ? {} : { name: title ?? "" }) }];
+        messageCount: local?.entries.length ?? 0,
+        ...(title === null ? { name: "" } : normalizedTitle ? { name: normalizedTitle } : {}) }];
     });
   }
 
@@ -1374,7 +1383,7 @@ export class DshWebRuntime implements AgentBackend {
   }
   #metadata(session: WebSession): RuntimeMetadata {
     const selection = this.#selection(session);
-    return { runtimeId: this.#publicId(session.id), sessionId: this.#publicId(session.id), name: this.#flavor.runtimeName, ...(session.title ? { sessionName: session.title } : {}), cwd: session.cwd, hostname: localHostname(), status: session.running ? "running" : "idle", sessionGraphSync: true, ...this.#permissionMetadata(session), ...(dshPermissions(session.permissionProfile, session.permissionSandbox, session.permissionApproval) ? { permissions: dshPermissions(session.permissionProfile, session.permissionSandbox, session.permissionApproval) } : {}), sessionLeafId: session.entries.at(-1)?.entryId ?? null, ...(selection === undefined ? {} : { model: this.#modelInfo(session.modelCatalog, selection.provider, selection.model) }), ...(selection?.reasoningEffort === undefined ? {} : { thinkingLevel: selection.reasoningEffort }), ...(session.usage === undefined ? {} : { contextUsage: session.usage }),
+    return { runtimeId: this.#publicId(session.id), sessionId: this.#publicId(session.id), name: this.#flavor.runtimeName, ...(session.title === undefined ? {} : { sessionName: session.title }), cwd: session.cwd, hostname: localHostname(), status: session.running ? "running" : "idle", sessionGraphSync: true, ...this.#permissionMetadata(session), ...(dshPermissions(session.permissionProfile, session.permissionSandbox, session.permissionApproval) ? { permissions: dshPermissions(session.permissionProfile, session.permissionSandbox, session.permissionApproval) } : {}), sessionLeafId: session.entries.at(-1)?.entryId ?? null, ...(selection === undefined ? {} : { model: this.#modelInfo(session.modelCatalog, selection.provider, selection.model) }), ...(selection?.reasoningEffort === undefined ? {} : { thinkingLevel: selection.reasoningEffort }), ...(session.usage === undefined ? {} : { contextUsage: session.usage }),
       currentTurnConfigurationSupported: true,
       currentTurnConfiguration: session.running ? session.currentTurnConfiguration ?? null : null,
       modelSelection: { ...(selection === undefined ? {} : { model: wire({ provider: selection.provider, model: selection.model }) }),
@@ -1443,8 +1452,11 @@ export class DshWebRuntime implements AgentBackend {
     this.#discovery.titleProjection(id, raw, complete);
     const session = this.#sessions.get(this.#publicId(id));
     const title = this.#discovery.titles.read(id, {});
-    if (!session || title === undefined || session.title === (title ?? undefined)) return;
-    if (title) session.title = title; else delete session.title;
+    if (!session || title === undefined) return;
+    // Sequenced null is an explicit native clear; only missing means unknown.
+    const nextTitle = title === null ? "" : title.trim().slice(0, 256);
+    if (session.title === nextTitle) return;
+    session.title = nextTitle;
     this.#publishMetadata(session);
   }
   #permissionProjection(session: WebSession, raw: unknown): void {

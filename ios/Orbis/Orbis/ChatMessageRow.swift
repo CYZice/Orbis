@@ -94,6 +94,7 @@ struct ChatMessageRow: View, Equatable {
     var rewindEnabled = false
     /// ADR-0049：本地待确认发送的状态；权威行为 nil。
     var pending: PendingSend.State? = nil
+    var pendingSubmissionConfirmed = false
     /// ADR-0049 §6.1：本地待发送消息带的附件（上传任务），气泡内显示缩略图 / 文件名与上传进度。
     var uploads: [FileTransfer] = []
     var canResend = false
@@ -104,7 +105,8 @@ struct ChatMessageRow: View, Equatable {
             lhs.timings == rhs.timings && lhs.changeAnchors == rhs.changeAnchors && lhs.changes === rhs.changes &&
             lhs.readContext == rhs.readContext &&
             lhs.streamingMessageIds == rhs.streamingMessageIds && lhs.rewindOption == rhs.rewindOption &&
-            lhs.rewindEnabled == rhs.rewindEnabled && lhs.pending == rhs.pending && lhs.uploads == rhs.uploads &&
+            lhs.rewindEnabled == rhs.rewindEnabled && lhs.pending == rhs.pending &&
+            lhs.pendingSubmissionConfirmed == rhs.pendingSubmissionConfirmed && lhs.uploads == rhs.uploads &&
             lhs.canResend == rhs.canResend
     }
     var body: some View {
@@ -152,7 +154,7 @@ struct ChatMessageRow: View, Equatable {
                                                   rewindEnabled: rewindEnabled, rewind: messageRewind))
                 if !row.isUser { Spacer(minLength: 8) }
             }
-            if row.isUser, let pending {
+            if row.isUser, let pending, pending.showsStatus(submissionConfirmed: pendingSubmissionConfirmed) {
                 PendingSendStatus(state: pending, canResend: canResend, rowId: row.id, onAction: onPending)
             }
         }.modifier(ChatAssistantAccessibility(enabled: !row.isUser, id: row.id) { UIPasteboard.general.string = copyText })
@@ -280,9 +282,12 @@ private struct PendingSendStatus: View {
         let palette = OrbisPalette(scheme)
         HStack(spacing: 2) {
             switch state {
-            case .sending, .accepted:
+            case .sending:
                 ProgressView().controlSize(.mini).dynamicTypeSize(...DynamicTypeSize.large).frame(width: 28, height: 28)
                 Text(L10n.tr("发送中")).font(.orbisCaption()).foregroundStyle(palette.secondary)
+            case .accepted:
+                ProgressView().controlSize(.mini).dynamicTypeSize(...DynamicTypeSize.large).frame(width: 28, height: 28)
+                Text(L10n.tr("电脑已接收，等待处理")).font(.orbisCaption()).foregroundStyle(palette.secondary)
             case .queued:
                 OrbisActionSymbol(systemName: "clock").font(.orbisCaption()).foregroundStyle(palette.secondary).frame(width: 28, height: 28)
                 Text(L10n.tr("已排队")).font(.orbisCaption()).foregroundStyle(palette.secondary)
@@ -392,6 +397,7 @@ private struct MessageFileCard: View {
 }
 
 private struct MessageContentView: View {
+    @Environment(\.openChatFilePreview) private var openFilePreview
     @Environment(\.orbisFileActions) private var fileActions
     @Environment(\.downloadFlight) private var downloadFlight
     @Environment(\.colorScheme) private var scheme
@@ -407,7 +413,8 @@ private struct MessageContentView: View {
                 ToolSummaryView(summary: summary, readContext: readContext, persistenceKey: "summary:" + message.messageId)
             }
             ForEach(Array(message.content.enumerated()), id: \.offset) { index, content in
-                let key = content.toolCallId.map { "call:" + $0 } ?? "\(message.messageId):block:\(index):\(content.type)"
+                let blockKey = "\(message.messageId):block:\(index):\(content.type)"
+                let key = content.toolCallId.map { "call:" + $0 } ?? blockKey
                 switch content.type {
                 case "thinking":
                     CompactDisclosure(title: L10n.tr("思考过程"), symbol: "sparkles", persistenceKey: key) {
@@ -436,35 +443,31 @@ private struct MessageContentView: View {
                         MessageFileCard(transfers: fileActions, reference: reference, fileName: content.file?.fileName ?? content.renderLabel)
                     }
                 case "render":
-                    if let reference = content.fileAction, let fileActions {
-                        MessageFileCard(transfers: fileActions, reference: reference, fileName: content.file?.fileName ?? content.renderLabel)
+                    if let reference = content.fileAction {
+                        fileCard(name: content.file?.fileName ?? content.renderLabel, label: content.renderLabel,
+                                 block: blockKey, source: .reference(reference), identifier: "message-file-reference",
+                                 allowsPreview: message.role == "assistant" && content.purpose == "output") {
+                            if fileActions?.download(path: reference, displayName: content.file?.fileName) == true { downloadFlight?.launch() }
+                        }
                     } else if let url = content.remoteImageURL {
                         AsyncImage(url: url) { phase in
                             if let image = phase.image {
-                                image.resizable().scaledToFit().frame(maxHeight: 320).accessibilityLabel(content.renderLabel)
+                                image.resizable().scaledToFit().frame(maxHeight: 320)
                             } else if phase.error != nil {
                                 Text(content.renderLabel).font(.orbisLabel())
                             } else {
-                                ProgressView().accessibilityLabel(content.renderLabel)
+                                ProgressView()
                             }
-                        }.accessibilityIdentifier("message-inline-image")
-                    } else if let inline = content.imageUrl, inline.hasPrefix("data:image/"),
-                              let comma = inline.firstIndex(of: ","), inline[..<comma].hasSuffix(";base64"),
-                              let data = Data(base64Encoded: String(inline[inline.index(after: comma)...])), let image = UIImage(data: data) {
-                        Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 320)
-                            .accessibilityLabel(content.renderLabel).accessibilityIdentifier("message-inline-image")
+                        }.accessibilityLabel(content.renderLabel).accessibilityIdentifier("message-inline-image")
                     } else {
                         Text(content.renderLabel).font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary)
                             .textSelection(.enabled).accessibilityIdentifier("message-content-placeholder")
                     }
                 case "artifact":
                     if let file = content.artifact {
-                        OrbisMotionButton { if fileActions?.download(artifact: file) == true { downloadFlight?.launch() } } label: {
-                            HStack(spacing: 8) {
-                                OrbisActionSymbol(systemName: "arrow.down.doc")
-                                FileNameText(name: file.fileName)
-                            }.font(.orbisLabel()).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 12)
-                        }.buttonStyle(NeuButtonStyle())
+                        fileCard(name: file.fileName, label: file.fileName, block: blockKey, source: .artifact(file.artifactId), identifier: "message-artifact") {
+                            if fileActions?.download(artifact: file) == true { downloadFlight?.launch() }
+                        }
                     }
                 default:
                     if let text = content.text, !text.isEmpty {
@@ -476,6 +479,25 @@ private struct MessageContentView: View {
             if message.content.contains(where: { $0.truncated == true }) { TruncatedMessageContent(message: message, readContext: readContext) }
             if message.content.isEmpty && message.toolSummary == nil { Text("…").foregroundStyle(OrbisPalette(scheme).secondary) }
         }.foregroundStyle(message.isError == true ? OrbisPalette(scheme).error : OrbisPalette(scheme).text)
+    }
+
+    @ViewBuilder private func fileCard(name: String, label: String, block: String, source: ChatFilePreview.Source,
+                                       identifier: String, allowsPreview: Bool = true, action: @escaping () -> Void) -> some View {
+        if !streaming, allowsPreview, let actions = readContext, let openFilePreview, ChatFilePreview.Format(fileName: name) != nil {
+            let key = ChatFilePreview.Key(session: actions.target.identity, block: block, source: source, name: name)
+            ChatFilePreviewCard(preview: actions.connection.transfers.browserPreview, key: key, label: label, downloadIdentifier: identifier,
+                                canOpen: { actions.isCurrent }, download: action)
+                .environment(\.openChatFilePreview, openFilePreview).id(key)
+        } else { fileDownloadButton(label, identifier: identifier, action: action) }
+    }
+
+    private func fileDownloadButton(_ label: String, identifier: String, action: @escaping () -> Void) -> some View {
+        OrbisMotionButton(action: action) {
+            HStack(spacing: 8) {
+                OrbisActionSymbol(systemName: "arrow.down.doc")
+                FileNameText(name: label)
+            }.font(.orbisLabel()).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 12)
+        }.buttonStyle(NeuButtonStyle()).accessibilityIdentifier(identifier)
     }
 }
 

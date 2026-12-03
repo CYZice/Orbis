@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import { DesktopRuntime, type DesktopSettings } from "./desktop-runtime.js";
+import { ExtensionError } from "./extension-manager.js";
 import { ProviderError } from "./provider-manager.js";
 import { join } from "node:path";
 import { AgentStateRangeRequestSchema } from "@orbis/protocol";
@@ -19,13 +20,21 @@ const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 const commands = new DesktopCommandLanes();
 let closing = false;
 let installCancellation = 0;
+let agyLoginCancellation = 0;
 input.on("line", line => {
   if (line.length > 65_536) return;
   try {
     const parsed = JSON.parse(line) as { id?: number; method?: string };
     const method = Number.isSafeInteger(parsed.id) ? parsed.method : undefined;
+    if (method === "shutdown") runtime.cancelAgySetup();
     if (method === "shutdown" || method === "cancelInstall") { installCancellation += 1; runtime.cancelInstall(); }
-    // Cancellation must bypass the serialized command queue: npm may still be running.
+    // Cancellation must bypass the serialized queue; a native browser sign-in may be waiting on the user.
+    if (method === "agy.setup.login.cancel") {
+      agyLoginCancellation += 1;
+      const { id } = parsed;
+      void runtime.cancelAgyLogin().then(() => output({ id, result: {} }), () => output({ id, error: "Antigravity CLI 设置失败" }));
+      return;
+    }
     if (method === "cancelInstall") {
       const request = JSON.parse(line) as { id: number };
       output({ id: request.id, result: {} });
@@ -33,6 +42,7 @@ input.on("line", line => {
     }
   } catch { /* Normal request handling reports malformed JSON below. */ }
   const cancellationAtEnqueue = installCancellation;
+  const agyCancellationAtEnqueue = agyLoginCancellation;
   let lane = "";
   try { const parsed = JSON.parse(line) as { method?: unknown }; if (typeof parsed.method === "string") lane = parsed.method; }
   catch { /* Malformed JSON is reported in order with the other exclusive commands. */ }
@@ -42,10 +52,19 @@ input.on("line", line => {
       request = JSON.parse(line) as typeof request;
       if (!request || !Number.isSafeInteger(request.id) || typeof request.method !== "string") throw new Error("Invalid request");
       if (["installAll", "activateInstallation", "updateAgent"].includes(request.method) && cancellationAtEnqueue !== installCancellation) throw new Error("安装已取消");
+      if (request.method.startsWith("agy.setup.login.") && agyCancellationAtEnqueue !== agyLoginCancellation) throw new Error("登录已取消");
       const p = request.params ?? {};
       let result: unknown = {};
       switch (request.method) {
-        case "initialize": result = await runtime.initialize({ claudeIntegrationEnabled: p.claudeIntegrationEnabled !== false }); break;
+        case "initialize": result = await runtime.initialize({
+          claudeIntegrationEnabled: p.claudeIntegrationEnabled !== false,
+          dshEnabled: p.dshEnabled === true, codexEnabled: p.codexEnabled === true,
+          piIntegrationEnabled: p.piIntegrationEnabled === true, legacyClaudeEnabled: p.legacyClaudeEnabled === true,
+          ...(typeof p.legacyKimiEnabled === "boolean" ? { kimiCodeEnabled: p.legacyKimiEnabled } : {}),
+          ...(p.agyAuth && typeof p.agyAuth === "object" ? { agyAuth: p.agyAuth } : {}),
+          ...(p.agentEntryOverrides && typeof p.agentEntryOverrides === "object"
+            ? { agentEntryOverrides: p.agentEntryOverrides as NonNullable<DesktopSettings["agentEntryOverrides"]> } : {}),
+        }); break;
         case "detect": result = await runtime.detect(p, p.checkLatest === true); break;
         case "state.read": {
           const domains = p.domains;
@@ -56,6 +75,24 @@ input.on("line", line => {
           const range = AgentStateRangeRequestSchema.parse({ type: "agent.state.range.request", requestId: "desktop:host-range", ...p });
           result = await runtime.readRange(range); break;
         }
+        case "resources.read": result = await runtime.readResources(p.force === true); break;
+        case "resources.action": result = await runtime.runResourceAction(p); break;
+        case "agent.enablement.read": result = await runtime.readAgentEnablement(); break;
+        case "agent.enablement.write": {
+          const { scoped, ...choice } = p;
+          result = await runtime.setAgentEnablement(choice, scoped === true); break;
+        }
+        case "agent.enablement.writeBatch": result = await runtime.setAgentEnablementBatch(p); break;
+        case "agy.setup.verify": result = await runtime.checkAgyCredential(Object.hasOwn(p, "auth") ? p.auth : p.key); break;
+        case "agy.setup.apply": result = await runtime.applyAgyCredential(Object.hasOwn(p, "auth") ? p.auth : p.key); break;
+        case "agy.setup.login.start": result = await runtime.startAgyLogin(p.auth); break;
+        case "agy.setup.login.complete": result = await runtime.completeAgyLogin(p.code); break;
+        case "agy.setup.logout": result = await runtime.logoutAgyGoogle(); break;
+        case "agy.setup.retry": result = await runtime.retryAgyCredential(); break;
+        case "openclaw.save": result = await runtime.saveOpenClaw(p.url, p.token, p.access, p.clearToken, p.auth); break;
+        case "openclaw.config.read": result = await runtime.readOpenClawNativeSettings(); break;
+        case "openclaw.config.apply": result = await runtime.applyOpenClawNativeSettings(p.ticket, p.changes); break;
+        case "hermes.remote.save": result = await runtime.saveHermesRemote(p.host, p.port, p.profile); break;
         case "start": await runtime.start(p as DesktopSettings); break;
         case "stop": await runtime.stop(); break;
         case "pair": result = await runtime.pair(); break;
@@ -68,8 +105,10 @@ input.on("line", line => {
         case "updateAgent": result = await runtime.updateAgent(String(p.kind)); break;
         case "installAll": result = await runtime.installAll(String(p.action)); break;
         case "activateInstallation": result = await runtime.activateInstallation(String(p.kind), String(p.id)); break;
+        case "selectAgentEntry": result = await runtime.selectAgentEntry(p.kind, p.entry); break;
         case "selectCodexEntry": result = await runtime.selectCodexEntry(String(p.entry)); break;
         case "enableCodexTerminal": result = await runtime.enableCodexTerminal(String(p.runtimeRoot)); break;
+        case "openCodeTuiTabs": result = await runtime.setOpenCodeTuiTabs(p.enabled); break;
         case "piIntegration": await runtime.setPiIntegration(p.enabled === true); break;
         case "claudeIntegration": await runtime.configureClaudeIntegration(p.enabled === true); break;
         case "piCommand": result = await runtime.piCommand(String(p.action)); break;
@@ -96,16 +135,35 @@ input.on("line", line => {
         case "provider.save": result = await runtime.mutateProvider(String(p.kind), "save", p); break;
         case "provider.switch": result = await runtime.mutateProvider(String(p.kind), "switch", p); break;
         case "provider.remove": result = await runtime.mutateProvider(String(p.kind), "remove", p); break;
+        case "provider.default": result = await runtime.mutateProvider(String(p.kind), "default", p); break;
         case "provider.copy": result = await runtime.mutateProvider(String(p.kind), "copy", p); break;
         case "openAgent": await runtime.openAgent(String(p.kind), p.mode === undefined ? "setup" : String(p.mode), typeof p.cwd === "string" ? p.cwd : undefined); break;
         case "restartDshServer": await runtime.restartDshServer(); break;
+        case "extensions.read": result = await runtime.readExtensions(); break;
+        case "extensions.mcp.get": result = await runtime.getExtensionMcp(String(p.id ?? "")); break;
+        case "extensions.mcp.save": result = await runtime.saveExtensionMcp(p); break;
+        case "extensions.mcp.delete": result = await runtime.deleteExtensionMcp(String(p.id ?? ""), p.expectedRevision); break;
+        case "extensions.mcp.toggle": result = await runtime.toggleExtensionMcp(p); break;
+        case "extensions.skill.install": result = await runtime.installExtensionSkill(p); break;
+        case "extensions.skill.delete": result = await runtime.deleteExtensionSkill(String(p.id ?? ""), p); break;
+        case "extensions.skill.toggle": result = await runtime.toggleExtensionSkill(p); break;
+        case "extensions.deployMode.set": result = await runtime.setExtensionDeployMode(p.mode, p.expectedRevision); break;
+        case "extensions.import": result = await runtime.importExtensions(p); break;
+        case "extensions.resync": result = await runtime.resyncExtensions(p); break;
         case "shutdown": await runtime.close(); closing = true; break;
         default: throw new Error("Unknown desktop command");
       }
       output({ id: request.id, result });
       if (closing) process.exit(0);
-    } catch (error) { output({ id: request?.id ?? 0, error: typeof request?.method === "string" && request.method.startsWith("provider.") && !(error instanceof ProviderError) ? "供应商操作失败，请检查配置格式与文件权限" : error instanceof Error ? error.message : String(error) }); }
+    } catch (error) {
+      const method = request?.method;
+      const safeError = typeof method === "string" && method.startsWith("agy.setup.") ? "Antigravity CLI 设置失败"
+        : typeof method === "string" && method.startsWith("provider.") && !(error instanceof ProviderError) ? "供应商操作失败，请检查配置格式与文件权限"
+        : typeof method === "string" && method.startsWith("extensions.") && !(error instanceof ExtensionError) ? "扩展操作失败，请检查配置格式与文件权限"
+        : error instanceof Error ? error.message : String(error);
+      output({ id: request?.id ?? 0, error: safeError });
+    }
   });
 });
-input.on("close", () => { installCancellation += 1; runtime.cancelInstall(); void commands.drain().finally(async () => { await runtime.close(); process.exit(0); }); });
+input.on("close", () => { installCancellation += 1; runtime.cancelInstall(); runtime.cancelAgySetup(); void commands.drain().finally(async () => { await runtime.close(); process.exit(0); }); });
 process.on("SIGTERM", () => { installCancellation += 1; void runtime.close().finally(() => process.exit(0)); });

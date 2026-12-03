@@ -142,11 +142,14 @@ struct RuntimeSummary: Codable, Hashable, Identifiable {
     var modelSelection: SessionConfigurationValues? = nil
     var executionTurnId: String? = nil
     var permissionManagement: PermissionManagement? = nil
+    var steerSupported: Bool? = nil
     var sessionGraphSync: Bool? = nil
     var sessionLeafId: String? = nil
     /// Host execution activity; kept separate from the phase used by send/stop logic.
     var compactionPhase: String? = nil
     var backgroundTasks: BackgroundTaskInventory? = nil
+    var codexCatalogId: String? = nil
+    var directorySessionId: String? { codexCatalogId ?? sessionId }
     var id: String { runtimeId }
     var presentationStatus: String {
         if compactionPhase == "running" && ["idle", "running"].contains(status) { return "compacting" }
@@ -170,16 +173,30 @@ struct RuntimeSummary: Codable, Hashable, Identifiable {
         if presentationStatus == "background_commands" { return L10n.tr("空闲 · {0}", summary) }
         return summary
     }
-    func allowsRemoteClose(_ commands: [SlashCommand]) -> Bool {
-        remoteCloseBlockReason(commands) == nil
+    func allowsRemoteClose(_ commands: [SlashCommand], negotiated: Bool = false) -> Bool {
+        remoteCloseBlockReason(commands, negotiated: negotiated) == nil
     }
-    func remoteCloseBlockReason(_ commands: [SlashCommand]) -> RuntimeCloseBlockReason? {
-        if let tasks = backgroundTasks, tasks.visible, !tasks.allowsQuit {
+    func remoteCloseBlockReason(_ commands: [SlashCommand], negotiated: Bool = false) -> RuntimeCloseBlockReason? {
+        if !negotiated, let tasks = backgroundTasks, tasks.visible, !tasks.allowsQuit {
             if tasks.truncated { return .incompleteTasks }
             if !tasks.confirmed { return .unconfirmedTasks }
             return .activeTasks
         }
-        return commands.contains { $0.name == "quit" && $0.argument?.required != true } ? nil : .unavailableCommand
+        return remoteCloseCommand(commands, negotiated: negotiated) == nil ? .unavailableCommand : nil
+    }
+    private var usesSharedRemoteView: Bool {
+        ["opencode", "kimiCode", "hermes", "openclaw"].contains(agentKind ?? "")
+    }
+
+    var viewOnlyClose: Bool { agentKind == "codexDesktop" || usesSharedRemoteView }
+
+    func remoteCloseCommand(_ commands: [SlashCommand], negotiated: Bool) -> SlashCommand? {
+        guard !usesSharedRemoteView || negotiated else { return nil }
+        let name = usesSharedRemoteView ? SlashCommand.viewCloseCapability : negotiated && (agentKind == "claude" || agentKind == "agy") ? SlashCommand.closeCapability : "quit"
+        return commands.first {
+            $0.name == name && $0.argument?.required != true && (!negotiated || $0.source == "builtin") &&
+                (name == "quit" || $0.closeGeneration?.isEmpty == false)
+        }
     }
 }
 
@@ -193,6 +210,76 @@ enum RuntimeCloseBlockReason: Equatable {
         case .unconfirmedTasks: L10n.tr("后台任务状态待核对，暂不能关闭会话。")
         case .activeTasks: L10n.tr("后台任务尚未结束，暂不能关闭会话。")
         case .unavailableCommand: L10n.tr("部分会话暂不支持远程关闭，或可用命令尚未就绪，请稍后重试。")
+        }
+    }
+}
+
+/// SESSION-CLOSE-01: the dialog describes a set of explicit targets, not the current selection at confirmation time.
+struct RuntimeClosePlan {
+    struct Target: Equatable {
+        let runtimeId: String
+        let sessionId: String
+        let agentKind: String?
+        let closeGeneration: String?
+    }
+    struct Entry {
+        let target: Target
+        let title: String
+        let impact: RuntimeCloseImpact
+    }
+    let connectionGeneration: UUID
+    let connection: Int
+    let modelEpoch: String?
+    let negotiated: Bool
+    let entries: [Entry]
+    var requiresConfirmation: Bool { entries.contains { $0.impact.needsConfirmation } }
+    var viewOnly: Bool { entries.allSatisfy { $0.impact.viewOnly } }
+    var actionTitle: String { viewOnly ? L10n.tr("退出视图") : L10n.tr("确认关闭") }
+    var dialogTitle: String {
+        if viewOnly && entries.count > 1 { return L10n.tr("退出 {0} 个手机视图？", entries.count) }
+        if entries.count > 1 { return L10n.tr("关闭 {0} 个会话？", entries.count) }
+        return viewOnly ? L10n.tr("退出手机视图？") : L10n.tr("关闭会话？")
+    }
+    var message: String {
+        let blocks = entries.map { entry in
+            "\(entry.title)\n" + (entry.impact.activity + [entry.impact.effect]).joined(separator: "\n")
+        }
+        return (blocks + (viewOnly ? [] : [L10n.tr("已保存的历史会保留；未保存的输出可能丢失，已执行的操作不会撤销。")])).joined(separator: "\n\n")
+    }
+}
+
+struct RuntimeCloseImpact {
+    let activity: [String]
+    let effect: String
+    let viewOnly: Bool
+    var needsConfirmation: Bool { !activity.isEmpty }
+
+    init(_ runtime: RuntimeSummary, negotiated: Bool, waiting: Bool, queued: Int, retrying: Bool = false) {
+        var details: [String] = []
+        if runtime.status == "running" { details.append(L10n.tr("当前回合正在运行。")) }
+        else if !["idle", "waiting_local_interaction"].contains(runtime.status) { details.append(L10n.tr("当前回合状态未确认。")) }
+        if waiting || runtime.status == "waiting_local_interaction" { details.append(L10n.tr("有待处理的交互。")) }
+        if runtime.compactionPhase == "running" { details.append(L10n.tr("正在压缩上下文。")) }
+        if retrying { details.append(L10n.tr("任务正在重试。")) }
+        let tasks = runtime.backgroundTasks
+        if let tasks, tasks.confirmed || tasks.truncated {
+            if tasks.activeAgentCount > 0 { details.append(L10n.tr("有 {0} 个活跃子代理。", tasks.activeAgentCount)) }
+            if tasks.activeCommandCount > 0 { details.append(L10n.tr("有 {0} 个活跃后台命令或监听。", tasks.activeCommandCount)) }
+        }
+        if tasks?.truncated == true { details.append(L10n.tr("后台任务清单不完整，可能还有其他任务。")) }
+        else if tasks?.confirmed != true, tasks?.visible == true || (negotiated && runtime.agentKind == "claude") {
+            details.append(L10n.tr("后台任务状态未确认，可能仍有任务运行。"))
+        }
+        if queued > 0 { details.append(L10n.tr("有 {0} 条消息尚未确认送达，关闭后可能不会发送。", queued)) }
+        activity = details
+        viewOnly = runtime.viewOnlyClose
+        switch runtime.agentKind {
+        case "codexDesktop", "opencode", "kimiCode", "hermes", "openclaw": effect = L10n.tr("只退出手机视图，不会停止电脑端的工作。")
+        case "claude": effect = L10n.tr("将结束电脑上的 Claude Code 进程；不能确认所有后台任务都会停止。")
+        case "codex": effect = L10n.tr("将尝试关闭电脑上的 Codex 终端；不能确认所有后台任务都会停止。")
+        case "dsh", "dshDesktop": effect = L10n.tr("关闭会尝试停止当前回合；不能确认所有后台任务都会停止。")
+        case "pi": effect = L10n.tr("将请求退出电脑上的 Pi 会话；不能确认所有后台任务都会停止。")
+        default: effect = L10n.tr("关闭可能中断电脑端的工作；不能确认所有后台任务都会停止。")
         }
     }
 }
@@ -421,7 +508,27 @@ struct SessionSummary: Codable, Hashable, Identifiable {
     var hostname: String? = nil
     var codexProject: CodexSessionProject? = nil
     var codexSection: String? = nil
+    var codexLaunchModes: [CodexLaunchMode]? = nil
+    /// Client-local display title cache across all agents; never accepted from remote payloads.
+    var cachedDisplayName: String? = nil
     var id: String { sessionId }
+}
+
+enum CodexLaunchMode: String, Codable, CaseIterable {
+    case desktop, terminal
+    var agentKind: String { self == .desktop ? "codexDesktop" : "codex" }
+    var title: String { L10n.tr(self == .desktop ? "桌面启动" : "终端启动") }
+}
+
+/// A launch acknowledgement is matched against the selected native history store, not just a
+/// thread ID: two CODEX_HOME stores can contain the same native ID.
+func runtimeMatchesLaunch(_ runtime: RuntimeSummary, sessionId: String, codexCatalogId: String?,
+                          launchMode: CodexLaunchMode?, agentKind: String?) -> Bool {
+    guard runtime.sessionId == sessionId else { return false }
+    if let codexCatalogId, runtime.codexCatalogId != codexCatalogId { return false }
+    if let launchMode, runtime.agentKind != launchMode.agentKind { return false }
+    if let agentKind, let runtimeKind = runtime.agentKind, runtimeKind != agentKind { return false }
+    return true
 }
 
 struct CodexSessionProject: Codable, Hashable {
@@ -471,6 +578,7 @@ struct ChatContent: Codable, Hashable {
     var renderKind: String? = nil
     var file: MessageFileReference? = nil
     var imageUrl: String? = nil
+    var purpose: String? = nil
 
     var renderLabel: String {
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return L10n.tr("内容暂不可显示") }
@@ -488,7 +596,7 @@ struct ChatContent: Codable, Hashable {
     var visibleText: String? { type == "render" ? renderLabel : text.map(copyableMessageText) }
 
     enum CodingKeys: String, CodingKey {
-        case type, text, toolName, artifact, summary, toolCallId, truncated, originalBytes, arguments, renderKind, file, imageUrl
+        case type, text, toolName, artifact, summary, toolCallId, truncated, originalBytes, arguments, renderKind, imageUrl, file, purpose
     }
 }
 
@@ -503,6 +611,7 @@ extension ChatContent {
         file = (type == "render" && renderKind == "file_reference") || ["tool_call", "toolCall"].contains(type)
             ? (try? values.decodeIfPresent(MessageFileReference.self, forKey: .file)) : nil
         imageUrl = type == "render" && renderKind == "image" ? (try? values.decodeIfPresent(String.self, forKey: .imageUrl)) : nil
+        purpose = try? values.decodeIfPresent(String.self, forKey: .purpose)
         summary = try values.decodeIfPresent(ToolSummary.self, forKey: .summary)
         toolCallId = try values.decodeIfPresent(String.self, forKey: .toolCallId)
         truncated = try values.decodeIfPresent(Bool.self, forKey: .truncated)
@@ -600,10 +709,13 @@ struct RuntimeOption: Codable, Hashable, Identifiable {
 }
 
 struct SlashCommand: Codable, Hashable, Identifiable {
+    static let closeCapability = "orbis-close"
+    static let viewCloseCapability = "orbis-exit-view"
     let name: String
     let description: String?
     let source: String
     var argument: Argument?
+    var closeGeneration: String? = nil
     var id: String { name }
     struct Argument: Codable, Hashable {
         let kind: String
@@ -633,6 +745,8 @@ struct DirectoryBrowse {
     var entries: [BrowseEntry] = []
     var loading = true
     var error: String?
+    var forDownload = false
+    var rememberPath = true
 }
 
 struct WorkingBranch {
@@ -846,6 +960,38 @@ enum FeedbackText {
         default: nil
         }
     }
+    /// OPENCLAW-DRAFT-FEEDBACK-01: never show unrecognized text from an older Host's gateway.
+    static func openClawConfigurationRejection(_ detail: String?, code: String?) -> String {
+        switch protocolCondition(code) {
+        case .pairing: return L10n.tr("这台手机的配对已失效")
+        case .version: return L10n.tr("版本不兼容，请更新手机和电脑端 Orbis")
+        case .other: return L10n.tr("这台电脑的连接已停用，请联系管理员")
+        case .computerClosed, nil: break
+        }
+        return localizedOpenClawHostAdvice(detail) ?? L10n.tr("电脑端未能确认 OpenClaw 配置，请检查电脑端 Orbis 后重试")
+    }
+    private static func trustedOpenClawHostAdvice(_ detail: String?) -> String? {
+        guard let detail, LocalizationCatalog.hostExact.contains(detail),
+              detail.contains("OpenClaw") || detail == "请选择电脑上存在的绝对工作目录" else { return nil }
+        return detail
+    }
+    private static func localizedOpenClawHostAdvice(_ detail: String?, language: AppLanguage = AppLocalization.shared.language) -> String? {
+        trustedOpenClawHostAdvice(detail).map { L10n.hostText($0, language: language) }
+    }
+    /// OPENCLAW-DRAFT-DIAGNOSTIC-01: a configured, not-ready backend can be inspected without being launchable.
+    static func openClawBackendAdvice(_ backends: HostJSON) -> String? {
+        guard let row = backends.array.first(where: { $0["kind"].string == "openclaw" }), row["ready"].bool == false else { return nil }
+        let reason = row["reason"].string
+        if reason == "pairing_required" { return "OpenClaw 等待设备批准。请在 OpenClaw 的设备列表批准 Orbis Host，再重新连接 Host。" }
+        return trustedOpenClawHostAdvice(reason) ?? "所选助手尚未就绪，请在电脑端检查"
+    }
+    /// Only OpenClaw replaces folded launch details; an unknown outcome defaults to checking the original launch.
+    static func openClawInlineLaunchDetail(agent: String?, detail: String?, unconfirmed: Bool,
+                                           language: AppLanguage = AppLocalization.shared.language) -> String? {
+        guard agent == "openclaw" else { return nil }
+        return localizedOpenClawHostAdvice(detail, language: language) ?? L10n.format(
+            unconfirmed ? "请先核对上一次启动及首句结果" : "请在电脑端查看 Orbis Host 的诊断，再返回新建。", language: language)
+    }
     static func reason(_ value: String) -> String {
         switch value {
         case "agent_unsupported", "对应的 agent 后端未就绪": return L10n.tr("所选助手尚未就绪，请在电脑端检查")
@@ -867,5 +1013,36 @@ enum FeedbackText {
         }
         display = display.trimmingCharacters(in: .whitespacesAndNewlines)
         return display.isEmpty ? L10n.tr("操作未完成，请重试") : display
+    }
+}
+
+/// FILE-BROWSER-02: persists the last successfully opened downloads folder per paired Host.
+struct DownloadBrowserPathStore {
+    private static let preferenceKey = "orbis.downloadBrowserPaths.v1"
+    private let preferences: UserDefaults?
+
+    init(preferences: UserDefaults?) {
+        self.preferences = preferences
+    }
+
+    func path(hostId: String) -> String? {
+        values[hostId].flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    func remember(_ path: String, hostId: String) {
+        var next = values
+        guard next[hostId] != path else { return }
+        next[hostId] = path
+        preferences?.set(next, forKey: Self.preferenceKey)
+    }
+
+    func remove(hostId: String) {
+        var next = values
+        next.removeValue(forKey: hostId)
+        preferences?.set(next, forKey: Self.preferenceKey)
+    }
+
+    private var values: [String: String] {
+        preferences?.dictionary(forKey: Self.preferenceKey) as? [String: String] ?? [:]
     }
 }

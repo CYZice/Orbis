@@ -15,6 +15,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -27,6 +28,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URI
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -126,6 +128,9 @@ private class E2eSession(val options: E2eConnectOptions) {
     var handshake: DeviceHandshake? = null
     var channel: E2eChannel? = null
     var bootstrapReady = false
+    var importChannel: Any? = null
+    var allowsFilePreview = false
+    var allowsNativeFilePreview = false
     val pending = ArrayDeque<JsonObject>()
     val lock = Any()
     /** 入站片的重组缓冲（issue 03）。每次重握手都换一套序号空间，所以那时要 clear()。 */
@@ -142,22 +147,12 @@ class RelayClient internal constructor(
         .pingInterval(30, TimeUnit.SECONDS)
         .build(),
     private val json: Json = Json { ignoreUnknownKeys = true },
-    private val socketFactory: (Request, RelayTransportMode, RelaySocketListener) -> RelaySocketConnection = { request, mode, listener -> RelaySocket(http, request, listener, mode = mode) },
+    private val socketFactory: (Request, RelaySocketListener) -> RelaySocketConnection = { request, listener -> RelaySocket(http, request, listener) },
 ) {
+    private val consentHttp = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
     private val relayLock = Any()
-    private var candidate: RelaySocketConnection? = null
-    private var switchAttempt = 0L
     private var retirement: Job? = null
-    private var switchRelay: ((RelayTransportMode) -> Unit)? = null
-    @Volatile var desiredRelayMode = RelayTransportMode.AUTO
-        private set
-    @Volatile var relaySwitchPhase = "idle"
-        private set
-    @Volatile var relaySwitchError: String? = null
-        private set
     @Volatile private var webSocket: RelaySocketConnection? = null
-    val relayTransportKind: RelayTransportKind? get() = webSocket?.kind
-    fun setRelayTransportMode(mode: RelayTransportMode) = synchronized(relayLock) { switchRelay?.invoke(mode) }
     private fun retire(socket: RelaySocketConnection?) {
         if (socket == null) return
         socket.cancel()
@@ -254,6 +249,42 @@ class RelayClient internal constructor(
         }
     }
 
+    /** Returns null when the selected Relay predates the explicit consent endpoint. */
+    suspend fun telemetryConsent(device: DeviceCredential): Boolean? = withContext(Dispatchers.IO) {
+        requireSupportedRelay(device.relayUrl)
+        val request = Request.Builder()
+            .url("${device.relayUrl.toHttpBase().trimEnd('/')}/v1/device/telemetry-consent")
+            .header("Authorization", "Bearer ${device.credential}")
+            .get()
+            .build()
+        consentHttp.newCall(request).execute().use { response ->
+            if (response.code == 404) return@withContext null
+            if (!response.isSuccessful) throw IOException("telemetry_consent_http_${response.code}")
+            val enabled = runCatching {
+                json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject["enabled"]?.jsonPrimitive?.booleanOrNull
+            }.getOrNull() ?: throw IOException("invalid_telemetry_consent_response")
+            enabled
+        }
+    }
+
+    /** Returns null when the selected Relay does not implement this setting. */
+    suspend fun setTelemetryConsent(device: DeviceCredential, enabled: Boolean): Boolean? = withContext(Dispatchers.IO) {
+        requireSupportedRelay(device.relayUrl)
+        val body = buildJsonObject { put("enabled", enabled) }.toString().toRequestBody("application/json".toMediaType())
+        val request = Request.Builder()
+            .url("${device.relayUrl.toHttpBase().trimEnd('/')}/v1/device/telemetry-consent")
+            .header("Authorization", "Bearer ${device.credential}")
+            .put(body)
+            .build()
+        consentHttp.newCall(request).execute().use { response ->
+            if (response.code == 404) return@withContext null
+            if (!response.isSuccessful) throw IOException("telemetry_consent_http_${response.code}")
+            runCatching {
+                json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject["enabled"]?.jsonPrimitive?.booleanOrNull
+            }.getOrNull() ?: throw IOException("invalid_telemetry_consent_response")
+        }
+    }
+
     fun connect(
         device: DeviceCredential,
         /**
@@ -274,12 +305,10 @@ class RelayClient internal constructor(
         // 连接照常成功、中继照常回 device.ready，但配对帧/HS1 永远发不出去（Android 侧从
         // f822ef9 起正是如此，整整一个 E2E 层没接上）。改成必填后，漏传是编译错误。
         e2eOptions: E2eConnectOptions,
-        relayMode: RelayTransportMode = RelayTransportMode.AUTO,
     ) {
         synchronized(relayLock) {
             requireSupportedRelay(device.relayUrl)
             disconnect()
-            desiredRelayMode = relayMode
             val request = Request.Builder().url("${device.relayUrl.trimEnd('/')}/v1/device").build()
             trace(
                 "socket.connect relay=${device.relayUrl} e2e=" +
@@ -299,12 +328,10 @@ class RelayClient internal constructor(
                 synchronized(connection.lock) {
                     connection.channel = null
                     connection.handshake = null
-                    connection.bootstrapReady = false
+                    connection.bootstrapReady = false; connection.importChannel = null; connection.allowsFilePreview = false; connection.allowsNativeFilePreview = false
                 }
                 if (activePath != "lan") activePath = null
                 notifyE2eState(hasE2eChannel())
-                relaySwitchPhase = "offline"
-                if (candidate != null) return // The prepared replacement still owns recovery.
                 if (lanEndpoints.isNotEmpty() && connection.options.pskRoot != null) {
                     // LAN has an independent lifetime: even a failed initial Relay dial must not cancel it.
                     relayReconnect?.cancel()
@@ -313,7 +340,7 @@ class RelayClient internal constructor(
                         val retired = synchronized(relayLock) { retirement }
                         retired?.join()
                         synchronized(relayLock) {
-                            if (e2e === connection && webSocket == null && candidate == null) openRelay()
+                            if (e2e === connection && webSocket == null) openRelay()
                         }
                     }
                 } else {
@@ -344,7 +371,6 @@ class RelayClient internal constructor(
                             trace("socket.open_stale ignored")
                             return
                         }
-                        relaySwitchPhase = "handshaking"
                         relayAuthenticated = false
                         val authenticated = ws.send(buildJsonObject {
                             put("type", "device.authenticate")
@@ -449,70 +475,15 @@ class RelayClient internal constructor(
                         relayReconnect = reconnectScope.launch {
                             retired.join()
                             synchronized(relayLock) {
-                                if (e2e === connection && webSocket == null && candidate == null) openRelay()
+                                if (e2e === connection && webSocket == null) openRelay()
                             }
                         }
                         return@open
                     }
-                    val socket = socketFactory(request, desiredRelayMode, listener)
+                    val socket = socketFactory(request, listener)
                     webSocket = socket
-                    relaySwitchPhase = "preparing"
                     socket.start()
                 }
-            }
-            switchRelay = switch@{ mode ->
-                if (desiredRelayMode == mode && candidate != null) return@switch
-                desiredRelayMode = mode; relaySwitchError = null
-                switchAttempt += 1
-                val attempt = switchAttempt
-                candidate?.cancel(); candidate = null
-                val active = webSocket
-                val desiredKind = if (mode == RelayTransportMode.QUIC) RelayTransportKind.QUIC else RelayTransportKind.WS
-                if (active?.kind == desiredKind) {
-                    relaySwitchPhase = if (connection.bootstrapReady) "active" else "handshaking"
-                    return@switch
-                }
-                val prepared = socketFactory(request, mode, object : RelaySocketListener {
-                    override fun onOpen(connection: RelaySocketConnection) {
-                        synchronized(relayLock) {
-                            if (e2e == null || attempt != switchAttempt || candidate !== connection) { connection.cancel(); return }
-                            relayReconnect?.cancel(); relayReconnect = null
-                            val old = webSocket; webSocket = null
-                            relaySwitchPhase = "retiring"
-                            e2e?.let { state -> synchronized(state.lock) {
-                                state.channel = null; state.handshake = null; state.bootstrapReady = false
-                                state.pending.clear(); state.reassembler.clear()
-                            } }
-                            notifyE2eState(hasE2eChannel())
-                            val previous = retirement
-                            retirement = reconnectScope.launch {
-                                previous?.join()
-                                old?.cancelAndJoin()
-                                synchronized(relayLock) {
-                                    if (attempt != switchAttempt || candidate !== connection || e2e == null) return@synchronized
-                                    candidate = null; webSocket = connection
-                                    listener.onOpen(connection)
-                                }
-                            }
-                        }
-                    }
-                    override fun onMessage(connection: RelaySocketConnection, text: String) = listener.onMessage(connection, text)
-                    override fun onBinaryMessage(connection: RelaySocketConnection, bytes: ByteArray) = listener.onBinaryMessage(connection, bytes)
-                    override fun onClosed(connection: RelaySocketConnection, code: Int, reason: String) {
-                        onFailure(connection, java.io.IOException(reason))
-                    }
-                    override fun onFailure(connection: RelaySocketConnection, error: Throwable) {
-                        synchronized(relayLock) {
-                            if (webSocket === connection) { listener.onFailure(connection, error); return }
-                            if (candidate !== connection || attempt != switchAttempt) return
-                            candidate = null; connection.cancel()
-                            relaySwitchError = error.message ?: "Relay transport preparation failed"
-                            relaySwitchPhase = if (webSocket == null) "offline" else "active"
-                            if (webSocket == null) relayDown(error.message)
-                        }
-                    }
-                })
-                candidate = prepared; relaySwitchPhase = "preparing"; prepared.start()
             }
             openRelay()
 
@@ -657,7 +628,7 @@ class RelayClient internal constructor(
      * 所以 `bin` 的线上体积是 4/3，而 JSON 套 base64 是二次编码（约 1.8 倍）。
      * 返回 false（写被拒/通道未就绪）时不必重试——Host 的拉取循环会重发同一个 read。
      */
-    fun sendUploadChunk(runtimeId: String, uploadId: String, offset: Long, data: ByteArray): Boolean {
+    fun sendUploadChunk(runtimeId: String, uploadId: String, offset: Long, data: ByteArray, importChannel: Any? = null): Boolean {
         return synchronized(relayLock) {
         val state = e2e ?: return false
         val direct = lan
@@ -670,9 +641,9 @@ class RelayClient internal constructor(
             }
         // 上传分片固定走基础 `bulk` 通道（ADR-0012）。
         val channel = "bulk"
-        if (useLan) return direct!!.sendBinary(frame, channel)
+        if (useLan) return direct!!.sendBinary(frame, channel, importChannel)
         return synchronized(state.lock) {
-            if (!state.bootstrapReady) return false
+            if (!state.bootstrapReady || importChannel != null && state.importChannel !== importChannel) return false
             val e2eChannel = state.channel ?: run {
                 trace("upload.chunk_rejected offset=$offset reason=no_relay_channel")
                 return false
@@ -778,6 +749,14 @@ class RelayClient internal constructor(
             messageId?.let { put("messageId", it) }
         }, commandId)
 
+    internal fun closeSession(target: RuntimeCloseTarget, confirmed: Boolean, commandId: String): String? =
+        sendCommand(target.runtimeId, buildJsonObject {
+            put("type", "session.close")
+            put("sessionId", target.sessionId)
+            put("confirmed", confirmed)
+            target.closeGeneration?.let { put("closeGeneration", it) }
+        }, commandId)
+
     fun updatePermissions(runtimeId: String, settingId: String, value: String): String? = sendCommand(runtimeId, buildJsonObject {
         put("type", "permissions.update")
         put("settingId", settingId)
@@ -808,6 +787,7 @@ class RelayClient internal constructor(
         put("response", buildJsonObject {
             put("kind", responseKind)
             when {
+                responseKind == "cancel" -> Unit // The wire cancel variant has no value field.
                 booleanValue != null -> put("value", booleanValue)
                 stringValues != null -> put("values", buildJsonArray { stringValues.forEach { add(JsonPrimitive(it)) } })
                 else -> put("value", stringValue.orEmpty())
@@ -838,10 +818,6 @@ class RelayClient internal constructor(
 
     fun disconnect() {
         synchronized(relayLock) {
-            switchAttempt += 1
-            switchRelay = null
-            candidate?.cancel(); candidate = null
-            relaySwitchPhase = "idle"
             e2e = null
             relayReconnect?.cancel()
             relayReconnect = null
@@ -877,7 +853,7 @@ class RelayClient internal constructor(
         var sent = true
         for (piece in EnvelopePieces.fragment(envelope)) {
             val frame = V2Frame(type = "v2.frame", protocolVersion = e2e?.relayProtocolVersion ?: return false, envelope = piece)
-            sent = (webSocket?.send(E2eJson.json.encodeToString(frame), RelayLane.fromChannel(envelope.hdr.ch)) == true) && sent
+            sent = (webSocket?.send(E2eJson.json.encodeToString(frame)) == true) && sent
         }
         return sent
     }
@@ -889,7 +865,7 @@ class RelayClient internal constructor(
         synchronized(state.lock) {
             state.handshake = handshake
             state.channel = null
-            state.bootstrapReady = false
+            state.bootstrapReady = false; state.importChannel = null; state.allowsFilePreview = false; state.allowsNativeFilePreview = false
             state.hostProtocolVersion = proposedVersion
             if (!preservePending) state.pending.clear()
         }
@@ -1033,6 +1009,11 @@ class RelayClient internal constructor(
                         }.toString(), envelope.hdr.ch)
                         return
                     }
+                    if (envelope.hdr.ch == "ctl") synchronized(state.lock) {
+                        state.importChannel = if (announcesImportTarget(message)) state.importChannel ?: Any() else null
+                        state.allowsFilePreview = announcesFilePreview(message, state.options.deviceId)
+                        state.allowsNativeFilePreview = announcesFilePreview(message, state.options.deviceId, ChatFilePreview.NATIVE_FEATURE)
+                    }
                     if (!state.bootstrapReady) {
                         require(envelope.hdr.ch == "ctl") { "Host bootstrap must arrive on ctl" }
                         state.hostProtocolVersion = version
@@ -1057,7 +1038,6 @@ class RelayClient internal constructor(
     private fun activateRelay(state: E2eSession) {
         state.bootstrapReady = true
         webSocket?.setBusinessReady(true)
-        relaySwitchPhase = "active"; relaySwitchError = null
         notifyE2eState(true)
         flushPending(state)
         sendRelayPayload(state, buildJsonObject { put("type", "host.lan.request"); put("protocolVersion", PROTOCOL_VERSION) })
@@ -1138,6 +1118,55 @@ class RelayClient internal constructor(
         }
 
         }
+    }
+
+    /** A scope token is granted only by a validated ready on the path this send would use. */
+    internal fun externalImportChannel(): Any? = synchronized(relayLock) {
+        val direct = lan
+        if (activePath == "lan" && direct?.isReady == true) return direct.importChannel
+        val state = e2e ?: return null
+        synchronized(state.lock) { state.importChannel.takeIf { state.bootstrapReady } }
+    }
+
+    /** Unlike legacy commands, never queue a scoped import behind a future handshake. */
+    internal fun sendExternalImport(payload: JsonObject, channel: Any): Boolean = synchronized(relayLock) {
+        val direct = lan
+        if (activePath == "lan" && direct?.isReady == true) return direct.sendPayload(payload, channel)
+        val state = e2e ?: return false
+        if (!synchronized(state.lock) { state.bootstrapReady && state.importChannel === channel }) return false
+        sealAndSend(state, payload)
+    }
+
+    internal fun cancelExternalImport(uploadId: String, channel: Any): Boolean = sendExternalImport(buildJsonObject {
+        put("type", "file.upload.cancel")
+        put("protocolVersion", PROTOCOL_VERSION)
+        put("uploadId", uploadId)
+    }, channel)
+
+    /** Preview control belongs to this authenticated socket; never carry it into a new handshake's queue. */
+    internal fun sendFilePreviewControl(payload: JsonObject): Boolean = synchronized(relayLock) {
+        val direct = lan
+        if (activePath == "lan" && direct?.isReady == true) return direct.sendFilePreview(payload)
+        val state = e2e ?: return false
+        val native = nativeFilePreviewCommand(payload)
+        val web = webFilePreviewCommand(payload)
+        if (!synchronized(state.lock) {
+                state.bootstrapReady && when {
+                    native -> state.allowsNativeFilePreview
+                    web -> state.allowsFilePreview
+                    else -> state.allowsFilePreview || state.allowsNativeFilePreview
+                }
+            }) return false
+        sealAndSend(state, payload)
+    }
+
+    /** Launch recovery belongs to the current ready connection, never a future handshake's queue. */
+    internal fun sendReadyDeviceMessage(payload: JsonObject, admit: () -> Boolean): Boolean = synchronized(relayLock) {
+        val direct = lan
+        if (activePath == "lan" && direct?.isReady == true) return admit() && direct.sendPayload(payload)
+        val state = e2e ?: return false
+        if (!synchronized(state.lock) { state.bootstrapReady } || !admit()) return false
+        sealAndSend(state, payload)
     }
 
     fun sendDeviceMessage(payload: kotlinx.serialization.json.JsonObject): Boolean {

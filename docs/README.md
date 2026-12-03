@@ -6,6 +6,12 @@ This directory is organized by authority and maintenance horizon. The root `READ
 
 ## Current references
 
+- [ADR-0100](adr/0100-ci-release-pipeline-acceleration.md)：CI 与发版流水线加速（CI-PERF-04–10）；Host 下载增量分片并发上传、同提交检查复用、CMake 共用库与 sccache、PR 原生门禁、macOS 分层并发签名及移动端缓存改造已在独立工作树实现并通过本地验证，未部署，待线上运行与用户验收。
+- [ADR-0099](adr/0099-antigravity-cli-acp-integration.md)：Antigravity CLI 通过本机 ACP 接入 App；复用可恢复启动、交互与历史，不共享个人订阅或桌面会话。
+- [ADR-0097](adr/0097-shared-backend-session-close-alignment.md)：按 Codex Desktop 的真实附着路径定义四个共享 Agent 的退出视图和重新上线；区分手机重连、原生传输恢复、显式重开与电脑开始新工作。
+- [ADR-0095](adr/0095-codex-unified-catalog-and-launch-modes.md)：App 使用一个 Codex 会话目录，桌面／终端只作为启动方式；Host 与 iOS／Android 实现及定向自动验证已完成，真实旧版本互通、部署与用户验收待完成。
+- [ADR-0094](adr/0094-host-agent-enablement.md)：Host 保存 Agent 启用状态，桌面与配对 App 均可修改并以 Host 结果对账；定义逐来源默认、设置、生命周期、显示及升级语义。桌面、iOS、Android 和十种来源的生命周期已接入；待设备验收。
+- [ADR-0093](adr/0093-on-demand-chat-browser-preview.md)：App 聊天气泡内按需预览 HTML / SVG；选中文件走有界 `bulk` 范围下载；首版已接入，未部署，待用户验收。
 - [ADR-0086](adr/0086-kimi-code-native-web-integration.md)：通过已开启的本机原生 Web 服务接入 Kimi Code；原生探针已完成，Orbis 适配未实施。
 - [ADR-0077](adr/0077-cli-host-and-headless-validation.md)：CLI Host 产品化与无头运行调研；现有入口、逐后端缺口、Linux 有限证据及分阶段验证方案，提案未实现、未发布。
 - [ADR-0078](adr/0078-linux-desktop-host.md)：Linux 桌面 Host 适配；凭据、终端 / 浏览器、桌面集成、打包更新与验证门槛，提案未实现、未构建。
@@ -15,16 +21,14 @@ This directory is organized by authority and maintenance horizon. The root `READ
 - [ADR-0082](adr/0082-ios-chat-screen-state-and-scheduling.md)：iOS 会话页状态模型与界面调度；`@Observable` 页面模型与区域状态、会话动作面、页面阶段、视口控制器，以及阅读锚点诊断与按测量开启的调度项（IOS-CHAT-06–15）；07–11 及 13 的原生迁移已实施，自动回归与真机验收分开记录，06 的真机流式测量及用户验收待完成，未部署。
 - [ADR-0083](adr/0083-feedback-levels-and-stale-replies.md)：错误与提示分级（F0–F5，规范见[设计规范](design/orbis-design-system.md)§8）；SC91 迟到回包静默，以及 SC92–SC95 的底部短反馈、顶部横幅、连接状态、对象原位错误和菜单读取归属迁移。两端实施与定向自动验证完成，作为 r59 候选，未部署，待用户验证。
 - [ADR-0084](adr/0084-host-normalized-message-content-rendering.md)：Host 统一解析来源特有的消息内容，各 App 对已支持类型原生渲染，对暂不支持的用户可见内容就地显示安全占位符；文件引用、旧端兼容、流式解析与回归边界，尚待实现。
-
-- [QUIC 诊断复核](architecture/native-quic-peer-project-review.md)。
-
-- [原生QUIC主分支集成](../.artifacts/doc-consolidation/20261105-e76ac8711c/reports/native-quic-main-integration-20261105.md)：协议18/19版本引导修正、四承载组合、双端构建与功能回归；完整设备验收状态另列。
+- [ADR-0087](adr/0087-hermes-agent-gateway-integration.md)：Hermes Agent Gateway 接入提案与 HERMES-01–06 分票；transport、bootstrap、AgentBackend 与工具／交互／模型映射已有隔离验证；Host 与客户端入口已接通，发版源码兼容对照通过；真实 Gateway 联动、原生打包及用户验收待完成。
+- [ADR-0092](adr/0092-zcode-cli-integration.md)：ZCode 独立 CLI 接入；V4 stdio 协议、Orbis-owned session DB 与 Desktop 隔离、设备 feature gate，按 ZCODE-02–05 实现与验证。
+- [ADR-0091](adr/0091-opencode-shared-service-integration.md)：OpenCode 共享服务接入；Host 只读发现已运行服务、经官方 API 映射 Agent state、不启动或停止 OpenCode，按 OPENCODE-02–06 实现与验证。
 
 - [ADR-0062](adr/0062-claude-background-agents-and-session-activity.md)：Claude 主回合与后台子任务库存独立，双端活动展示、任务区和关闭能力；r44 / S26 / R61，已接入，设备与真实原生联动待验证。
+- [ADR-0089](adr/0089-openclaw-gateway-integration.md)：OpenClaw Gateway 的可选接入、会话路由、旧端投影与双端入口；未部署，待用户验证。
 - [ADR-0068](adr/0068-unified-subagent-inventory-and-app-hints.md)：Host 跨 Agent 子代理库存、精简显示字段与 App 统一提示；S33 / SC52，已实现，未部署，设备与用户验收待完成。
-- [ADR-0065](adr/0065-native-quic-relay-transport.md)：Host↔Relay↔手机两段原生 QUIC、独立 WS / QUIC 切换与同机 Relay 适配器；[完整公网测试报告](../.artifacts/doc-consolidation/20261105-e76ac8711c/reports/native-quic-public-performance-20261104.md)保留全部五轮结果，未证明吞吐提速，真实手机与发布门禁分别验收。
-- [QUIC 分层测试方案](../.artifacts/doc-consolidation/20261105-e76ac8711c/reports/native-quic-layered-diagnostics.md)与[诊断结果](../.artifacts/doc-consolidation/20261105-e76ac8711c/reports/native-quic-layered-results-20261104.md)：原始 TLS/QUIC 五轮、双段负载交错对照、传输 / writer / 队列证据；发现测试 socket 接收丢包及 CPU quota 条件，不把信号记为单因果结论或已修复。
-- [五流功能回归](../.artifacts/doc-consolidation/20261105-e76ac8711c/reports/native-quic-five-stream-results-20261105.md)：history > catchup > bulk、旧端兼容、四种承载组合与双端原功能对照；本阶段验证功能，既有失败与待验收门禁分别记录。
+- [ADR-0065](adr/0065-native-quic-relay-transport.md)（已废弃）：历史原生 QUIC 传输设计记录，当前已完全移除 QUIC 模式，统一使用 WebSocket。
 
 - [供应商管理与订阅配额](adr/0019-host-provider-management.md)：Host、iOS 和 Android 的配置切换与 5 小时 / 周配额查询。
 - `docs/adr/`: current architecture decisions and constraints with lasting value. Replaced or duplicate material is removed after useful constraints and references are merged into the current decision. Retired numbers are not reused; Git retains deleted history.

@@ -1,6 +1,8 @@
 import { generateKeyPairSync, verify } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { makeRequest, makeToken, runExternal } from './ios-testflight-external.mjs';
+import { fileURLToPath } from 'node:url';
+import { makeRequest, makeRequestToken, makeToken, runExternal } from './ios-testflight-external.mjs';
 
 const app = '6829381852';
 const group = 'fe9fb1a0-8fbe-4818-86af-f8897c2ac1b4';
@@ -69,6 +71,14 @@ function store(initial = {}) {
 }
 
 describe('external TestFlight release', () => {
+  it('accepts the upload-only preflight option in the CLI', () => {
+    const script = fileURLToPath(new URL('./ios-testflight-external.mjs', import.meta.url));
+    const result = spawnSync(process.execPath, [script, 'preflight', '--upload-only', '--help'], { encoding: 'utf8' });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('preflight [--upload-only]');
+    expect(result.stderr).toBe('');
+  });
+
   it('adds the exact build, enables automatic notifications, and submits once', async () => {
     const { request, writes } = store();
     expect(await runExternal(request, options)).toMatchObject({ inExternalGroup: true, reviewSubmissionAccepted: true,
@@ -104,6 +114,17 @@ describe('external TestFlight release', () => {
     expect(await runExternal(missingInfo.request, { ...preflight, uploadOnly: true })).toMatchObject({ uploadNumberFree: true, reviewMetadataChecked: false });
   });
 
+  it('does not consider a build number free when the upload listing cannot be read', async () => {
+    const { request, writes } = store({ visible: false });
+    await expect(runExternal((method, path, body) => {
+      if (new URL(path, 'https://api.appstoreconnect.apple.com').pathname === `/v1/apps/${app}/buildUploads`) {
+        throw Object.assign(new Error('buildUploads: HTTP 403'), { status: 403 });
+      }
+      return request(method, path, body);
+    }, { ...options, action: 'preflight' })).rejects.toThrow(/buildUploads: HTTP 403/);
+    expect(writes).toEqual([]);
+  });
+
   it('separates review approval from availability and only sends manual notifications with opt-in', async () => {
     const { request, writes } = store({ member: true, externalState: 'BETA_APPROVED', review: 'APPROVED' });
     expect(await runExternal(request, { ...options, action: 'status' })).toMatchObject({ reviewState: 'APPROVED', availableToExternalGroup: false });
@@ -133,4 +154,19 @@ it('signs ES256 JWTs with raw JOSE signatures and does not follow off-origin pag
   expect(verify('sha256', Buffer.from(`${header}.${payload}`), { key: publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(signature, 'base64url'))).toBe(true);
   const request = makeRequest(() => token, () => { throw new Error('Should not send off-origin.'); });
   await expect(request('GET', 'https://example.test/v1/builds')).rejects.toThrow(/Unexpected App Store Connect API URL/);
+});
+
+// Apple accepts scope entries only for GET. A PATCH with a scoped token
+// failed before the external-group and Beta submission writes ran.
+it('scopes normal reads and uses role-based auth for the exact build-upload listing and writes', () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const token = makeRequestToken('DEMO123456', 'issuer', privateKey);
+  const claims = (method, path) => JSON.parse(Buffer.from(token(method, path).split('.')[1], 'base64url').toString());
+  expect(claims('GET', buildPath).scope).toEqual([`GET ${buildPath}`]);
+  const uploadListing = `/v1/apps/${app}/buildUploads?filter%5BcfBundleVersion%5D=15`;
+  expect(claims('GET', uploadListing)).not.toHaveProperty('scope');
+  const uploadDetail = '/v1/buildUploads/id';
+  expect(claims('GET', uploadDetail).scope).toEqual([`GET ${uploadDetail}`]);
+  expect(claims('PATCH', '/v1/betaBuildLocalizations/notes-id')).not.toHaveProperty('scope');
+  expect(claims('POST', '/v1/betaAppReviewSubmissions')).not.toHaveProperty('scope');
 });

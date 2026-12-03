@@ -184,8 +184,12 @@ struct OrbisPalette {
         switch kind {
         case "codex", "codexDesktop": return Color(hex: dark ? 0x77D6C7 : 0x00655D)
         case "dsh", "dshDesktop": return Color(hex: dark ? 0xA9BBFF : 0x3550CF)
-        case kimiCodeKind: return Color(hex: dark ? 0xBDC6FF : 0x343B8E)
+        case kimiCodeKind, kimiCodeDesktopKind: return Color(hex: dark ? 0xBDC6FF : 0x343B8E)
+        case "hermes": return Color(hex: dark ? 0xF1D58A : 0x765519)
         case "claude": return Color(hex: dark ? 0xF0B48C : 0x9A4521)
+        case "openclaw": return Color(hex: dark ? 0xFF8A75 : 0xA93531)
+        case "agy": return Color(hex: dark ? 0x9BC3FF : 0x3569BC)
+        case "opencode": return Color(hex: dark ? 0xA99BFF : 0x5E4CAD)
         default: return Color(hex: dark ? 0xF0A9D3 : 0x8C3870)
         }
     }
@@ -353,9 +357,11 @@ private struct NeuSurface: ViewModifier {
     let padding: CGFloat
     let concentric: Bool
     let press: Bool?
+    var floatsOverModal = false
     func body(content: Content) -> some View {
         content.modifier(NeuDepthSurface(depth: (inset ? -1 : 1) * surfaceIntensity(intensity),
-                                        radius: radius, padding: padding, concentric: concentric))
+                                        radius: radius, padding: padding, concentric: concentric,
+                                        floatsOverModal: floatsOverModal))
             .animation(reduced || !visualActive ? nil : press.map { $0 ? InteractionMotion.glyphPress : InteractionMotion.glyphRelease } ?? InteractionMotion.selection, value: inset)
     }
 }
@@ -369,6 +375,7 @@ private struct NeuDepthSurface: AnimatableModifier {
     let radius: CGFloat
     let padding: CGFloat
     let concentric: Bool
+    let floatsOverModal: Bool
     var animatableData: CGFloat { get { depth } set { depth = newValue } }
     func body(content: Content) -> some View {
         let p = OrbisPalette(scheme)
@@ -383,14 +390,21 @@ private struct NeuDepthSurface: AnimatableModifier {
             .environment(\.orbisSurface, OrbisSurfaceContext(layer: layer, depth: (parent?.depth ?? 0) + 1,
                 innerRadius: padding > 0 ? max(r - padding, 0) : nil))
             .background {
-                Group {
-                    if inner > 0 {
-                        shape.fill(fill
-                            .shadow(.inner(color: p.shadow.opacity(p.shadeOpacity * inner), radius: 4 * inner, x: 4 * inner, y: 4 * inner))
-                            .shadow(.inner(color: p.light.opacity(p.highlightOpacity * inner), radius: 4 * inner, x: -4 * inner, y: -4 * inner)))
-                    } else { shape.fill(fill) }
-                }.shadow(color: p.shadow.opacity(p.shadeOpacity * outer), radius: 4 * outer, x: 4 * outer, y: 4 * outer)
-                    .shadow(color: p.light.opacity(p.highlightOpacity * outer), radius: 4 * outer, x: -4 * outer, y: -4 * outer)
+                if floatsOverModal {
+                    // S67: the lit edge stays inside the shape; only a cast shadow reaches the backdrop.
+                    shape.fill(fill)
+                        .overlay { if p.dark { shape.strokeBorder(p.outline.opacity(0.55), lineWidth: 1) } }
+                        .shadow(color: p.scrim.opacity((p.dark ? 0.48 : 0.24) * outer), radius: 4 * outer, x: 4 * outer, y: 4 * outer)
+                } else {
+                    Group {
+                        if inner > 0 {
+                            shape.fill(fill
+                                .shadow(.inner(color: p.shadow.opacity(p.shadeOpacity * inner), radius: 4 * inner, x: 4 * inner, y: 4 * inner))
+                                .shadow(.inner(color: p.light.opacity(p.highlightOpacity * inner), radius: 4 * inner, x: -4 * inner, y: -4 * inner)))
+                        } else { shape.fill(fill) }
+                    }.shadow(color: p.shadow.opacity(p.shadeOpacity * outer), radius: 4 * outer, x: 4 * outer, y: 4 * outer)
+                        .shadow(color: p.light.opacity(p.highlightOpacity * outer), radius: 4 * outer, x: -4 * outer, y: -4 * outer)
+                }
             }
     }
 }
@@ -401,6 +415,13 @@ extension View {
     func neuSurface(inset: Bool = false, radius: CGFloat = 20, intensity: CGFloat = 0.65,
                     padding: CGFloat = 0, concentric: Bool = true, press: Bool? = nil) -> some View {
         modifier(NeuSurface(inset: inset, radius: radius, intensity: intensity, padding: padding, concentric: concentric, press: press))
+    }
+
+    /// A new material root above a dimmed page or an already-presented sheet.
+    func orbisModalSurface(radius: CGFloat, padding: CGFloat = 0) -> some View {
+        modifier(NeuSurface(inset: false, radius: radius, intensity: 1, padding: padding,
+                            concentric: false, press: nil, floatsOverModal: true))
+            .environment(\.orbisSurface, nil)
     }
 
     /// For views layered over a surface from outside its content (overlays, panels drawn by hand).
@@ -1555,6 +1576,12 @@ final class OrbisOverlay: ObservableObject {
         menu = nil
         dialog = DialogRequest(title: title, message: message, actions: actions.isEmpty ? [OrbisDialogAction(title: L10n.tr("知道了"), role: .cancel)] : actions)
     }
+    func confirmRuntimeClose(_ plan: RuntimeClosePlan, perform: @escaping () -> Void) {
+        showDialog(plan.dialogTitle, message: plan.message, actions: [
+            OrbisDialogAction(title: L10n.tr("取消"), role: .cancel),
+            OrbisDialogAction(title: plan.actionTitle, role: plan.viewOnly ? .normal : .destructive, action: perform),
+        ])
+    }
     func dismissMenu() { menu = nil }
     func dismissMenu(owner: String) { if menu?.owner == owner { menu = nil } }
     func moveMenu(owner: String, to frame: CGRect) {
@@ -2111,7 +2138,7 @@ private struct OrbisDialogPanel: View {
         }
         .foregroundStyle(p.text)
         .frame(maxWidth: 360 - OrbisRadius.dialogPadding * 2, alignment: .leading)
-        .modifier(OrbisPanel(radius: OrbisRadius.dialog, padding: OrbisRadius.dialogPadding))
+        .orbisModalSurface(radius: OrbisRadius.dialog, padding: OrbisRadius.dialogPadding)
         .padding(.horizontal, 28)
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
@@ -2206,7 +2233,6 @@ struct AgentIconRecess: View {
 
 struct AgentEmblem: View {
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.orbisAppearance) private var visualStyle
     let kind: String?
     var size: CGFloat = 44
     var recessed = true
@@ -2218,31 +2244,18 @@ struct AgentEmblem: View {
         }.accessibilityLabel(agentTitle(kind))
     }
     private var mark: some View {
-        Image(agentAsset(kind)).renderingMode(kind == "pi" || kind == "claude" || kind == nil ? .original : .template)
+        let identity = AgentIdentity(kind: kind) ?? .pi
+        let glyphSize = size * (recessed ? 0.56 : 0.9)
+        return Image(identity.assetName(dark: scheme == .dark))
+            .renderingMode(identity.original ? .original : .template)
             .resizable().scaledToFit().foregroundStyle(OrbisPalette(scheme).agent(kind))
-            .frame(width: size * (recessed ? 0.56 : 0.9), height: size * (recessed ? 0.56 : 0.9))
-            .modifier(OrbisActionPulse())
+            .frame(width: glyphSize, height: glyphSize)
+            .frame(width: size, height: size).modifier(OrbisActionPulse())
     }
 }
 
 func agentTitle(_ kind: String?) -> String {
-    switch kind {
-    case "codex", "codexDesktop": return "Codex"
-    case "dsh", "dshDesktop": return "DeepSeek"
-    case "claude": return "Claude Code"
-    case kimiCodeKind: return "Kimi Code"
-    default: return "Pi"
-    }
-}
-
-private func agentAsset(_ kind: String?) -> String {
-    switch kind {
-    case "codex", "codexDesktop": return "AgentCodex"
-    case "dsh", "dshDesktop": return "AgentDeepSeek"
-    case "claude": return "AgentClaude"
-    case kimiCodeKind: return "AgentKimi"
-    default: return "AgentPi"
-    }
+    (AgentIdentity(kind: kind) ?? .pi).title
 }
 
 struct RuntimeStatusLabel: View {
@@ -2317,14 +2330,14 @@ struct OrbisNotice: View {
     var error = false
     var trailing: AnyView? = nil
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: trailing == nil ? .firstTextBaseline : .center, spacing: 8) {
             Image(systemName: error ? "exclamationmark.circle" : "info.circle")
                 .foregroundStyle(error ? OrbisPalette(scheme).error : OrbisPalette(scheme).secondary)
                 .orbisIconBaseline(OrbisTextSize.body)
             OrbisMotionText(text).foregroundStyle(OrbisPalette(scheme).text).frame(maxWidth: .infinity, alignment: .leading)
-            if let trailing { trailing }
+            if let trailing { trailing.fixedSize(horizontal: true, vertical: false) }
         }.font(.orbisBody()).frame(minHeight: 16)
-            .neuSurface(radius: OrbisRadius.control, intensity: 1, padding: 16)
+            .neuSurface(radius: OrbisRadius.control, intensity: 1, padding: trailing == nil ? 16 : 12)
     }
 }
 

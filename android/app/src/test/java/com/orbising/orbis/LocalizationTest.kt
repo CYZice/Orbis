@@ -37,7 +37,8 @@ class LocalizationTest {
     @Test fun principalSurfacesHaveEnglishCopy() {
         mapOf("设置" to "Settings", "语言" to "Language", "跟随系统" to "Follow system",
             "发送消息" to "Send message", "历史与分支" to "History and branches",
-            "连接你的电脑" to "Connect your computer", "下载" to "Downloads").forEach { (key, expected) ->
+            "连接你的电脑" to "Connect your computer", "下载" to "Downloads",
+            "隐私" to "Privacy", "设备使用统计" to "Device usage sharing").forEach { (key, expected) ->
             assertEquals(expected, L10n.format(key, language = AppLanguage.English))
             assertEquals(key, L10n.format(key, language = AppLanguage.Chinese))
         }
@@ -57,6 +58,15 @@ class LocalizationTest {
         assertEquals("0 files changed", L10n.format("{0} 个文件已更改", listOf("0"), AppLanguage.English))
         assertEquals("2 files changed", L10n.format("{0} 个文件已更改", listOf("2"), AppLanguage.English))
         assertEquals("1 个文件已更改", L10n.format("{0} 个文件已更改", listOf("1"), AppLanguage.Chinese))
+    }
+
+    @Test fun claudeApprovalChoicesDistinguishOneCallFromFutureEdits() {
+        // CLAUDE-PERMISSION-01: the two allow choices must stay distinct in either language.
+        val acceptEdits = "允许并自动接受本会话的后续编辑"
+        assertEquals("Allow once", L10n.hostText("允许一次", AppLanguage.English))
+        assertEquals("Allow and accept future edits in this session", L10n.hostText(acceptEdits, AppLanguage.English))
+        assertEquals(acceptEdits, L10n.hostText(acceptEdits, AppLanguage.Chinese))
+        assertEquals("Deny", L10n.hostText("拒绝", AppLanguage.English))
     }
 
     @Test fun hostUiCopyPreservesUnknownTextAndOpaqueValues() {

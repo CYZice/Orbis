@@ -5,6 +5,12 @@ protocol SecureStorage {
     func deviceIdentity() throws -> DeviceIdentity
     func savePairings(_ pairings: [HostPairing]) throws
     func pairings() -> [HostPairing]
+    /// Nil means the inventory could not be read, not that all Hosts were removed.
+    func confirmedPairings() -> [HostPairing]?
+}
+
+extension SecureStorage {
+    func confirmedPairings() -> [HostPairing]? { pairings() }
 }
 
 final class SecureStore: SecureStorage {
@@ -39,9 +45,12 @@ final class SecureStore: SecureStorage {
         try save(data, service: defaultsKey)
     }
 
-    func pairings() -> [HostPairing] {
-        guard let data = try? read(service: defaultsKey), let value = try? JSONDecoder().decode([HostPairing].self, from: data) else { return [] }
-        return value
+    func pairings() -> [HostPairing] { confirmedPairings() ?? [] }
+    func confirmedPairings() -> [HostPairing]? {
+        do {
+            guard let data = try read(service: defaultsKey) else { return [] }
+            return try JSONDecoder().decode([HostPairing].self, from: data)
+        } catch { return nil }
     }
 
     func pendingPushRemovals() throws -> [PushRegistrationTarget] {
@@ -58,8 +67,34 @@ final class SecureStore: SecureStorage {
         return try JSONDecoder().decode([LiveActivityRegistrationTarget].self, from: data)
     }
 
+    /// A background ActivityKit launch must not treat a locked or unreadable
+    /// Keychain as a confirmed empty pairing inventory.
+    func liveActivityPairings() throws -> [HostPairing] {
+        guard let data = try read(service: defaultsKey) else { return [] }
+        return try JSONDecoder().decode([HostPairing].self, from: data)
+    }
+
     func saveLiveActivityRegistrations(_ targets: [LiveActivityRegistrationTarget]) throws {
         try save(JSONEncoder().encode(targets), service: "orbis.liveActivityRegistrations")
+    }
+
+    func voiceCleanupAPIConfig() throws -> VoiceCleanupAPIConfig? {
+        guard let data = try read(service: "orbis.voiceCleanupAPI.v1") else { return nil }
+        return try JSONDecoder().decode(VoiceCleanupAPIConfig.self, from: data)
+    }
+
+    func saveVoiceCleanupAPIConfig(_ config: VoiceCleanupAPIConfig?) throws {
+        let name = "orbis.voiceCleanupAPI.v1"
+        if let config {
+            try save(JSONEncoder().encode(config), service: name)
+        } else {
+            let service = namespace + name
+            let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: service]
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw PairingError.relay(L10n.tr("无法保存安全凭据，请解锁设备后重试。"))
+            }
+        }
     }
 
     private func save(_ data: Data, service: String) throws {

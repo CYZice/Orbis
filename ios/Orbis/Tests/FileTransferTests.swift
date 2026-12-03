@@ -34,6 +34,7 @@ struct FileTransferTests {
         await store.waitForPendingIO()
         #expect(store.tasks.first?.sessionId == nil)
         let task = try #require(store.tasks.first)
+        #expect(store.completedLocalDownload(task.id) == nil)
         #expect(sent.first?["runtimeId"] as? String == "host")
         #expect((sent.first?["command"] as? [String: Any])?["mode"] == nil)
         store.consume(["type": "artifact.started", "commandId": try #require(task.commandId), "transferId": "transfer-1",
@@ -58,6 +59,11 @@ struct FileTransferTests {
         let final = try #require(store.tasks.first?.localPath)
         #expect(try Data(contentsOf: URL(fileURLWithPath: final)) == body)
         #expect(sent.last?["type"] as? String == "artifact.done")
+        // SC123: the completed-file reader is local, even after losing the Host connection.
+        store.setConnection(host(), connected: false)
+        let beforeOpen = sent.count
+        #expect(store.completedLocalDownload(task.id)?.localPath == final)
+        #expect(sent.count == beforeOpen)
     }
 
     @Test func persistedDownloadResumesAndRejectsChangedSource() async throws {
@@ -363,6 +369,57 @@ struct FileTransferTests {
         transfers.consume(failure); transfers.consume(failure)
         await transfers.waitForPendingIO()
         #expect(failures == [task.id])
+    }
+
+    @Test func uploadCleansTemporarySourceDirectoriesAfterPreparation() async throws {
+        let path = root(), tempSource = root()
+        defer { try? FileManager.default.removeItem(at: path); try? FileManager.default.removeItem(at: tempSource) }
+        try FileManager.default.createDirectory(at: tempSource, withIntermediateDirectories: true)
+        let photo = tempSource.appendingPathComponent("photo.jpg")
+        try Data("photo-bytes".utf8).write(to: photo)
+        let store = FileTransfers(root: path)
+        store.send = { _ in true }; store.sendBinary = { _ in true }; store.setConnection(host(), connected: true)
+        await store.waitForPendingIO()
+        let runtime = RuntimeSummary(runtimeId: "agent", name: "Agent", cwd: "D:\\repo", status: "idle", sessionId: "s")
+        #expect(store.upload(urls: [photo], runtime: runtime, temporarySourceDirectories: [tempSource]))
+        await store.waitForPendingIO()
+        #expect(store.tasks.first?.name == "photo.jpg")
+        #expect(!FileManager.default.fileExists(atPath: tempSource.path))
+    }
+
+    @Test func downloadAndUploadPreparationErrorsStayScopedToTheirOwners() async throws {
+        let path = root()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let store = FileTransfers(root: path)
+        store.send = { _ in true }; store.setConnection(host(), connected: false)
+        await store.waitForPendingIO()
+        // Disconnected download error stays on DownloadsView (transfers.error), not in chat uploadErrors.
+        #expect(!store.download(path: "/repo/a.txt"))
+        #expect(store.error != nil)
+        #expect(store.uploadErrors.isEmpty)
+
+        store.setConnection(host(), connected: true)
+        await store.waitForPendingIO()
+        // Starting a valid download clears previous download error.
+        #expect(store.download(path: "/repo/a.txt"))
+        await store.waitForPendingIO()
+        #expect(store.error == nil)
+
+        // Upload preparation failure stays strictly scoped to the initiating runtime.
+        let runtimeA = RuntimeSummary(runtimeId: "r-a", name: "A", cwd: "/repo", status: "idle", sessionId: "s-a")
+        let missingFile = path.appendingPathComponent("does-not-exist.bin")
+        #expect(store.upload(urls: [missingFile], runtime: runtimeA))
+        await store.waitForPendingIO()
+        #expect(store.error == nil)
+        let nextSession = RuntimeSummary(runtimeId: "r-a", name: "A", cwd: "/repo", status: "idle", sessionId: "replacement")
+        let otherRuntime = RuntimeSummary(runtimeId: "r-b", name: "B", cwd: "/repo", status: "idle", sessionId: "s-a")
+        #expect(store.uploadError(for: runtimeA) != nil)
+        #expect(store.uploadError(for: nextSession) == nil)
+        #expect(store.uploadError(for: otherRuntime) == nil)
+        store.clearUploadError(for: nextSession)
+        #expect(store.uploadError(for: runtimeA) != nil)
+        store.clearUploadError(for: runtimeA)
+        #expect(store.uploadError(for: runtimeA) == nil)
     }
 
 }

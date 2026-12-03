@@ -23,6 +23,7 @@ struct ChatTranscriptMount: Equatable {
     let sendFlight: MessageSendFlight
     let acceptedSends: PassthroughSubject<Set<String>, Never>
     let onBack: () -> Void
+    let onReturnToNewSession: () -> Void
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.model === rhs.model && lhs.actions == rhs.actions && lhs.mountToken == rhs.mountToken &&
@@ -38,10 +39,10 @@ private struct ChatTranscriptRegion: View {
 
     init(model: ChatScreenModel, actions: ChatSessionActions, mountToken: UUID,
          setComposerFocused: @escaping (Bool) -> Void, sendFlight: MessageSendFlight,
-         acceptedSends: PassthroughSubject<Set<String>, Never>, onBack: @escaping () -> Void) {
+         acceptedSends: PassthroughSubject<Set<String>, Never>, onBack: @escaping () -> Void, onReturnToNewSession: @escaping () -> Void) {
         let mount = ChatTranscriptMount(model: model, actions: actions, mountToken: mountToken,
             setComposerFocused: setComposerFocused, sendFlight: sendFlight,
-            acceptedSends: acceptedSends, onBack: onBack)
+            acceptedSends: acceptedSends, onBack: onBack, onReturnToNewSession: onReturnToNewSession)
         proposedMount = mount
         _content = State(initialValue: ChatTranscriptView(mount: mount).equatable())
     }
@@ -68,6 +69,7 @@ struct ChatView: View {
     let onBack: () -> Void
     let onHistory: () -> Void
     let onDownloads: () -> Void
+    let onReturnToNewSession: () -> Void
     @State private var sendFlight = MessageSendFlight()
     @State private var downloadFlight = DownloadFlight()
     @State private var acceptedSends = PassthroughSubject<Set<String>, Never>()
@@ -76,11 +78,12 @@ struct ChatView: View {
     @State private var composerFocus = ChatComposerFocus()
     private var accent: Color { OrbisPalette(scheme).agent(model.shell.kind) }
 
-    init?(model: ChatScreenModel, onBack: @escaping () -> Void, onHistory: @escaping () -> Void, onDownloads: @escaping () -> Void) {
+    init?(model: ChatScreenModel, onBack: @escaping () -> Void, onHistory: @escaping () -> Void,
+          onDownloads: @escaping () -> Void, onReturnToNewSession: @escaping () -> Void) {
         let actions = model.actions
         guard let runtime = actions.runtime else { return nil }
         self.model = model; self.actions = actions; fallbackRuntime = runtime
-        self.onBack = onBack; self.onHistory = onHistory; self.onDownloads = onDownloads
+        self.onBack = onBack; self.onHistory = onHistory; self.onDownloads = onDownloads; self.onReturnToNewSession = onReturnToNewSession
     }
     var body: some View {
         let _ = ChatSchedulingTrace.regionBody(.page)
@@ -91,31 +94,33 @@ struct ChatView: View {
         GeometryReader { geometry in
             let division = readingDivision(geometry)
             let reading = foldReading && division != nil
-            let controlsVisible = reading && !composerFocus.focused && geometry.size.height - (division?.maxY ?? 0) >= 300
+            let editing = reading && composerFocus.focused
+            let headerVisible = !editing
+            let surfaceVisible = reading && !editing
             let pageLayout = reading
-                ? AnyLayout(ChatPageLayout(division: division, editing: !controlsVisible))
+                ? AnyLayout(ChatPageLayout(division: division, editing: editing))
                 : AnyLayout(VStackLayout(spacing: 0))
             pageLayout {
                 ChatHeaderView(model: model, actions: actions, fallbackRuntime: fallbackRuntime,
                                composerFocus: composerFocus, downloadFlight: downloadFlight,
                                onBack: onBack, onHistory: onHistory, onDownloads: onDownloads).equatable()
-                    .opacity(reading && !controlsVisible ? 0 : 1)
-                    .allowsHitTesting(!reading || controlsVisible)
-                    .accessibilityHidden(reading && !controlsVisible)
+                    .opacity(headerVisible ? 1 : 0)
+                    .allowsHitTesting(headerVisible)
+                    .accessibilityHidden(!headerVisible)
                 ChatTranscriptRegion(model: model, actions: actions, mountToken: mountToken,
                                      setComposerFocused: { composerFocus.focused = $0 }, sendFlight: sendFlight,
-                                     acceptedSends: acceptedSends, onBack: onBack).id(mountToken)
+                                     acceptedSends: acceptedSends, onBack: onBack, onReturnToNewSession: onReturnToNewSession).id(mountToken)
                 ChatComposerView(model: model, actions: actions, fallbackRuntime: fallbackRuntime,
                                  composerFocus: composerFocus, sendFlight: sendFlight, onHistory: onHistory,
                                  onAcceptedSend: { acceptedSends.send($0) }).equatable()
-                    .anchorPreference(key: FeedbackComposerAnchorKey.self, value: .bounds) { $0 }
+                    .anchorPreference(key: FeedbackBottomAnchorKey.self, value: .bounds) { [.init(scope: .chat, bounds: $0)] }
                 FoldReadingSurface(model: model, actions: actions, mountToken: mountToken,
-                                    enabled: controlsVisible && visualActive && scenePhase == .active,
+                                    enabled: surfaceVisible && visualActive && scenePhase == .active,
                                     viewportHeight: max(1, (division?.minY ?? 0) - 12))
                     .frame(height: reading ? nil : 0)
-                    .opacity(controlsVisible ? 1 : 0)
-                    .allowsHitTesting(controlsVisible)
-                    .accessibilityHidden(!controlsVisible)
+                    .opacity(surfaceVisible ? 1 : 0)
+                    .allowsHitTesting(surfaceVisible)
+                    .accessibilityHidden(!surfaceVisible)
             }
             .clipped()
         }.frame(maxWidth: 720).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -126,7 +131,12 @@ struct ChatView: View {
             .onChange(of: visualActive, initial: true) { _, active in
                 model.visibilityChanged(target: target, token: mountToken, visible: active, foreground: scenePhase == .active)
             }
+            .onChange(of: pageActivity.isTop) { _, isTop in
+                let preview = actions.connection.transfers.browserPreview
+                if !isTop, preview.current?.fullScreen != true { preview.closeSession(target.identity) }
+            }
             .onChange(of: scenePhase) { _, phase in
+                if phase != .active { actions.connection.transfers.browserPreview.closeSession(target.identity) }
                 model.visibilityChanged(target: target, token: mountToken, visible: visualActive, foreground: phase == .active)
             }
             .modifier(ChatTurnReviewRegion(model: model, actions: actions))
@@ -137,6 +147,8 @@ struct ChatView: View {
                 visualActive: visualActive, sendFlight: sendFlight))
             .onAppear { model.mount(target: target, token: mountToken, visible: visualActive, foreground: scenePhase == .active) }
             .onDisappear {
+                // A delayed disappearance belongs to this page, not the new session.
+                actions.connection.transfers.browserPreview.closeSession(target.identity)
                 releaseInterest()
                 model.unmount(target: target, token: mountToken)
             }

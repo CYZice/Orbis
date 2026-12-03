@@ -42,6 +42,70 @@ indirect enum HostJSON: Codable, Equatable {
     }
 }
 
+// Public Host backends projection. A missing row means the Host has not advertised OpenCode.
+struct OpenCodeAvailability: Equatable {
+    let ready: Bool
+    let reason: String?
+    let launchable: Bool
+    var canStart: Bool { ready || launchable }
+
+    init?(backends: HostJSON) {
+        guard let row = backends.array.first(where: { $0["kind"].string == "opencode" }),
+              let ready = row["ready"].bool else { return nil }
+        self.ready = ready
+        reason = row["reason"].string
+        launchable = row["launchable"].bool == true
+    }
+
+    var message: String? {
+        guard !canStart else { return nil }
+        switch reason {
+        case "service_not_found": return L10n.tr("OpenCode 共享服务未运行。请在电脑上启动 OpenCode。")
+        case "unsupported_version": return L10n.tr("OpenCode 版本不兼容。请在电脑上使用 Host 支持的版本。")
+        case "invalid_endpoint": return L10n.tr("OpenCode 服务注册地址无效。请检查电脑上的 OpenCode 服务配置。")
+        case "connection_failed": return L10n.tr("Host 无法连接 OpenCode 共享服务。请检查电脑上的服务状态和认证配置。")
+        case "event_stream_unavailable": return L10n.tr("OpenCode 实时连接未就绪。请稍后再试。")
+        default: return L10n.tr("OpenCode 当前不可用。请检查电脑上的服务状态。")
+        }
+    }
+
+    /// Surface OpenCode's unavailable reason only when OpenCode itself is selected in the draft card.
+    static func draftNotice(selectedAgent: String, availability: OpenCodeAvailability?) -> String? {
+        selectedAgent == "opencode" ? availability?.message : nil
+    }
+}
+
+struct DraftAgentReconciliation: Equatable {
+    let agent: String
+    let allowUnavailableOpenCode: Bool
+    let shouldPersist: Bool
+}
+
+func reconcileDraftAgent(
+    current: String,
+    allowed: [String],
+    choices: [String],
+    showsOpenCode: Bool,
+    allowUnavailableOpenCode: Bool,
+    preferLaunchable: Bool,
+    familyOf: (String) -> String
+) -> DraftAgentReconciliation {
+    if allowed.contains(current) {
+        return DraftAgentReconciliation(agent: current, allowUnavailableOpenCode: current == "opencode", shouldPersist: true)
+    }
+    if !preferLaunchable && allowUnavailableOpenCode && current == "opencode" && showsOpenCode {
+        return DraftAgentReconciliation(agent: current, allowUnavailableOpenCode: true, shouldPersist: false)
+    }
+    if let first = allowed.first {
+        return DraftAgentReconciliation(agent: first, allowUnavailableOpenCode: false, shouldPersist: true)
+    }
+    let family = familyOf(current)
+    if !choices.contains(family), let first = choices.first {
+        return DraftAgentReconciliation(agent: first, allowUnavailableOpenCode: first == "opencode" && showsOpenCode, shouldPersist: false)
+    }
+    return DraftAgentReconciliation(agent: current, allowUnavailableOpenCode: current == "opencode" && showsOpenCode, shouldPersist: false)
+}
+
 struct HostDomain: Decodable, Equatable {
     let domain: String
     let modelEpoch: String
@@ -157,13 +221,49 @@ struct SubscriptionQuota: Decodable {
         let resetsAt: Int64?
         var id: String { name }
         var title: String { name == "five_hour" ? L10n.tr("5 小时配额") : L10n.tr("周配额") }
+        var valid: Bool {
+            ["five_hour", "seven_day"].contains(name) &&
+            (remainingPercent.map { $0.isFinite && (0...100).contains($0) } ?? true) &&
+            (resetsAt.map { $0 >= 0 } ?? true)
+        }
+    }
+    struct Pool: Decodable, Identifiable {
+        let id: String
+        let label: String
+        let windows: [Window]
+        var valid: Bool {
+            !id.isEmpty && id.count <= 256 && !label.isEmpty && label.count <= 128 && windows.count == 2 &&
+            Set(windows.map(\.name)) == ["five_hour", "seven_day"] && windows.allSatisfy(\.valid)
+        }
     }
     let checkedAt: Int64
     let windows: [Window]
+    let pools: [Pool]?
     var valid: Bool {
         checkedAt >= 0 && windows.count == 2 && Set(windows.map(\.name)) == ["five_hour", "seven_day"] &&
-        windows.allSatisfy { ($0.remainingPercent.map { $0.isFinite && (0...100).contains($0) } ?? true) && ($0.resetsAt.map { $0 >= 0 } ?? true) }
+        windows.allSatisfy(\.valid) && (pools.map { $0.count <= 32 && Set($0.map(\.id)).count == $0.count && $0.allSatisfy(\.valid) } ?? true)
     }
+}
+
+func subscriptionQuotaResetCountdown(resetsAt: Int64, now: Date) -> String {
+    let remainingSeconds = max(0, Double(resetsAt) / 1_000 - now.timeIntervalSince1970)
+    guard remainingSeconds > 0 else { return L10n.tr("即将重置") }
+
+    let totalMinutes = Int64(ceil(remainingSeconds / 60))
+    let days = totalMinutes / (24 * 60)
+    let hours = totalMinutes % (24 * 60) / 60
+    let minutes = totalMinutes % 60
+    let duration: String
+    if days > 0 {
+        duration = [L10n.tr("{0}天", days), hours > 0 ? L10n.tr("{0}小时", hours) : nil]
+            .compactMap { $0 }.joined(separator: " ")
+    } else if hours > 0 {
+        duration = [L10n.tr("{0}小时", hours), minutes > 0 ? L10n.tr("{0}分钟", minutes) : nil]
+            .compactMap { $0 }.joined(separator: " ")
+    } else {
+        duration = L10n.tr("{0}分钟", max(1, totalMinutes))
+    }
+    return L10n.tr("重置倒计时 {0}", duration)
 }
 
 struct ProviderQuotaSnapshot {
@@ -226,7 +326,7 @@ final class HostState: ObservableObject {
     @Published private(set) var diagnosticsError: String?
     var send: (([String: Any]) -> Bool)?
     var didChangeProviders: (() -> Void)?
-    var didProject: (([String: HostDomain]) -> Void)?
+    var didProject: (([String: HostDomain], Set<String>) -> Void)?
     var didChangeCatalog: (([SessionSummary], Set<String>) async -> Void)?
     @Published private(set) var catalogRange: HostCatalogRange?
     private var catalogRequest: HostCatalogRequest?
@@ -253,6 +353,14 @@ final class HostState: ObservableObject {
         queryReads.setView(catalogVisible ? query : nil)
     }
     func negotiateCatalogReadFormat() { queryReads.connect() }
+
+    /// The same source version can have a different feature projection on a new handshake.
+    func invalidateBackendProjection() {
+        cancelRequests()
+        for name in ["catalog", "backends", "providers", "management", "operations"] { domains[name] = nil; missing[name] = nil }
+        catalogRange = nil; catalogQuery = nil; catalogQueryRows = []
+        queryReads.disconnect(resetProjection: true)
+    }
 
     func setCatalogVisible(_ visible: Bool) {
         if visible && !catalogVisible { catalogRecovered = false }
@@ -293,7 +401,7 @@ final class HostState: ObservableObject {
         let key = pairing.map(FileTransfers.pairingKey)
         let changedHost = hostKey != key
         guard changedHost || self.connected != connected else { return }
-        cancelRequests()
+        cancelRequests(retainQuota: !changedHost)
         queryReads.disconnect()
         self.connected = connected
         hostKey = key; hostId = pairing?.hostId
@@ -382,8 +490,7 @@ final class HostState: ObservableObject {
     }
 
     func loadProviders(_ kind: String) {
-        guard ["pi", "codex", "dsh", "claude"].contains(kind), !changingProvider else { return }
-        clearQuota()
+        guard ["pi", "codex", "dsh", "claude", "agy"].contains(kind), !changingProvider else { return }
         providerKind = kind; providerError = nil; providerNotice = nil
         refresh(["providers"])
     }
@@ -443,8 +550,15 @@ final class HostState: ObservableObject {
         return enabled.isEmpty ? L10n.tr("未启用供应商") : enabled.map(\.name).joined(separator: L10n.tr("、"))
     }
     func subscriptionQuota(for kind: String) -> ProviderQuotaSnapshot? {
-        guard let snapshot = subscriptionQuotas[kind], currentProvider(for: kind)?.id == snapshot.providerId else { return nil }
+        currentProvider(for: kind).flatMap { subscriptionQuota(for: $0) }
+    }
+    func subscriptionQuota(for provider: AgentProvider) -> ProviderQuotaSnapshot? {
+        guard provider.enabled, provider.subscriptionSupported,
+              let snapshot = subscriptionQuotas[provider.kind], snapshot.providerId == provider.id else { return nil }
         return snapshot
+    }
+    func isQueryingQuota(for provider: AgentProvider) -> Bool {
+        quotaRequest?.kind == provider.kind && quotaRequest?.providerId == provider.id
     }
     var currentProviders: [String: String] {
         guard let domain = domains["providers"], domain.availability == "ready", missing["providers"] == nil else { return [:] }
@@ -465,7 +579,7 @@ final class HostState: ObservableObject {
     func querySubscription(_ provider: AgentProvider, expectedHostKey: String) {
         guard hostKey == expectedHostKey, canChangeProvider(for: provider.kind), providers(for: provider.kind).contains(provider), provider.enabled,
               provider.subscriptionSupported else { return }
-        quota = subscriptionQuota(for: provider.kind)?.quota
+        quota = subscriptionQuota(for: provider)?.quota
         quotaError = nil
         subscriptionQuotas[provider.kind] = ProviderQuotaSnapshot(providerId: provider.id, quota: quota, error: nil)
         let id = UUID().uuidString
@@ -482,6 +596,15 @@ final class HostState: ObservableObject {
         }
     }
 
+    // An authenticated protocol rejection is as final as a provider.subscription.result failure.
+    @discardableResult
+    func rejectQuotaRequest(_ requestId: String?, detail: String?) -> Bool {
+        guard connected, let request = quotaRequest, request.id == requestId, request.hostKey == hostKey else { return false }
+        let reason = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        finishQuota(error: FeedbackText.reason(reason.flatMap { $0.isEmpty ? nil : $0 } ?? L10n.tr("配额查询失败，请重试")))
+        return true
+    }
+
     private func finishQuota(error: String? = nil) {
         if let request = quotaRequest {
             subscriptionQuotas[request.kind] = ProviderQuotaSnapshot(providerId: request.providerId, quota: quota, error: error)
@@ -493,6 +616,16 @@ final class HostState: ObservableObject {
             quotaRequest = nil; finishQuota(); quota = nil; quotaProviderId = nil; quotaKind = nil
         }
         if let kind { subscriptionQuotas.removeValue(forKey: kind) } else { subscriptionQuotas = [:] }
+    }
+
+    private func reconcileQuotaProviders() {
+        // Missing or incomplete catalog data is not proof that a configuration was removed.
+        for (kind, snapshot) in subscriptionQuotas {
+            guard providerCatalogProblem(for: kind) == nil else { continue }
+            if !providers(for: kind).contains(where: { $0.id == snapshot.providerId && $0.enabled && $0.subscriptionSupported }) {
+                clearQuota(for: kind)
+            }
+        }
     }
 
     func removeProviders(_ selected: [AgentProvider], expectedHostKey: String) {
@@ -561,8 +694,10 @@ final class HostState: ObservableObject {
             guard let request = quotaRequest, request.id == message["requestId"] as? String,
                   request.kind == message["kind"] as? String, request.providerId == message["id"] as? String,
                   request.hostKey == hostKey,
-                  providers(for: request.kind).contains(where: { $0.id == request.providerId && $0.enabled && $0.subscriptionSupported }) else { return true }
-            if let error = message["error"] as? String { finishQuota(error: error); return true }
+                  subscriptionQuotas[request.kind]?.providerId == request.providerId else { return true }
+            if let error = message["error"] as? String, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                finishQuota(error: FeedbackText.reason(error)); return true
+            }
             guard let raw = message["quota"] as? [String: Any], let result: SubscriptionQuota = decode(raw), result.valid else {
                 finishQuota(error: L10n.tr("配额数据格式无法识别，请升级 Host 后重试")); return true
             }
@@ -603,6 +738,7 @@ final class HostState: ObservableObject {
             diagnosticPage = page; finishDiagnostics(); return true
         case "protocol.error":
             let id = message["requestId"] as? String
+            if rejectQuotaRequest(id, detail: message["message"] as? String) { return true }
             let error = message["message"] as? String ?? L10n.tr("电脑端无法完成读取")
             if let id, id == diagnosticRequest { finishDiagnostics(error: error); return true }
             if let id, id == providerRequest?.id {
@@ -665,7 +801,8 @@ final class HostState: ObservableObject {
         for (name, reason) in prepared.absent { missing[name] = reason }
         pendingDomains.subtract(prepared.resolved)
         truncated = prepared.truncated; modelError = nil
-        didProject?(prepared.accepted)
+        if prepared.accepted["providers"] != nil { reconcileQuotaProviders() }
+        didProject?(prepared.accepted, Set(prepared.absent.keys))
         if let catalog = prepared.accepted["catalog"] { await beginCatalog(catalog, prepared: prepared.catalog) }
         if prepared.accepted["catalog"] != nil { directoryReconcile.confirmed(Date()) }
         if pendingDomains.isEmpty { modelTimeout?.cancel() }
@@ -677,9 +814,11 @@ final class HostState: ObservableObject {
     private func finishDiagnostics(error: String? = nil) {
         diagnosticTimeout?.cancel(); diagnosticRequest = nil; diagnosticsLoading = false; diagnosticsError = error
     }
-    private func cancelRequests() {
+    private func cancelRequests(retainQuota: Bool = false) {
         modelRevision &+= 1
-        clearQuota()
+        if retainQuota {
+            if quotaRequest != nil { finishQuota(error: L10n.tr("连接已断开，请重新查询配额")) }
+        } else { clearQuota() }
         modelTimeout?.cancel(); providerTimeout?.cancel(); diagnosticTimeout?.cancel(); catalogTimeout?.cancel()
         catalogRequest = nil
         if changingProvider { stopProviderChange(L10n.tr("连接已断开，请刷新以确认操作结果")) }

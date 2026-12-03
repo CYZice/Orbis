@@ -5,7 +5,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
-import { readLaunchdEnvironment, writeLaunchdEnvironment } from "./codex-desktop-macos.js";
+import { isRegisteredWindowsDesktopCli } from "./codex-desktop-cli.js";
+import { clearLaunchdEnvironment, readLaunchdEnvironment, writeLaunchdEnvironment } from "./codex-desktop-macos.js";
 
 const execFileAsync = promisify(execFile);
 function orbisBin(): string { return join(process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"), "Orbis", "bin"); }
@@ -203,7 +204,7 @@ async function readRegistryPath(key: string): Promise<string[]> {
 function splitPath(value: string): string[] { return value.split(";").map(entry => entry.trim()).filter(Boolean); }
 
 /**
- * 「用户自己打开 Codex 桌面版」的接入入口。
+ * 「用户自己打开 Codex Desktop」的接入入口。
  *
  * 桌面版在 Windows 上永远用 stdio 起它自己的 app-server，而它认一个 CLI 覆盖环境变量
  * `CODEX_CLI_PATH`（asar 里的 `gc()`）。把它指到包装器，用户从开始菜单直接打开桌面版也
@@ -228,85 +229,159 @@ export function looksLikeOrbisWrapperEntry(value: string): boolean {
  */
 export function codexDesktopEntryDecision(current: string | undefined, launcher: string, platform: NodeJS.Platform = process.platform): { state: "enabled" | "foreign"; write?: string; detail: string } {
   const value = current?.trim() ?? "";
-  const ready = platform === "darwin" ? "从程序坞或启动台直接打开 Codex 桌面版即可接入" : "从开始菜单直接打开 Codex 桌面版即可接入";
+  const ready = platform === "darwin" ? "从程序坞或启动台直接打开 Codex Desktop 即可接入" : "从开始菜单直接打开 Codex Desktop 即可接入";
   if (value.length === 0) return { state: "enabled", write: launcher, detail: ready };
   if (samePath(value, launcher)) return { state: "enabled", detail: ready };
   if (looksLikeOrbisWrapperEntry(value)) return { state: "enabled", write: launcher, detail: "包装器位置已更新，已重新指向" };
-  return { state: "foreign", detail: `${CODEX_DESKTOP_ENTRY_NAME} 已被其他程序占用（${value}），未改动；桌面版需由 Orbis 打开才能接入` };
+  return { state: "foreign", detail: `${CODEX_DESKTOP_ENTRY_NAME} 已被其他程序占用（${value}），未改动` };
 }
 
-async function readUserEnvironmentValue(name: string): Promise<string | undefined> {
-  const { stdout } = await execFileAsync("reg.exe", ["query", "HKCU\\Environment", "/v", name], { windowsHide: true }).catch(() => ({ stdout: "" }));
-  const match = stdout.match(new RegExp(`^\\s*${name}\\s+REG_\\w+\\s+(.*)$`, "imu"));
-  return match ? expandVariables(match[1]!.trim()) : undefined;
+type WindowsEntry = { raw: string; kind: "String" | "ExpandString"; value: string };
+type WindowsEntryRequest = { action: "read" }
+  | { action: "register"; expected: WindowsEntry | null; launcher: string; preserveOriginal: boolean }
+  | { action: "suspend"; expected: WindowsEntry };
+
+// Keep the displaced value out of the environment. Preserve its registry type as well as its text.
+const WINDOWS_ENTRY_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+$request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($requestJson)) | ConvertFrom-Json
+$registry = [Microsoft.Win32.Registry]::CurrentUser
+$name = '${CODEX_DESKTOP_ENTRY_NAME}'
+$environment = $registry.OpenSubKey('Environment', ($request.action -ne 'read'))
+function Read-CliEntry($key) {
+    if ($null -eq $key) { return $null }
+    $raw = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($null -eq $raw) {
+        if ($key.GetValueNames() -contains $name) { throw 'Unable to read CODEX_CLI_PATH' }
+        return $null
+    }
+    $kind = $key.GetValueKind($name).ToString()
+    if ($kind -notin @('String', 'ExpandString')) { throw 'Invalid CODEX_CLI_PATH registry type' }
+    $value = if ($kind -eq 'ExpandString') { [Environment]::ExpandEnvironmentVariables($raw) } else { $raw }
+    return @{ raw = $raw; kind = $kind; value = $value }
+}
+function Test-SameEntry($left, $right) {
+    return [object]::Equals($left.raw, $right.raw) -and [object]::Equals($left.kind, $right.kind)
+}
+$current = Read-CliEntry $environment
+if ($request.action -eq 'read') {
+    @{ entry = $current } | ConvertTo-Json -Compress
+    exit 0
+}
+if (-not (Test-SameEntry $current $request.expected)) { throw 'CODEX_CLI_PATH changed' }
+$backupPath = 'Software\Orbis\CodexDesktop'
+$backup = $registry.OpenSubKey($backupPath, $true)
+if ($request.action -eq 'register') {
+    if ($request.preserveOriginal) {
+        if ($null -eq $backup) { $backup = $registry.CreateSubKey($backupPath) }
+        $backup.SetValue($name, $current.raw, [Microsoft.Win32.RegistryValueKind]$current.kind)
+    } elseif ($null -ne $backup -and [string]::IsNullOrWhiteSpace($current.value)) {
+        $backup.DeleteValue($name, $false)
+    }
+    $next = @{ raw = $request.launcher; kind = 'String' }
+} else {
+    $next = Read-CliEntry $backup
+}
+if ($null -eq $environment) { $environment = $registry.CreateSubKey('Environment') }
+if (-not (Test-SameEntry (Read-CliEntry $environment) $current)) { throw 'CODEX_CLI_PATH changed' }
+if ($null -eq $next) { $environment.DeleteValue($name, $false) }
+else { $environment.SetValue($name, $next.raw, [Microsoft.Win32.RegistryValueKind]$next.kind) }
+if (-not (Test-SameEntry (Read-CliEntry $environment) $next)) { throw 'CODEX_CLI_PATH write did not take effect' }
+if ($request.action -eq 'suspend' -and $null -ne $backup) {
+    try { $backup.DeleteValue($name, $false) } catch { }
+}
+`;
+
+async function runWindowsEntry(request: WindowsEntryRequest): Promise<string> {
+  const json = Buffer.from(JSON.stringify(request), "utf8").toString("base64");
+  const script = `$requestJson = '${json}'\n${WINDOWS_ENTRY_SCRIPT}`;
+  const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+    { windowsHide: true, timeout: 10_000 });
+  return stdout;
 }
 
-async function writeUserEnvironmentValue(name: string, value: string | undefined): Promise<void> {
-  if (value === undefined) await execFileAsync("reg.exe", ["delete", "HKCU\\Environment", "/v", name, "/f"], { windowsHide: true });
-  else await execFileAsync("reg.exe", ["add", "HKCU\\Environment", "/v", name, "/t", "REG_SZ", "/d", value, "/f"], { windowsHide: true });
-  // 广播只是尽力而为：注册表已改好，本来就没开的程序下次启动也会读到。
+async function readWindowsEntry(): Promise<WindowsEntry | undefined> {
+  const stdout = await runWindowsEntry({ action: "read" });
+  const { entry } = JSON.parse(stdout.trim()) as { entry: WindowsEntry | null };
+  if (entry === null) return undefined;
+  if (typeof entry?.value !== "string" || typeof entry.raw !== "string" || !["String", "ExpandString"].includes(entry.kind)) {
+    throw new Error("无法读取 CODEX_CLI_PATH");
+  }
+  return entry;
+}
+
+async function updateWindowsEntry(request: Exclude<WindowsEntryRequest, { action: "read" }>): Promise<void> {
+  await runWindowsEntry(request);
+  // Registry writes are verified before the best-effort notification to Explorer.
   await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ENVIRONMENT_BROADCAST], { windowsHide: true, timeout: 10_000 }).catch(() => {});
 }
 
 /** 幂等地把桌面版接入入口指向包装器。 */
 export async function ensureCodexDesktopEntry(launcher: string): Promise<CodexDesktopEntry> {
   if (process.platform === "darwin") return ensureMacCodexDesktopEntry(launcher);
-  if (process.platform !== "win32") return { state: "unsupported", detail: "Codex 桌面版只支持 Windows 与 macOS" };
-  let current: string | undefined;
-  try { current = await readDesktopEntryStrict(); }
+  if (process.platform !== "win32") return { state: "unsupported", detail: "Codex Desktop 只支持 Windows 与 macOS" };
+  let current: WindowsEntry | undefined;
+  try { current = await readWindowsEntry(); }
   catch { return { state: "foreign", detail: "无法读取用户环境变量 CODEX_CLI_PATH，未改动桌面入口" }; }
-  const decision = codexDesktopEntryDecision(current, launcher);
+  let decision = codexDesktopEntryDecision(current?.value, launcher);
+  // CODEX-DESKTOP-WIN-ENTRY-01: the current Store package's CLI is a reversible native entry.
+  const preserveOriginal = decision.state === "foreign" && current !== undefined && await isRegisteredWindowsDesktopCli(current.value);
+  if (preserveOriginal) decision = codexDesktopEntryDecision(undefined, launcher);
   if (decision.write !== undefined) {
-    try { await writeUserEnvironmentValue(CODEX_DESKTOP_ENTRY_NAME, decision.write); }
-    catch { return { state: "foreign", detail: `无法写入用户环境变量 ${CODEX_DESKTOP_ENTRY_NAME}；桌面版需由 Orbis 打开才能接入` }; }
+    try { await updateWindowsEntry({ action: "register", expected: current ?? null, launcher: decision.write, preserveOriginal }); }
+    catch { return { state: "foreign", detail: `无法登记用户环境变量 ${CODEX_DESKTOP_ENTRY_NAME}` }; }
   }
   return { state: decision.state, detail: decision.detail };
 }
 
-/** 只在值确实是我们的时候才删：用户自己设过别的 CLI，不该被顺手抹掉。 */
+/** Uninstall and recovery both restore any displaced native entry, without touching a foreign one. */
 export async function removeCodexDesktopEntry(): Promise<void> {
-  if (process.platform === "darwin") {
-    const current = await readLaunchdEnvironment(CODEX_DESKTOP_ENTRY_NAME);
-    if (current === undefined || looksLikeOrbisWrapperEntry(current)) await writeLaunchdEnvironment(CODEX_DESKTOP_ENTRY_NAME, undefined).catch(() => {});
-    return;
-  }
-  if (process.platform !== "win32") return;
-  const current = await readUserEnvironmentValue(CODEX_DESKTOP_ENTRY_NAME);
-  if (current === undefined || !looksLikeOrbisWrapperEntry(current)) return;
-  await writeUserEnvironmentValue(CODEX_DESKTOP_ENTRY_NAME, undefined).catch(() => {});
+  await suspendCodexDesktopEntry().catch(() => {});
 }
 
 /** A failed registry read must never count as an absent user override. */
-async function readDesktopEntryStrict(): Promise<string | undefined> {
-  const script = "$ErrorActionPreference = 'Stop'; @{ value = [Environment]::GetEnvironmentVariable('CODEX_CLI_PATH', 'User') } | ConvertTo-Json -Compress";
-  const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, timeout: 10_000 });
-  const record = JSON.parse(stdout.trim()) as { value: unknown };
-  if (record.value === null || record.value === "") return undefined;
-  if (typeof record.value !== "string") throw new Error("无法读取 CODEX_CLI_PATH");
-  return record.value;
+export async function readWindowsCodexDesktopEntry(): Promise<string | undefined> {
+  return (await readWindowsEntry())?.value || undefined;
 }
 
 /** Recovery must report a failed write rather than silently claiming native launch is restored. */
-export async function suspendCodexDesktopEntry(): Promise<void> {
+export async function suspendCodexDesktopEntry(expectedLauncher?: string): Promise<void> {
+  if (process.platform === "darwin") {
+    const current = await readLaunchdEnvironment(CODEX_DESKTOP_ENTRY_NAME);
+    const entry = current ?? expectedLauncher;
+    if (entry === undefined) return;
+    if (!looksLikeOrbisWrapperEntry(entry)) throw new Error("CODEX_CLI_PATH 不是 Orbis 入口，未修改");
+    if (expectedLauncher !== undefined && entry !== expectedLauncher) throw new Error("CODEX_CLI_PATH 已改变，未修改");
+    await clearLaunchdEnvironment(CODEX_DESKTOP_ENTRY_NAME, entry);
+    return;
+  }
   if (process.platform !== "win32") return;
-  const current = await readDesktopEntryStrict();
-  if (current === undefined) return;
-  if (!looksLikeOrbisWrapperEntry(current)) throw new Error("CODEX_CLI_PATH 不是 Orbis 入口，未修改");
-  await writeUserEnvironmentValue(CODEX_DESKTOP_ENTRY_NAME, undefined);
-  if (await readDesktopEntryStrict() !== undefined) throw new Error("CODEX_CLI_PATH 未成功移除");
+  const current = await readWindowsEntry();
+  if (!current?.value) return;
+  if (!looksLikeOrbisWrapperEntry(current.value)) {
+    // A repeated native recovery may find the original Store path already restored.
+    if (expectedLauncher === undefined && await isRegisteredWindowsDesktopCli(current.value)) return;
+    throw new Error("CODEX_CLI_PATH 不是 Orbis 入口，未修改");
+  }
+  if (expectedLauncher !== undefined && !samePath(current.value, expectedLauncher)) throw new Error("CODEX_CLI_PATH 已改变，未修改");
+  await updateWindowsEntry({ action: "suspend", expected: current });
 }
 /**
  * macOS 的入口在 launchd 用户会话里：从程序坞、启动台、Finder 打开的应用都从这里继承环境。
  * launcher 没写出来时绝不写入口——指向不存在的文件虽然会被桌面版忽略，但会让诊断说谎。
  */
 async function ensureMacCodexDesktopEntry(launcher: string): Promise<CodexDesktopEntry> {
-  if (!existsSync(launcher)) return { state: "unsupported", detail: `Orbis 包装器 launcher 未就位（${launcher}）；桌面版暂时无法接入` };
-  const decision = codexDesktopEntryDecision(await readLaunchdEnvironment(CODEX_DESKTOP_ENTRY_NAME), launcher, "darwin");
+  if (!existsSync(launcher)) return { state: "unsupported", detail: `Orbis 包装器 launcher 未就位（${launcher}）；Codex Desktop 暂时无法接入` };
+  let current: string | undefined;
+  try { current = await readLaunchdEnvironment(CODEX_DESKTOP_ENTRY_NAME); }
+  catch { return { state: "foreign", detail: "无法读取 launchd 环境变量 CODEX_CLI_PATH，未改动桌面入口" }; }
+  const decision = codexDesktopEntryDecision(current, launcher, "darwin");
   // 已经是我们的值也重写一次：它同时保证登录项（LaunchAgent）存在且一致。
   const write = decision.write ?? (decision.state === "enabled" ? launcher : undefined);
   if (write !== undefined) {
     try { await writeLaunchdEnvironment(CODEX_DESKTOP_ENTRY_NAME, write); }
-    catch { return { state: "foreign", detail: `无法写入 launchd 环境变量 ${CODEX_DESKTOP_ENTRY_NAME}；桌面版需由 Orbis 打开才能接入` }; }
+    catch { return { state: "foreign", detail: `无法写入 launchd 环境变量 ${CODEX_DESKTOP_ENTRY_NAME}；Codex Desktop 需由 Orbis 打开才能接入` }; }
   }
   return { state: decision.state, detail: decision.detail };
 }

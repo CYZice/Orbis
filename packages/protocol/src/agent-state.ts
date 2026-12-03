@@ -1,6 +1,9 @@
+import { AgentKindSchema } from "./agent-kind.js";
+export { AgentKindSchema, type AgentKind } from "./agent-kind.js";
 import { z } from "zod";
 import { ModelSelectionValuesSchema, TurnConfigurationSchema } from "./turn-configuration.js";
 import { HostProviderAuthenticationSchema, HostProviderUsageSchema, HostProviderHealthSchema, HostProviderRoutingSchema } from "./host-model-domains.js";
+import { CodexLaunchModeSchema } from "./codex-history.js";
 
 /**
  * ADR-0032 的共享 Agent 状态模型（第 1 批：schema、身份与领域 envelope）。
@@ -9,17 +12,6 @@ import { HostProviderAuthenticationSchema, HostProviderUsageSchema, HostProvider
  * 它不含存储、网络或原生语义；Host 端的单写者见 `packages/host/src/agent-state-registry.ts`。
  * 原生执行与原生历史仍是权威，这里描述的是 Host 管理并向客户端发布的标准化投影。
  */
-
-/**
- * 会话条目来源（spec §7.2 的 AgentBackend）。
- *
- * `pi` 的历史会话由 Host 直接扫磁盘（§8.1）；`codex` / `codexDesktop` 是同一个 Codex
- * 产品的两路接入（ADR-0022）；`dsh` 走本机 Web 服务（ADR-0020），`dshDesktop` 接入
- * DeepSeek Harness Desktop 自己拥有的后端（ADR-0076）。只有声明了
- * `DEVICE_FEATURE_DSH_DESKTOP` 的设备才会收到 `dshDesktop`。
- */
-export const AgentKindSchema = z.enum(["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", "kimiCode"]);
-export type AgentKind = z.infer<typeof AgentKindSchema>;
 
 const identity = z.string().min(1).max(256).refine(value => value.trim().length > 0, "Identifier must not be blank");
 
@@ -291,6 +283,8 @@ export const HostCatalogBackendSchema = z.strictObject({
 export type HostCatalogBackend = z.infer<typeof HostCatalogBackendSchema>;
 
 export const AgentCatalogSessionSchema = z.strictObject({
+  // An empty name is an explicit clear marker only for Agent sources whose
+  // native catalog can distinguish clear from omission; omission is unknown.
   sessionId: identity, name: z.string().max(256).optional(), cwd: z.string().max(4096),
   firstMessage: z.string().max(4_000).optional(), createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   modifiedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
@@ -301,6 +295,8 @@ export const AgentCatalogSessionSchema = z.strictObject({
   messageCount: z.number().int().nonnegative().max(100_000),
   agentKind: AgentKindSchema, hostname: z.string().min(1).max(256), archived: z.boolean().optional(),
   modelProvider: z.string().min(1).max(128).optional(),
+  /** Only in the negotiated catalog; an empty list is a retained, presently offline row. */
+  codexLaunchModes: z.array(CodexLaunchModeSchema).max(2).optional(),
 });
 export type AgentCatalogSession = z.infer<typeof AgentCatalogSessionSchema>;
 
@@ -662,6 +658,7 @@ export const AgentCapabilityItemSchema = z.strictObject({
   optionCount: z.number().int().nonnegative(),
   hint: z.string().max(256).optional(),
   argument: z.unknown().optional(),
+  closeGeneration: identity.optional(),
 });
 export type AgentCapabilityItem = z.infer<typeof AgentCapabilityItemSchema>;
 

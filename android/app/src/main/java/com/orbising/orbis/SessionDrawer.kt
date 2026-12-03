@@ -93,14 +93,20 @@ internal enum class DrawerAgentFilter(
 ) {
     All("all", "全部", null),
     Pi("pi", "Pi", "pi"),
-    Codex("codex", "Codex 终端", "codex"),
-    CodexDesktop("codexDesktop", "Codex 桌面版", "codexDesktop"),
+    Codex("codex", "Codex CLI", "codex"),
+    CodexDesktop("codexDesktop", CODEX_DESKTOP_LABEL, "codexDesktop"),
     DeepSeek("dsh", "DeepSeek", "dsh"),
-    DeepSeekDesktop("dshDesktop", "DeepSeek 桌面版", "dshDesktop"),
+    DeepSeekDesktop("dshDesktop", DEEPSEEK_DESKTOP_LABEL, "dshDesktop"),
     Claude("claude", "Claude Code", "claude"),
-    Kimi(KIMI_CODE_KIND, "Kimi Code", KIMI_CODE_KIND);
+    Kimi(KIMI_CODE_KIND, "Kimi Code Web", KIMI_CODE_KIND),
+    KimiDesktop(KIMI_CODE_DESKTOP_KIND, KIMI_CODE_DESKTOP_LABEL, KIMI_CODE_DESKTOP_KIND),
+    OpenClaw("openclaw", "OpenClaw", "openclaw"),
+    Hermes("hermes", "Hermes Agent", "hermes"),
+    Agy(AGY_KIND, "Antigravity CLI", AGY_KIND),
+    OpenCode("opencode", "OpenCode", "opencode");
 
-    fun matches(row: CachedSessionRow): Boolean = kind == null || row.agentKind == kind
+    fun matches(row: CachedSessionRow): Boolean = kind == null ||
+        if (kind == KIMI_CODE_KIND || kind == KIMI_CODE_DESKTOP_KIND) kimiKind(row.agentKind, row.sessionId) == kind else row.agentKind == kind
     val label: String get() = L10n.tr(labelKey)
     val hasProviderFilter: Boolean get() = this == Codex || this == CodexDesktop
 }
@@ -118,12 +124,20 @@ private fun DrawerAgentFilterMenu(
     onRequestProviders: () -> Unit,
     desktopDeepSeek: Boolean = false,
     kimiCode: Boolean = false,
+    desktopKimi: Boolean = false,
+    openClaw: Boolean = false,
+    hermes: Boolean = false,
+    agy: Boolean = false,
+    openCode: Boolean = false,
+    enabledAgentKinds: Set<String>? = null,
+    unifiedCodex: Boolean = false,
 ) {
     var expanded by remember { mutableStateOf(false) }
     var showProviders by remember { mutableStateOf(false) }
+    val selectedLabel = if (unifiedCodex && selected == DrawerAgentFilter.Codex) "Codex" else selected.label
     val filterLabel = if (selected.hasProviderFilter) {
-        L10n.tr("{0}，{1}", selected.label, providerOptions.firstOrNull { it.key == providerFilterKey }?.label.orEmpty())
-    } else selected.label
+        L10n.tr("{0}，{1}", selectedLabel, providerOptions.firstOrNull { it.key == providerFilterKey }?.label.orEmpty())
+    } else selectedLabel
     Box {
         NeumorphIconButton(
             onClick = { showProviders = false; expanded = true; if (selected.hasProviderFilter) onRequestProviders() },
@@ -140,7 +154,7 @@ private fun DrawerAgentFilterMenu(
             onBack = { showProviders = false }) { renderedPage ->
             if (renderedPage.isNotEmpty()) {
                 NeumorphMenuItem(
-                    text = { Text(L10n.tr("{0}，provider", selected.label)) },
+                    text = { Text(L10n.tr("{0}，provider", selectedLabel)) },
                     leadingIcon = { Icon(OrbisSymbols.ArrowBack, contentDescription = L10n.tr("返回会话筛选"), modifier = Modifier.size(18.dp)) },
                     onClick = { showProviders = false },
                 )
@@ -155,9 +169,22 @@ private fun DrawerAgentFilterMenu(
                 }
             } else {
             // The Desktop entry is listed only where this Host offers it (ADR-0076).
-            DrawerAgentFilter.values().filter { (it != DrawerAgentFilter.DeepSeekDesktop || desktopDeepSeek || it == selected) && (it != DrawerAgentFilter.Kimi || kimiCode) }.forEach { filter ->
+            DrawerAgentFilter.values().filter { filter ->
+                if (filter != DrawerAgentFilter.All && enabledAgentKinds?.contains(filter.key) == false) return@filter false
+                if (unifiedCodex && filter == DrawerAgentFilter.CodexDesktop) return@filter false
+                when (filter) {
+                    DrawerAgentFilter.DeepSeekDesktop -> desktopDeepSeek || filter == selected
+                    DrawerAgentFilter.Kimi -> kimiCode
+                    DrawerAgentFilter.KimiDesktop -> desktopKimi || filter == selected
+                    DrawerAgentFilter.Agy -> agy || filter == selected
+                    DrawerAgentFilter.Hermes -> hermes || filter == selected
+                    DrawerAgentFilter.OpenClaw -> openClaw
+                    DrawerAgentFilter.OpenCode -> openCode || filter == selected
+                    else -> true
+                }
+            }.forEach { filter ->
                 NeumorphMenuItem(
-                    text = { Text(filter.label) },
+                    text = { Text(if (unifiedCodex && filter == DrawerAgentFilter.Codex) "Codex" else filter.label) },
                     onClick = {
                         onSelect(filter)
                         if (filter.hasProviderFilter) { showProviders = true; onRequestProviders() } else expanded = false
@@ -211,6 +238,7 @@ internal fun SessionDrawer(
     isOpen: Boolean = true,
     preparedCatalog: List<CachedHostGroup>? = null,
     permanent: Boolean = false,
+    onResumeCodex: (String, String, String) -> Unit = { host, session, _ -> onOpenSession(host, session) },
 ) {
     val activeHostId = state.hostId
     val pageActive = LocalPageActive.current
@@ -224,17 +252,29 @@ internal fun SessionDrawer(
     // 只列当前电脑的目录：多台电脑不合并成一棵树，切换在页脚的电脑行（ADR-0030 修订）。
     val activeHostState = hosts.firstOrNull { it.hostId == activeHostId }?.state
     var savedAgentFilterKey by rememberSaveable { mutableStateOf(DrawerAgentFilter.All.key) }
-    val agentFilterKey = savedAgentFilterKey.takeUnless { it == KIMI_CODE_KIND && !state.kimiCodeSupported } ?: DrawerAgentFilter.All.key
+    val unifiedCodex = state.unifiedCodexHistory
+    val enabledAgentKinds = state.enabledAgentKinds()?.let { kinds ->
+        if (unifiedCodex && "codexDesktop" in kinds) kinds - "codexDesktop" + "codex" else kinds
+    }
+    val selection = if (unifiedCodex && savedAgentFilterKey == "codexDesktop") "codex" else savedAgentFilterKey
+    val agentFilterKey = selection.takeUnless {
+            it != DrawerAgentFilter.All.key && enabledAgentKinds?.contains(it) == false ||
+            it == KIMI_CODE_KIND && !state.kimiCodeSupported || it == KIMI_CODE_DESKTOP_KIND && !state.kimiCodeDesktopSupported || it == "openclaw" && !state.openClawNegotiated
+    } ?: DrawerAgentFilter.All.key
     val agentFilter = drawerAgentFilter(agentFilterKey)
+    val agentLabel = if (unifiedCodex && agentFilter == DrawerAgentFilter.Codex) "Codex" else agentFilter.label
+    val openCodeUnavailable = state.openCodeAvailability
+        ?.takeIf { state.e2eReady && agentFilter == DrawerAgentFilter.OpenCode }?.message()
     val currentProvider = state.currentProviders[agentFilter.key]
     val hostProvider = activeHostState?.currentProviders?.get(agentFilter.key)
     var requestedProviderKey by rememberSaveable(activeHostId, agentFilterKey) { mutableStateOf(CURRENT_CODEX_PROVIDER) }
     var showArchived by rememberSaveable { mutableStateOf(false) }
     var blockedSession by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var launchChoice by remember(activeHostId) { mutableStateOf<Pair<String, String>?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     val searchTerm = query.trim()
     val request = DrawerCatalogRequest(activeHostState, AppLocalization.language, DrawerCatalogFilter(
-        agentFilterKey, showArchived, requestedProviderKey, currentProvider, hostProvider, searchTerm), preparedCatalog)
+        agentFilterKey, showArchived, requestedProviderKey, currentProvider, hostProvider, searchTerm, enabledAgentKinds), preparedCatalog)
     val projection = rememberDrawerCatalog(request)
     val providerOptions = projection?.options ?: codexProviderOptions(emptyList(), currentProvider, agentFilter.key)
     val providerKey = projection?.providerKey ?: requestedProviderKey
@@ -243,8 +283,8 @@ internal fun SessionDrawer(
     val listState = rememberSaveable(activeHostId, searchTerm, agentFilterKey, providerKey, currentProvider, showArchived, saver = LazyListState.Saver) {
         LazyListState()
     }
-    val viewportIdentity = remember(activeHostId, searchTerm, agentFilterKey, providerKey, currentProvider, showArchived) {
-        listOf(activeHostId, searchTerm, agentFilterKey, providerKey, currentProvider, showArchived)
+    val viewportIdentity = remember(activeHostId, searchTerm, agentFilterKey, providerKey, currentProvider, showArchived, enabledAgentKinds) {
+        listOf(activeHostId, searchTerm, agentFilterKey, providerKey, currentProvider, showArchived, enabledAgentKinds?.sorted()?.joinToString(","))
     }
     val emptyContent = remember { DrawerCatalogContent(emptyList()) }
     val content = rememberDrawerViewport(projection?.content ?: emptyContent, listState, viewportIdentity)
@@ -328,13 +368,6 @@ internal fun SessionDrawer(
             if (allDirectoryItems.size > 3 && searchTerm.isEmpty()) add("directory-preview-more")
         }
     }
-    val panelKeys = remember(directoryItems) {
-        directoryItems.map { branch -> buildList {
-            add("directory:${branch.branchKey}")
-            branch.sessions.forEach { add("session:${branch.hostId}:${it.sessionId}") }
-            add("more:${branch.branchKey}")
-        } }
-    }
     val canCreate = state.canCreateSessionOn(activeHostId)
     val focusManager = LocalFocusManager.current
     val haptic = LocalHapticFeedback.current
@@ -351,6 +384,20 @@ internal fun SessionDrawer(
             dismissButton = if (snapshot?.state?.sessions?.get(sessionId)?.hasHistoryCache == true) {
                 { NeumorphTextButton(L10n.tr("查看只读历史"), { blockedSession = null; onOpenHistory(hostId, sessionId) }) }
             } else null,
+        )
+    }
+    launchChoice?.let { (hostId, sessionId) ->
+        val modes = state.codexResumeModes(sessionId)
+        NeumorphDialog(
+            onDismissRequest = { launchChoice = null },
+            title = { MotionText(L10n.tr("启动方式")) },
+            text = {},
+            confirmButton = {
+                modes.forEach { mode -> NeumorphTextButton(codexModeTitle(mode), {
+                    launchChoice = null; onResumeCodex(hostId, sessionId, mode)
+                }) }
+            },
+            dismissButton = { NeumorphTextButton(L10n.tr("返回"), { launchChoice = null }) },
         )
     }
 
@@ -405,14 +452,24 @@ internal fun SessionDrawer(
                         onRequestProviders = onRequestProviders,
                         // Same rule as iOS: the Host offers DeepSeek Desktop, or this computer already has its sessions.
                         kimiCode = state.kimiCodeSupported,
+                        desktopKimi = state.kimiCodeDesktopSupported,
+                        enabledAgentKinds = enabledAgentKinds,
+                        unifiedCodex = unifiedCodex,
                         desktopDeepSeek = listOfNotNull(state.launchableAgents, state.supportedAgents).any { "dshDesktop" in it } ||
                             state.sessions.values.any { it.agentKind == "dshDesktop" },
+                        openClaw = state.openClawNegotiated && (state.supportedAgents?.contains("openclaw") == true ||
+                            state.sessions.values.any { it.agentKind == "openclaw" }),
+                        hermes = listOfNotNull(state.launchableAgents, state.supportedAgents).any { "hermes" in it } ||
+                            state.sessions.values.any { it.agentKind == "hermes" },
+                        agy = state.supportedAgents?.contains(AGY_KIND) == true || state.sessions.values.any { it.agentKind == AGY_KIND },
+                        openCode = state.openCodeAvailability != null || state.supportedAgents?.contains("opencode") == true ||
+                            state.sessions.values.any { it.agentKind == "opencode" },
                     )
 
                 }
             if (agentFilter.hasProviderFilter) {
                 MotionText(
-                    L10n.tr("{0}，{1}", agentFilter.label, providerLabel),
+                    L10n.tr("{0}，{1}", agentLabel, providerLabel),
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
@@ -487,11 +544,11 @@ internal fun SessionDrawer(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                if (searchTerm.isEmpty()) {
+                                openCodeUnavailable ?: if (searchTerm.isEmpty()) {
                                     if (showArchived) L10n.tr("没有已归档的会话")
                                     else if (agentFilter.hasProviderFilter && providerKey == CURRENT_CODEX_PROVIDER && currentProvider == null) L10n.tr("尚未获取当前 provider")
                                     else if (agentFilter == DrawerAgentFilter.All) L10n.tr("还没有可显示的会话")
-                                    else L10n.tr("没有{0}会话", agentFilter.label)
+                                    else L10n.tr("没有{0}会话", agentLabel)
                                 } else L10n.tr("没有找到匹配的目录或会话"),
                                 style = MaterialTheme.typography.bodyMedium,
                             )
@@ -514,7 +571,7 @@ internal fun SessionDrawer(
                         } } }
                     }
                     itemsIndexed(branch.sessions, key = { _, row -> "session:$hostId:${row.sessionId}" }, contentType = { _, _ -> "session" }) { index, row ->
-                        Box { DrawerDirectorySlice { OrbisCollapse(expanded = expanded) {
+                        Box { DrawerDirectorySlice { OrbisCollapse(expanded = expanded, animateInitialExpansion = false) {
                             DrawerBranch(first = index == 0, last = false) {
                                 DrawerSessionRow(
                                     row = row,
@@ -525,6 +582,13 @@ internal fun SessionDrawer(
                                     onOpenSession = {
                                         if (isActiveHost && state.codexProviderMismatch(row.sessionId) != null) {
                                             blockedSession = hostId to row.sessionId
+                                        } else if (isCodexCatalogId(row.sessionId) && !row.isOnline) {
+                                            val modes = state.codexResumeModes(row.sessionId).takeIf { state.e2eReady }.orEmpty()
+                                            when {
+                                                modes.size > 1 -> launchChoice = hostId to row.sessionId
+                                                modes.size == 1 -> onResumeCodex(hostId, row.sessionId, modes.single())
+                                                row.catalogEntry?.hasHistoryCache == true -> onOpenHistory(hostId, row.sessionId)
+                                            }
                                         } else {
                                             onOpenSession(hostId, row.sessionId)
                                         }
@@ -548,7 +612,7 @@ internal fun SessionDrawer(
                     }
                     run {
                         item(key = "more:$branchKey", contentType = "more") {
-                            DrawerDirectorySlice { OrbisCollapse(expanded = expanded) {
+                            DrawerDirectorySlice { OrbisCollapse(expanded = expanded, animateInitialExpansion = false) {
                                 DrawerBranch(first = branch.sessions.isEmpty(), last = true) {
                                     Column(Modifier.fillMaxWidth()) {
                                         if (branch.hasMore) {
@@ -785,31 +849,42 @@ private fun DrawerSessionRow(row: CachedSessionRow, runtimeStatus: String?, runt
             if (selecting) onToggleSelection() else if (!row.isArchived) onOpenSession()
             else if (row.catalogEntry?.hasHistoryCache == true) onOpenHistory() else onBeginSelection()
         }, onLongClick = onBeginSelection) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AgentIcon(agentBrand(row.agentKind), Modifier.size(16.dp))
-            Text(row.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.labelMedium)
-            if (selecting && archiveUnavailableReason != null) Text(archiveUnavailableReason,
-                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
-                modifier = Modifier.width(56.dp), overflow = TextOverflow.Ellipsis)
-            else if (operationError != null) StatusWithInfo(L10n.tr("操作未完成"), operationError, error = true)
-            else if (runtimeStatus != null && runtimeStatus !in setOf("idle", "unknown")) RuntimeStatusIndicator(runtimeStatus, runtimeStatusTitle)
-            else if (row.modifiedAt > 0) Text(sessionTimeText(row.modifiedAt), style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-            OrbisSelectionIndicator(selected, selecting)
+        Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AgentIcon(agentBrand(row.agentKind), Modifier.size(16.dp))
+                Text(row.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium)
+                if (selecting && archiveUnavailableReason != null) Text(archiveUnavailableReason,
+                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+                    modifier = Modifier.width(56.dp), overflow = TextOverflow.Ellipsis)
+                else if (runtimeStatus != null && runtimeStatus !in setOf("idle", "unknown")) RuntimeStatusIndicator(runtimeStatus, runtimeStatusTitle)
+                else if (row.modifiedAt > 0) Text(sessionTimeText(row.modifiedAt), style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                OrbisSelectionIndicator(selected, selecting)
+            }
+            if (operationError != null) {
+                StatusWithInfo(
+                    L10n.tr("操作未完成"),
+                    operationError,
+                    modifier = Modifier.padding(start = 24.dp, end = 4.dp, bottom = 4.dp).testTag("drawer-session-error-${row.sessionId}"),
+                    error = true,
+                )
+            }
         }
     }
 }
 
 private fun drawerArchiveUnavailableReason(row: CachedSessionRow, state: RemoteState): String? = when {
     !state.e2eReady -> L10n.tr("连接电脑后可操作")
+    row.agentKind == "openclaw" && !state.openClawNegotiated -> L10n.tr("连接电脑后可操作")
     row.catalogEntry?.agentKind == null -> L10n.tr("尚未获取会话类型")
     row.sessionId in state.archivingSessionIds -> L10n.tr("处理中…")
+    row.agentKind == "hermes" || row.agentKind == AGY_KIND -> L10n.tr("不支持归档")
     row.isArchived || !row.isOnline -> null
     row.agentKind == "pi" -> L10n.tr("请先退出 Pi 会话")
     row.agentKind == "claude" -> L10n.tr("请先退出 Claude Code 会话")
-    (row.isCodex || row.agentKind == "dsh" || row.agentKind == "dshDesktop") && state.runtimes[row.runtimeId]?.status == "idle" -> null
+    (row.isCodex || row.agentKind == "dsh" || row.agentKind == "dshDesktop" || row.agentKind == "openclaw") && state.runtimes[row.runtimeId]?.status == "idle" -> null
     else -> L10n.tr("等待任务完成后归档")
 }
 

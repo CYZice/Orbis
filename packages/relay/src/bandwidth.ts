@@ -175,6 +175,21 @@ export class RelayBandwidth {
     this.#revision++;
   }
 
+  /** Remove device-level history that predates an opt-in, or was later withdrawn. */
+  async retainDevices(consentedDeviceIds: ReadonlySet<string>): Promise<void> {
+    for (const deviceId of this.#devices.keys()) {
+      if (consentedDeviceIds.has(deviceId)) continue;
+      this.#devices.delete(deviceId);
+      this.#revision++;
+    }
+    await this.flush();
+  }
+
+  async forgetDevice(deviceId: string): Promise<void> {
+    if (this.#devices.delete(deviceId)) this.#revision++;
+    await this.flush();
+  }
+
   snapshot() {
     const now = this.#now();
     this.#prune(now);

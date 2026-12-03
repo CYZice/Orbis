@@ -49,7 +49,16 @@ internal fun RemoteState.applyAgentDomainProjection(
                     val incoming = json.decodeFromJsonElement<RuntimeSummary>(hydrated)
                     require(incoming.runtimeId == id && incoming.sessionId == sessionId)
                     runtime = runtime.copy(name = incoming.name, cwd = incoming.cwd, hostname = incoming.hostname,
-                        sessionName = incoming.sessionName, agentKind = incoming.agentKind)
+                        // Omission is unknown; the empty marker is reserved for an
+                        // explicit title clear from a provider notification.
+                        sessionName = when {
+                            incoming.sessionName == "" -> ""
+                            incoming.sessionName?.trim()?.isNotEmpty() == true -> incoming.sessionName.trim()
+                            else -> runtime.sessionName
+                        },
+                        agentKind = incoming.agentKind,
+                        codexCatalogId = incoming.codexCatalogId,
+                        steerSupported = incoming.steerSupported ?: runtime.steerSupported)
                 }
                 "execution" -> {
                     val phase = (value as? JsonObject)?.text("phase") ?: error(L10n.tr("execution 缺少 phase"))
@@ -145,7 +154,9 @@ internal fun RemoteState.applyAgentDomainProjection(
         (identity.sessionId to mergeSessionCatalogEntry(sessions[identity.sessionId], identity))
     val projected = copy(agentProjectionFailure = null, runtimes = runtimes + (id to runtime), sessions = catalog, conversations = conversations + (id to conversation),
         capabilities = commands?.let { capabilities + (id to it) } ?: capabilities, pendingCommands = pending)
-    val queued = queueStamp?.let { projected.ledgerQueue(id, delivered, it, System.currentTimeMillis()) } ?: projected
+    // `runtime.online` carries no `agentKind`; Codex launch-mode arbitration can settle once `identity` arrives.
+    val identified = if (domains["identity"]?.availability == "ready") projected.ledgerRuntimeList(read = null, complete = false) else projected
+    val queued = queueStamp?.let { identified.ledgerQueue(id, delivered, it, System.currentTimeMillis()) } ?: identified
     // ADR-0049 §7.5：交互清单是回答的权威状态；model 领域是模型 / 思考级别切换的权威状态。
     val answered = interactionsStamp?.let { queued.ledgerAuthority(OperationKinds.interactionsDomain(id), null, it) } ?: queued
     return if (domains["model"]?.availability == "ready") answered.ledgerAuthority(OperationKinds.modelDomain(id), null, true) else answered
@@ -169,24 +180,25 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
         val rangeComplete = value.text("nextCursor") == null && value["truncated"]?.jsonPrimitive?.booleanOrNull != true
         val completeKinds = if (!rangeComplete) emptySet() else (value["backends"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
             .filter { it["complete"]?.jsonPrimitive?.booleanOrNull == true }.mapNotNull { it.text("kind") }.toSet()
-        val online = state.runtimes.values.mapNotNull { it.sessionId }.toSet()
+        val online = state.runtimes.values.flatMap { listOfNotNull(it.sessionId, it.codexCatalogId) }.toSet()
         val merged = state.sessions.filterValues { entry -> entry.sessionId in listed || entry.hasHistoryCache ||
-            entry.sessionId in online || entry.agentKind !in completeKinds }.toMutableMap()
+            entry.sessionId in online || entry.agentKind !in completeKinds ||
+            (entry.agentKind in setOf("codex", "codexDesktop") && isCodexCatalogId(entry.sessionId) != state.unifiedCodexHistory) }.toMutableMap()
         for (entry in entries) {
             val previous = merged[entry.sessionId]
-            merged[entry.sessionId] = entry.copy(
-                hasHistoryCache = previous?.hasHistoryCache == true || entry.hasHistoryCache,
-                cachedDisplayName = previous?.cachedDisplayName,
-            )
+            merged[entry.sessionId] = mergeSessionCatalogEntry(previous, entry)
         }
         // ADR-0049 §7.5：完整目录是归档的权威状态。
         state = state.copy(sessions = merged).ledgerAuthority(OperationKinds.CATALOG_DOMAIN, null, true)
     }
-    domains["backends"]?.takeIf { it.availability == "ready" }?.value?.let { element ->
-        val value = element as? JsonObject ?: return@let
+    domains["backends"]?.let { backends ->
+        val value = backends.value.takeIf { backends.availability == "ready" } as? JsonObject
+        state = state.copy(openClawBackendAdvice = value?.takeIf { state.e2eReady && state.openClawNegotiated }?.let(::openClawBackendAdvice))
+        if (value == null) return@let
         fun kinds(key: String) = (value[key] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }?.toSet()
         state = state.copy(supportedAgents = kinds("agents") ?: state.supportedAgents,
             launchableAgents = kinds("launchableAgents") ?: state.launchableAgents,
+            openCodeAvailability = openCodeAvailability(value),
             codexDesktop = value["codexDesktop"]?.takeUnless { it is JsonNull }?.let {
                 runCatching { json.decodeFromJsonElement<CodexDesktopAttach>(it) }.getOrNull()
             })
@@ -221,9 +233,16 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
         catalogs[providerState.kind]?.let { providers -> providerState = providerState.copy(providers = providers,
             loading = providerState.requestId != null || providerState.pendingRemovals.isNotEmpty()) }
         state = state.copy(currentProviders = current, providerCatalogs = catalogs, providerCatalogProblems = problems,
-            subscriptionQuotas = state.subscriptionQuotas.filter { (kind, snapshot) ->
-                catalogs[kind]?.any { it.enabled && it.id == snapshot.providerId && it.subscriptionSupported } == true
-            }, agentProviders = providerState)
+            agentProviders = providerState)
+        // The Host's provider projection is partial. Only a verified list for this Agent can invalidate its quota owner.
+        for ((kind, providers) in catalogs) {
+            val owner = state.subscriptionQuotas[kind]?.providerId ?: providerState.quotaProviderId?.takeIf {
+                (providerState.quotaKind ?: providerState.kind) == kind
+            }
+            if (owner != null && providers.none { it.id == owner && it.enabled && it.subscriptionSupported }) {
+                state = state.clearProviderQuota(kind)
+            }
+        }
     }
     return state
 }

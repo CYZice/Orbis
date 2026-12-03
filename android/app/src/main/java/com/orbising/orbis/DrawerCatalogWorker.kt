@@ -25,6 +25,7 @@ internal data class DrawerCatalogFilter(
     val currentProvider: String?,
     val hostProvider: String?,
     val query: String,
+    val enabledAgentKinds: Set<String>? = null,
 )
 
 /** Equality is deliberately constant-time on the UI thread, even with long loaded transcripts. */
@@ -88,7 +89,8 @@ internal class DrawerCatalogWorker(
                     directory.label?.contains(filter.query, ignoreCase = true) == true ||
                     directory.sessions.any { it.cwd.contains(filter.query, ignoreCase = true) }
                 val sessions = directory.sessions.filter { row ->
-                    agent.matches(row) && row.isArchived == filter.archived &&
+                    (row.catalogEntry?.agentKind?.let { filter.enabledAgentKinds?.contains(it) != false } ?: true) &&
+                        agent.matches(row) && row.isArchived == filter.archived &&
                         (!agent.hasProviderFilter || host.hostId != request.state?.hostId ||
                             matchesCodexProvider(row, provider, filter.hostProvider)) &&
                         (matchesPath || row.title.contains(filter.query, ignoreCase = true))

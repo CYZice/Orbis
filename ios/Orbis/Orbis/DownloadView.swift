@@ -7,7 +7,9 @@ struct DownloadsView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
     let onBack: () -> Void
+    let onOpen: (String) -> Void
     @State private var browserOpen = false
+    @State private var browserOwner: HostConnection?
     @State private var selected: Set<String> = []
     @State private var path = ""
     @FocusState private var pathFocused: Bool
@@ -28,7 +30,10 @@ struct DownloadsView: View {
                     .disabled(store.connection != .secured || path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }.padding(.horizontal, 24).padding(.top, 8)
             if let error = transfers.error { Label(error, systemImage: "exclamationmark.circle").font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).error).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24).padding(.top, 8) }
-            OrbisActionButton(title: L10n.tr("浏览电脑文件"), symbol: "folder") { browserOpen = true }
+            OrbisActionButton(title: L10n.tr("浏览电脑文件"), symbol: "folder") {
+                browserOwner = store.activeConnection
+                browserOpen = true
+            }
                 .disabled(store.connection != .secured).padding(.horizontal, 24).padding(.vertical, 12)
             if downloads.isEmpty { OrbisEmptyState(symbol: "arrow.down.to.line", title: L10n.tr("暂无下载")) }
             else {
@@ -42,10 +47,16 @@ struct DownloadsView: View {
             }
         }.background(OrbisPalette(scheme).base.ignoresSafeArea())
             .orbisBackPriority("download-selection", active: !selected.isEmpty) { selected = [] }
-            .onChange(of: store.selectedHostId) { _, _ in selected = [] }
+            .onChange(of: ObjectIdentifier(store.activeConnection)) { _, _ in
+                selected = []
+                browserOpen = false
+            }
             .onChange(of: downloads.map(\.id)) { _, ids in selected.formIntersection(ids) }
-            .orbisBottomSheet(isPresented: $browserOpen, onDismiss: store.dismissBrowse) {
-                DownloadBrowserView { browserOpen = false }.orbisSheet([.large])
+            .orbisBottomSheet(isPresented: $browserOpen, onDismiss: {
+                browserOwner?.dismissDownloadBrowser()
+                browserOwner = nil
+            }) {
+                if let browserOwner { DownloadBrowserView(owner: browserOwner, onDismiss: { browserOpen = false }).orbisSheet([.large]) }
             }
     }
 
@@ -64,23 +75,19 @@ struct DownloadsView: View {
 
     @ViewBuilder
     private func transferCard(_ task: FileTransfer) -> some View {
-        Group {
-            if selected.isEmpty, task.status == "completed", let path = task.localPath {
-                ShareLink(item: URL(fileURLWithPath: path)) { transferCardContent(task) }
-            } else {
-                OrbisMotionButton {
-                    if !selected.isEmpty {
-                        OrbisHaptics.selectionChanged()
-                        if !selected.insert(task.id).inserted { selected.remove(task.id) }
-                    } else if ["queued", "downloading", "verifying"].contains(task.status) {
-                        // Cancellation preserves the partial file and prevents automatic resumption.
-                        transfers.cancel(task.id)
-                    } else if task.status != "completed", store.connection == .secured {
-                        transfers.restart(task.id)
-                    }
-                } label: { transferCardContent(task) }
+        OrbisMotionButton {
+            if !selected.isEmpty {
+                OrbisHaptics.selectionChanged()
+                if !selected.insert(task.id).inserted { selected.remove(task.id) }
+            } else if task.status == "completed" {
+                if transfers.completedLocalDownload(task.id) != nil { onOpen(task.id) }
+            } else if ["queued", "downloading", "verifying"].contains(task.status) {
+                // Cancellation preserves the partial file and prevents automatic resumption.
+                transfers.cancel(task.id)
+            } else if store.connection == .secured {
+                transfers.restart(task.id)
             }
-        }
+        } label: { transferCardContent(task) }
         .buttonStyle(OrbisSelectionButtonStyle(selected: selected.contains(task.id), selecting: !selected.isEmpty))
         .highPriorityGesture(LongPressGesture().onEnded { _ in beginSelection(task.id) })
         .accessibilityIdentifier("download-card-\(task.id)")
@@ -97,7 +104,7 @@ struct DownloadsView: View {
         let actionHint: String = {
             if !selected.isEmpty { return selected.contains(task.id) ? L10n.tr("已选择") : L10n.tr("选择") }
             if active { return L10n.tr("暂停") }
-            if task.status == "completed" { return task.localPath == nil ? "" : L10n.tr("分享") }
+            if task.status == "completed" { return task.localPath == nil ? "" : L10n.tr("打开") }
             if store.connection != .secured { return L10n.tr("连接电脑后继续") }
             return failed ? L10n.tr("重试") : L10n.tr("继续")
         }()
@@ -128,62 +135,182 @@ struct DownloadsView: View {
     }
 }
 
-private struct DownloadBrowserView: View {
-    @EnvironmentObject private var store: OrbisStore
-    @EnvironmentObject private var transfers: FileTransfers
+/// FILE-BROWSER-01: direct path navigation and multi-file downloads share one browser state.
+struct DownloadBrowserView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
+    @ObservedObject var owner: HostConnection
+    let initialPath: String?
     let onDismiss: () -> Void
-    @State private var selected: BrowseEntry?
+    let onSelectPath: ((String) -> Void)?
+    @State private var selected: Set<String> = []
+    @State private var pathInput = ""
+    @FocusState private var pathFocused: Bool
+
+    init(owner: HostConnection, initialPath: String? = nil, onDismiss: @escaping () -> Void, onSelectPath: ((String) -> Void)? = nil) {
+        self.owner = owner
+        self.initialPath = initialPath
+        self.onDismiss = onDismiss
+        self.onSelectPath = onSelectPath
+    }
+
+    private var remembersPath: Bool { onSelectPath == nil }
+    private var directory: DirectoryBrowse? { owner.browse?.forDownload == true ? owner.browse : nil }
+    private var selectedFiles: [BrowseEntry] {
+        (directory?.entries ?? []).filter { !$0.isDir && selected.contains($0.id) }
+    }
+    private var selectedReference: BrowseEntry? {
+        guard onSelectPath != nil else { return selectedFiles.first }
+        return directory?.entries.first { selected.contains($0.id) }
+    }
+    private var trimmedPath: String { pathInput.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var sortedEntries: [BrowseEntry] {
+        (directory?.entries ?? []).sorted {
+            ($0.isDir ? 0 : 1, $0.name) < ($1.isDir ? 0 : 1, $1.name)
+        }
+    }
+
+    private func jumpToPath() {
+        guard !trimmedPath.isEmpty, owner.connection == .secured, directory?.loading != true else { return }
+        pathFocused = false
+        owner.browseDownloadDirectory(trimmedPath, rememberPath: remembersPath)
+    }
+
+    private func downloadSelected() {
+        guard owner.connection == .secured, directory?.loading == false, directory?.error == nil else { return }
+        if let onSelectPath {
+            guard let entry = selectedReference else { return }
+            onSelectPath(remoteBrowsePath(parent: directory?.path, name: entry.name))
+            onDismiss()
+            return
+        }
+        guard !selectedFiles.isEmpty else { return }
+        for entry in selectedFiles {
+            owner.transfers.download(path: remoteBrowsePath(parent: directory?.path, name: entry.name))
+        }
+        onDismiss()
+    }
+
+    @ViewBuilder
+    private func browserEntry(_ entry: BrowseEntry) -> some View {
+        let isSelected = selected.contains(entry.id)
+        HStack(spacing: 8) {
+            OrbisMotionButton {
+                if entry.isDir {
+                    selected.removeAll()
+                    owner.browseDownloadDirectory(remoteBrowsePath(parent: directory?.path, name: entry.name), rememberPath: remembersPath)
+                } else if onSelectPath != nil {
+                    selected = selected.contains(entry.id) ? [] : [entry.id]
+                } else if !selected.insert(entry.id).inserted {
+                    selected.remove(entry.id)
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    OrbisActionSymbol(systemName: entry.isDir ? "folder" : "doc")
+                        .foregroundStyle(OrbisPalette(scheme).accent)
+                    Group {
+                        if entry.isDir { Text(entry.name).lineLimit(1) }
+                        else { FileNameText(name: entry.name) }
+                    }
+                    .font(.orbisBody())
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if entry.isDir { OrbisActionSymbol(systemName: "chevron.right").imageScale(.small) }
+                    else { OrbisActionSymbol(systemName: "checkmark.circle.fill").opacity(isSelected ? 1 : 0) }
+                }
+                .padding(14)
+                .frame(minHeight: 52)
+            }
+            .buttonStyle(NeuButtonStyle(selected: isSelected))
+
+            if entry.isDir, onSelectPath != nil {
+                // CHAT-PATH-02: the trailing action references this folder; the main row still navigates into it.
+                OrbisMotionButton {
+                    selected = isSelected ? [] : [entry.id]
+                } label: {
+                    OrbisActionSymbol(systemName: isSelected ? "checkmark.circle.fill" : "plus.circle")
+                        .frame(width: 44, height: 52)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(NeuButtonStyle(selected: isSelected))
+                .accessibilityIdentifier("reference-directory-\(entry.name)")
+                .accessibilityLabel(L10n.tr("引用目录 {0}", entry.name))
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+    }
+
+    private var pathEntry: some View {
+        RemotePathField(text: $pathInput, current: directory?.path, loading: directory?.loading == true,
+                        enabled: owner.connection == .secured, identifier: "download-browser-path",
+                        jumpIdentifier: "download-browser-jump", focus: $pathFocused, go: jumpToPath) {
+            owner.browseDownloadDirectory(directory?.path, rememberPath: remembersPath)
+        }
+        .padding(.horizontal, 24)
+    }
+
+    private var browserContents: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                if directory?.path?.isEmpty == false {
+                    OrbisActionButton(title: L10n.tr("上一级"), symbol: "arrow.up") {
+                        selected.removeAll()
+                        owner.browseDownloadDirectory(directory?.parent, rememberPath: remembersPath)
+                    }
+                    .disabled(directory?.loading == true)
+                }
+                if let error = directory?.error {
+                    OrbisNotice(text: error, error: true)
+                    OrbisActionButton(title: L10n.tr("重新读取"), symbol: "arrow.clockwise") {
+                        owner.browseDownloadDirectory(directory?.path, rememberPath: remembersPath)
+                    }
+                } else if directory?.loading == false {
+                    ForEach(sortedEntries) { browserEntry($0) }
+                    if directory?.entries.isEmpty == true {
+                        Text(L10n.tr("此目录没有可浏览的文件或子目录"))
+                            .font(.orbisLabel())
+                            .foregroundStyle(OrbisPalette(scheme).secondary)
+                            .padding(24)
+                    }
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 10)
+        }
+        .disabled(owner.connection != .secured)
+    }
+
+    private var downloadFooter: some View {
+        OrbisActionButton(
+            title: onSelectPath != nil ? L10n.tr("引用到输入框") : selectedFiles.count > 1 ? L10n.tr("下载所选 {0} 个文件", selectedFiles.count) : L10n.tr("下载到手机"),
+            symbol: onSelectPath != nil ? "checkmark" : "arrow.down.to.line",
+            action: downloadSelected
+        )
+        .disabled((onSelectPath != nil ? selectedReference == nil : selectedFiles.isEmpty) || directory?.loading != false || directory?.error != nil || owner.connection != .secured)
+        .padding(.horizontal, 24)
+        .padding(.bottom, 24)
+    }
+
     var body: some View {
         VStack(spacing: 16) {
-            OrbisPageHeader(title: L10n.tr("浏览电脑文件"), closes: true, back: onDismiss) { EmptyView() }
-            ScrollView {
-                VStack(spacing: 14) {
-                    HStack {
-                        Text(store.browse?.path.flatMap { $0.isEmpty ? nil : $0 } ?? L10n.tr("电脑根目录")).font(.orbisCaption(mono: true)).frame(maxWidth: .infinity, alignment: .leading)
-                        ZStack {
-                            if store.browse?.loading == true { ProgressView().controlSize(.small) }
-                            else { OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("刷新目录")) { store.browseDirectory(store.browse?.path) } }
-                        }.frame(width: 48, height: 48)
-                    }
-                    if store.browse?.path?.isEmpty == false {
-                        OrbisActionButton(title: L10n.tr("上一级"), symbol: "arrow.up") { selected = nil; store.browseDirectory(store.browse?.parent) }.disabled(store.browse?.loading == true)
-                    }
-                    if let error = store.browse?.error {
-                        OrbisNotice(text: error, error: true)
-                        OrbisActionButton(title: L10n.tr("重新读取"), symbol: "arrow.clockwise") { store.browseDirectory(store.browse?.path) }
-                    } else if store.browse?.loading == false {
-                        ForEach((store.browse?.entries ?? []).sorted { ($0.isDir ? 0 : 1, $0.name) < ($1.isDir ? 0 : 1, $1.name) }) { entry in
-                            OrbisMotionButton {
-                                if entry.isDir { selected = nil; store.browseDirectory(remoteBrowsePath(parent: store.browse?.path, name: entry.name)) }
-                                else { selected = entry }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    OrbisActionSymbol(systemName: entry.isDir ? "folder" : "doc").foregroundStyle(OrbisPalette(scheme).accent)
-                                    Group {
-                                        if entry.isDir { Text(entry.name).lineLimit(1) } else { FileNameText(name: entry.name) }
-                                    }.font(.orbisBody()).frame(maxWidth: .infinity, alignment: .leading)
-                                    // Files reserve the check slot, so selecting one never shifts its name.
-                                    if entry.isDir { OrbisActionSymbol(systemName: "chevron.right").imageScale(.small) }
-                                    else { OrbisActionSymbol(systemName: "checkmark.circle.fill").opacity(selected?.id == entry.id ? 1 : 0) }
-                                }.padding(14).frame(minHeight: 52)
-                            }.buttonStyle(NeuButtonStyle(selected: selected?.id == entry.id))
-                        }
-                        if store.browse?.entries.isEmpty == true { Text(L10n.tr("此目录没有可浏览的文件或子目录")).font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary).padding(24) }
-                    }
-                }.padding(.horizontal, 24).padding(.vertical, 10)
-            }.disabled(store.connection != .secured)
-            OrbisActionButton(title: L10n.tr("下载到手机"), symbol: "arrow.down.to.line") {
-                if let selected {
-                    transfers.download(path: remoteBrowsePath(parent: store.browse?.path, name: selected.name)); onDismiss()
-                }
-            }.disabled(selected == nil || store.browse?.loading != false || store.browse?.error != nil || store.connection != .secured)
-                .padding(.horizontal, 24).padding(.bottom, 24)
-        }.background(OrbisPalette(scheme).base.ignoresSafeArea())
-            .onAppear { store.browseDirectory() }
-            .onChange(of: store.selectedHostId) { _, _ in onDismiss() }
-            .onChange(of: store.browse?.requestId) { _, _ in selected = nil }
+            OrbisPageHeader(title: L10n.tr(onSelectPath != nil ? "选择电脑上的文件或目录" : "浏览电脑文件"),
+                            closes: true, back: onDismiss) { EmptyView() }
+            pathEntry
+            browserContents
+            downloadFooter
+        }
+        .background(OrbisPalette(scheme).base.ignoresSafeArea())
+        .onChange(of: owner.connection, initial: true) { _, connection in
+            guard connection == .secured else { return }
+            if let initialPath, !initialPath.isEmpty {
+                owner.browseDownloadDirectory(initialPath, rememberPath: remembersPath)
+            } else if remembersPath {
+                owner.openDownloadBrowser()
+            } else {
+                owner.browseDownloadDirectory(nil, rememberPath: false)
+            }
+        }
+        .onChange(of: directory?.path, initial: true) { _, path in pathInput = path ?? "" }
+        .onChange(of: directory?.requestId) { _, _ in selected.removeAll() }
     }
 }
 

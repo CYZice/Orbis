@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import type { AgentKind } from "@orbis/protocol";
 import { agentKind } from "./provider-manager.js";
@@ -25,7 +25,7 @@ export type AgentInstallProgress = {
   stage: "resolving" | "downloading" | "verifying" | "activating" | "restarting" | "restartFailed" | "done" | "cancelled" | "error";
   version?: string;
   message?: string;
-  /** 已知时才带：npm 不给在途字节，所以这是“已下完的包”累加出来的。 */
+  /** 下载遥测；没有可靠总量时 totalBytes 为 0。 */
   download?: AgentDownloadProgress;
 };
 export type LocalAgent = { installed: boolean; installedButBroken: boolean; version?: string; entry?: string; error?: string };
@@ -65,6 +65,9 @@ export function compareAgentVersions(left: string, right: string): number | unde
     return x > y ? 1 : -1;
   }
   return 0;
+}
+export function meetsMinimumAgentVersion(version: unknown, minimum: string): boolean {
+  return typeof version === "string" && (compareAgentVersions(version.trim().replace(/^v/u, ""), minimum) ?? -1) >= 0;
 }
 export function extractAgentVersion(output: string): string | undefined {
   return output.match(/(?:^|[\s(])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?=[\s)]|$)/m)?.[1];
@@ -245,28 +248,34 @@ export async function installAgentPackage(
     // 逐包累加；同时采样 npm 缓存里正在写盘的字节，否则单个巨大的 tarball 会让百分比长时间卡住。
     // 任何一步不配合就只是没有数字，安装本身完全照旧。
     let plan: AgentDownloadPlan | undefined;
-    try {
-      planDir = options.planDir ?? await mkdtemp(join(tmpdir(), "orbis-plan-"));
-      plan = await (options.planDownload ?? planAgentDownload)({
-        run, npm, spec: installPackage(kind, version), planDir, signal,
-      });
-    } catch { plan = undefined; }
+    // 原位 npm 更新会重用现有依赖；空目录的闭包不能当作它的下载总量。
+    if (!external) {
+      try {
+        planDir = options.planDir ?? await mkdtemp(join(tmpdir(), "orbis-plan-"));
+        plan = await (options.planDownload ?? planAgentDownload)({
+          run, npm, spec: installPackage(kind, version), planDir, signal,
+        });
+      } catch { plan = undefined; }
+    }
     let onStderr: ((chunk: string) => void) | undefined;
-    if (plan !== undefined && plan.totalBytes > 0) {
+    if (plan !== undefined) {
       report("downloading", version, { receivedBytes: 0, totalBytes: plan.totalBytes, donePackages: 0, totalPackages: plan.packages.length });
       const track = createAgentDownloadTracker(plan);
       const meter = createAgentDownloadMeter(plan.totalBytes, plan.packages.length);
       let completedBytes = 0, donePackages = 0, inflightBytes = 0, lastReported = 0;
       const publish = (): void => {
+        const now = Date.now();
+        if (now - lastReported < 400 && donePackages < plan.packages.length) return;
         const progress = meter(completedBytes, inflightBytes, donePackages);
         if (progress === undefined) return;
-        const now = Date.now();
-        if (now - lastReported < 400 && progress.donePackages < progress.totalPackages) return;
         lastReported = now;
         report("downloading", version, progress);
       };
+      let pendingLine = "";
       onStderr = (chunk: string) => {
-        for (const line of chunk.split("\n")) {
+        const lines = (pendingLine + chunk).split("\n");
+        pendingLine = (lines.pop() ?? "").slice(-16_384);
+        for (const line of lines) {
           const progress = track(line);
           if (progress === undefined) continue;
           completedBytes = progress.receivedBytes; donePackages = progress.donePackages;
@@ -280,12 +289,13 @@ export async function installAgentPackage(
         if (cacheDir !== undefined) sampleInflightBytes = () => npmCacheInflightBytes(cacheDir);
       }
       if (sampleInflightBytes !== undefined) {
-        const timer = setInterval(() => { void sampleInflightBytes!().then(bytes => { inflightBytes = bytes; publish(); }).catch(() => undefined); }, 500);
-        stopSampling = () => clearInterval(timer);
+        let sampling = true;
+        const timer = setInterval(() => { void sampleInflightBytes!().then(bytes => { if (sampling) { inflightBytes = bytes; publish(); } }).catch(() => undefined); }, 500);
+        stopSampling = () => { sampling = false; clearInterval(timer); };
       }
     }
     try {
-      await run(npm.command, [...npm.args, "install", ...(external ? ["--global"] : []), "--prefix", prefix, "--include=optional", "--no-audit", "--no-fund", "--fetch-timeout=60000", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=10000", "--", installPackage(kind, version)], { signal, timeout: 1_800_000, cwd: prefix, ...(onStderr === undefined ? {} : { onStderr }) });
+      await run(npm.command, [...npm.args, "install", ...(external ? ["--global"] : []), "--prefix", prefix, "--include=optional", ...(onStderr ? ["--loglevel=http"] : []), "--no-audit", "--no-fund", "--fetch-timeout=60000", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=10000", "--", installPackage(kind, version)], { signal, timeout: 1_800_000, cwd: prefix, ...(onStderr === undefined ? {} : { onStderr }) });
     } finally {
       stopSampling?.();
     }
@@ -350,7 +360,7 @@ export async function fetchNpmLatestVersion(packageName: string, signal?: AbortS
 
 export async function queryAgentStatus(kind: InstallableAgentKind, root: string, local: LocalAgent, checkLatest = false): Promise<AgentInstallStatus> {
   const installations = await listManagedAgentInstallations(kind, root);
-  const packageEntry = local.entry && installationSource(local.entry, root) !== "managed" && (kind === "pi" || kind === "dsh")
+  const packageEntry = local.entry && installationSource(local.entry, root) !== "managed" && kind !== "codexDesktop"
     ? (await resolveAgentPackage(kind, local.entry))?.entry ?? local.entry : local.entry;
   const status: AgentInstallStatus = { ...local, kind, package: agentPackages[kind], updateAvailable: false, installationSource: installationSource(packageEntry, root), installations, copies: [] };
   if (status.installationSource === "npm" && packageEntry) {
@@ -372,47 +382,7 @@ export async function queryAgentStatus(kind: InstallableAgentKind, root: string,
   return status;
 }
 
-/** Enumerate CLI copies in PATH order, including npm packages whose entry is missing.
- * Windows standalone Codex installs expose codex.exe, not an npm JS entry. */
+/** List terminal CLI copies; Desktop app presence is detected independently. */
 export async function findAgentCopies(kind: InstallableAgentKind, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): Promise<{ entry: string; version?: string }[]> {
-  if (kind === "pi" || kind === "dsh") return findExternalAgentEntries(kind, env, platform);
-  const roots = (env.PATH ?? env.Path ?? "").split(platform === "win32" ? ";" : ":").map(value => value.trim().replace(/^"|"$/g, "")).filter(Boolean);
-  const nativeCodex = platform === "win32" && (kind === "codex" || kind === "codexDesktop");
-  if (nativeCodex) {
-    // A running Host can have the PATH from before `irm ... | iex`. Keep the
-    // installer's stable junctions so its next update remains selected.
-    const home = env.USERPROFILE || homedir();
-    const current = join(env.CODEX_HOME || join(home, ".codex"), "packages", "standalone", "current");
-    if (env.CODEX_INSTALL_DIR?.trim()) roots.push(env.CODEX_INSTALL_DIR);
-    roots.push(join(env.LOCALAPPDATA || join(home, "AppData", "Local"), "Programs", "OpenAI", "Codex", "bin"),
-      join(current, "bin"), current);
-  }
-  if (env.APPDATA) roots.push(join(env.APPDATA, "npm"));
-  const copies: { entry: string; version?: string }[] = []; const seen = new Set<string>();
-  for (const dir of roots) {
-    if (nativeCodex) {
-      // .exe precedes npm's .cmd within a Windows PATH directory. Never take
-      // Orbis's codex.cmd as a standalone entry (that would recurse into Host).
-      const entry = join(dir, "codex.exe");
-      try {
-        const actual = (await realpath(entry)).toLowerCase();
-        if (!seen.has(actual)) { seen.add(actual); copies.push({ entry }); }
-      } catch { /* No native CLI at this PATH entry. */ }
-    }
-    // POSIX PATH has <prefix>/bin; npm packages live in <prefix>/lib/node_modules.
-    const modules = platform === "win32" ? [join(dir, "node_modules")]
-      : [join(dir, "node_modules"), ...(basename(dir) === "bin" ? [globalModulesDir(dirname(dir), platform)] : [])];
-    for (const modulesDir of modules) {
-      const packageRoot = join(modulesDir, agentPackages[kind]);
-      try {
-        const actual = (await realpath(packageRoot)).toLowerCase();
-        if (seen.has(actual)) continue;
-        seen.add(actual);
-        const manifest = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8")) as { version?: string; name?: string };
-        if (manifest.name !== agentPackages[kind]) continue;
-        copies.push({ entry: join(packageRoot, agentEntries[kind]), ...(typeof manifest.version === "string" ? { version: manifest.version } : {}) });
-      } catch { /* Not installed at this PATH entry. */ }
-    }
-  }
-  return copies;
+  return findExternalAgentEntries(kind === "codexDesktop" ? "codex" : kind, env, platform);
 }

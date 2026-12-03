@@ -19,6 +19,7 @@ class ProviderDialInstrumentedTest {
     @get:Rule val compose = createComposeRule()
     private val changes = mutableListOf<Pair<AgentProvider,String?>>()
     private val queries = mutableListOf<AgentProvider>()
+    private val enablementChanges = mutableListOf<Triple<String, Boolean, AgentDialReview?>>()
     private var keyboard: androidx.compose.ui.input.InputModeManager? = null
     private fun profiles(kind: String) = listOf(
         AgentProvider("$kind-local",kind,"本机配置",true,kind=="pi",official=true,subscriptionSupported=kind=="codex"),
@@ -62,21 +63,179 @@ class ProviderDialInstrumentedTest {
         compose.runOnIdle { assertEquals(listOf(profiles("codex")[1] to "dial-host"),changes) }
         capture("light")
     }
+    /** AGENT-DIAL-04: facts growing below the dial scroll in their own share; the disc never moves or resizes. */
+    @Test fun dialKeepsItsFrameWhenTheFactsBelowGrow() {
+        val state = mutableStateOf(ready())
+        show(state)
+        val before = compose.onNodeWithTag("provider-dual-dial").fetchSemanticsNode().boundsInRoot
+        compose.runOnIdle { state.value = state.value.copy(providerCatalogProblems = mapOf("codex" to
+            List(12) { "无法读取供应商目录" }.joinToString("，"))) }
+        compose.onNodeWithTag("provider-catalog-problem").assertExists()
+        assertEquals(before, compose.onNodeWithTag("provider-dual-dial").fetchSemanticsNode().boundsInRoot)
+    }
+    private fun managedDial(vararg rows: AgentEnablementRow): SemanticsNodeInteraction {
+        val revision = 5L
+        val list = rows.toList()
+        compose.setContent { OrbisTheme {
+            ProviderDialScreen(ready().copy(agentEnablementAvailable = true, agentEnablementRevision = revision, agentEnablementRows = list,
+                agentDial = AgentDialSync(cached = AgentDialSnapshot(revision, list), synchronized = true)),
+                emptyList(), {}, {}, { provider, host -> changes += provider to host }, { _, _ -> }, showBack = false,
+                onAgentEnabled = { _, kind, target, review, _ -> enablementChanges += Triple(kind, target, review) })
+        } }
+        return compose.onNodeWithTag("provider-dual-dial")
+    }
+    private fun pinGeometry(dial: SemanticsNodeInteraction): DualDialGeometry {
+        val bounds = dial.fetchSemanticsNode().boundsInRoot
+        return with(compose.density) { DualDialGeometry.measure(bounds.width.toDp().value, bounds.height.toDp().value) }
+    }
+
+    /** AGENT-DIAL-06: a pin edit started while the ring is still turning reaches the Agent heading for the gate. */
+    @Test fun pinDuringAgentSettleDisablesTheTappedAgentNotTheFirst() {
+        val dial = managedDial(AgentEnablementRow("codex", "Codex CLI", true), AgentEnablementRow("openclaw", "OpenClaw", true))
+        val g = pinGeometry(dial)
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag("provider-agent-openclaw").performTouchInput { click() }
+        compose.mainClock.advanceTimeBy(120)
+        // The ring is still turning, but the tapped Agent is already the selection.
+        compose.onNodeWithTag("provider-agent-reel")
+            .assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "OpenClaw"))
+        val turning = compose.onNodeWithTag("provider-agent-reel").fetchSemanticsNode()
+            .config[androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo].current
+        assertTrue("ring must still be between detents ($turning)", turning > 0.01f && turning < 0.99f)
+        val socket = with(compose.density) { androidx.compose.ui.geometry.Offset((g.pinStart + g.pinTravel).dp.toPx(), g.cy.dp.toPx()) }
+        val travel = with(compose.density) { g.pinTravel.dp.toPx() }
+        dial.performTouchInput { down(socket); moveTo(socket + androidx.compose.ui.geometry.Offset(-travel * 0.8f, 0f), 250); up() }
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        compose.runOnIdle { assertEquals(listOf(Triple("openclaw", false, null)), enablementChanges) }
+    }
+
+    /** AGENT-DIAL-08: while held, the pin sits under the finger along the whole groove, not at a stop short of it. */
+    @Test fun heldPinFollowsTheFingerAlongTheWholeGroove() {
+        val dial = managedDial(AgentEnablementRow("codex", "Codex CLI", true), AgentEnablementRow("openclaw", "OpenClaw", true))
+        val g = pinGeometry(dial)
+        val socket = with(compose.density) { androidx.compose.ui.geometry.Offset((g.pinStart + g.pinTravel).dp.toPx(), g.cy.dp.toPx()) }
+        val travel = with(compose.density) { g.pinTravel.dp.toPx() }
+        dial.performTouchInput { down(socket); moveTo(socket + androidx.compose.ui.geometry.Offset(-travel * 0.9f, 0f), 250) }
+        val pin = compose.onNodeWithTag("provider-agent-codex").fetchSemanticsNode().boundsInRoot.center.x
+        val expected = with(compose.density) { (g.pinStart + g.pinTravel * 0.1f).dp.toPx() }
+        assertEquals(expected, pin, with(compose.density) { 2.dp.toPx() })
+        dial.performTouchInput { up() }
+        compose.runOnIdle { assertEquals(listOf(Triple("codex", false, null)), enablementChanges) }
+    }
+
+    /** AGENT-DIAL-09: a touch on the pin grabs it, even when the thumb first moves more down than across. */
+    @Test fun pinGrabbedOnTheKnobFollowsEvenWhenTheSwipeStartsDiagonally() {
+        val dial = managedDial(AgentEnablementRow("codex", "Codex CLI", true), AgentEnablementRow("openclaw", "OpenClaw", true))
+        val g = pinGeometry(dial)
+        val socket = with(compose.density) { androidx.compose.ui.geometry.Offset((g.pinStart + g.pinTravel).dp.toPx(), g.cy.dp.toPx()) }
+        val (travel, drift) = with(compose.density) { g.pinTravel.dp.toPx() to 12.dp.toPx() }
+        dial.performTouchInput {
+            down(socket)
+            moveTo(socket + androidx.compose.ui.geometry.Offset(-drift * 0.5f, drift), 80)
+            moveTo(socket + androidx.compose.ui.geometry.Offset(-travel * 0.9f, drift * 2), 250)
+        }
+        val pin = compose.onNodeWithTag("provider-agent-codex").fetchSemanticsNode().boundsInRoot.center.x
+        assertEquals(with(compose.density) { (g.pinStart + g.pinTravel * 0.1f).dp.toPx() }, pin, with(compose.density) { 2.dp.toPx() })
+        dial.performTouchInput { up() }
+        compose.runOnIdle { assertEquals(listOf(Triple("codex", false, null)), enablementChanges) }
+        compose.onNodeWithTag("provider-agent-reel")
+            .assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex CLI"))
+    }
+
+    /** AGENT-DIAL-10: after the ring turns to another Agent, that Agent's pin still follows the finger. */
+    @Test fun pinFollowsAfterTurningToAnotherAgent() {
+        val dial = managedDial(AgentEnablementRow("codex", "Codex CLI", true), AgentEnablementRow("openclaw", "OpenClaw", true))
+        val g = pinGeometry(dial)
+        // Turn the ring with a finger first, as a person does: the dial's pointer handler starts on this touch.
+        val slot = with(compose.density) { androidx.compose.ui.geometry.Offset((g.cx + g.agentRadius).dp.toPx(), g.cy.dp.toPx()) }
+        val step = with(compose.density) { 84.dp.toPx() }
+        dial.performTouchInput { down(slot); moveTo(slot + androidx.compose.ui.geometry.Offset(0f, -step * 0.35f), 200) }
+        capture("ring-turning")
+        dial.performTouchInput { moveTo(slot + androidx.compose.ui.geometry.Offset(0f, -step), 300); up() }
+        compose.waitForIdle()
+        compose.onNodeWithTag("provider-agent-reel")
+            .assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "OpenClaw"))
+        val socket = with(compose.density) { androidx.compose.ui.geometry.Offset((g.pinStart + g.pinTravel).dp.toPx(), g.cy.dp.toPx()) }
+        val travel = with(compose.density) { g.pinTravel.dp.toPx() }
+        dial.performTouchInput { down(socket); moveTo(socket + androidx.compose.ui.geometry.Offset(-travel * 0.9f, 0f), 250) }
+        val pin = compose.onNodeWithTag("provider-agent-openclaw").fetchSemanticsNode().boundsInRoot.center.x
+        assertEquals(with(compose.density) { (g.pinStart + g.pinTravel * 0.1f).dp.toPx() }, pin, with(compose.density) { 2.dp.toPx() })
+        dial.performTouchInput { up() }
+        compose.runOnIdle { assertEquals(listOf(Triple("openclaw", false, null)), enablementChanges) }
+    }
+
+    /** AGENT-DIAL-06: a swipe that leaves the groove abandons the pin edit, however far it travelled sideways. */
+    @Test fun swipeLeavingTheGrooveNeverSwitchesAnAgent() {
+        val dial = managedDial(AgentEnablementRow("codex", "Codex CLI", true), AgentEnablementRow("openclaw", "OpenClaw", true))
+        val g = pinGeometry(dial)
+        val socket = with(compose.density) { androidx.compose.ui.geometry.Offset((g.pinStart + g.pinTravel).dp.toPx(), g.cy.dp.toPx()) }
+        val travel = with(compose.density) { g.pinTravel.dp.toPx() }
+        val escape = with(compose.density) { (AgentDialPin.ESCAPE + 24f).dp.toPx() }
+        dial.performTouchInput {
+            down(socket)
+            moveTo(socket + androidx.compose.ui.geometry.Offset(-travel * 0.8f, 0f), 200)
+            moveTo(socket + androidx.compose.ui.geometry.Offset(-travel * 0.8f, escape), 200)
+            up()
+        }
+        compose.runOnIdle { assertTrue(enablementChanges.isEmpty()) }
+    }
+
+    /** AGENT-DIAL-05: quota, running sessions, an empty disabled slot and error prompts never move the action between Agents. */
+    @Test fun actionHoldsItsPlaceAcrossAgentsWithDifferentFacts() {
+        val revision = 3L
+        val rows = listOf(AgentEnablementRow("codex", "Codex CLI", true), AgentEnablementRow("claude", "Claude Code", true),
+            AgentEnablementRow("dsh", "DeepSeek", false), AgentEnablementRow("pi", "Pi", true))
+        val session = RuntimeSummary("claude-run", "Claude", "/repo", "idle", sessionId = "claude-session", agentKind = "claude", sessionName = "Refactor")
+        show(mutableStateOf(ready().copy(agentEnablementAvailable = true, agentEnablementRevision = revision, agentEnablementRows = rows,
+            agentDial = AgentDialSync(cached = AgentDialSnapshot(revision, rows), synchronized = true),
+            runtimes = mapOf(session.runtimeId to session), providerCatalogProblems = mapOf("pi" to "无法读取供应商目录"))))
+        fun actionTop(index: Int): Float {
+            progress("provider-agent-reel", index.toFloat())
+            return compose.onNodeWithTag("provider-apply").fetchSemanticsNode().boundsInRoot.top
+        }
+        val codex = actionTop(0)
+        compose.onNodeWithTag("provider-quota-five_hour").assertExists()
+        assertEquals(codex, actionTop(1), 0.5f)
+        compose.onNodeWithTag("provider-running-sessions").assertExists()
+        assertEquals(codex, actionTop(2), 0.5f)
+        compose.onNodeWithText("启用 DeepSeek").assertExists()
+        assertEquals(codex, actionTop(3), 0.5f)
+        // The first prompt sits on the line under the action and stays in view without scrolling.
+        val action = compose.onNodeWithTag("provider-apply").fetchSemanticsNode().boundsInRoot
+        val problem = compose.onNodeWithTag("provider-catalog-problem").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(problem.top >= action.bottom)
+        assertTrue(problem.bottom <= compose.onRoot().fetchSemanticsNode().boundsInRoot.bottom)
+    }
     /** S36 / SC57: refresh is not hidden once a reading exists; each tap reaches a new query and failures stay visible. */
     @Test fun quotaRefreshStaysAvailableAfterTheFirstReading() {
-        val reading=SubscriptionQuota(1_000,listOf(SubscriptionWindow("five_hour",82.0,null),SubscriptionWindow("seven_day",35.0,null)))
-        val state=mutableStateOf(ready().copy(subscriptionQuotas=mapOf("codex" to ProviderQuotaSnapshot("codex-local",reading))))
+        val provider = profiles("codex").first()
+        val reading = SubscriptionQuota(1_000, listOf(SubscriptionWindow("five_hour", 82.0, null), SubscriptionWindow("seven_day", 35.0, null)))
+        val state = mutableStateOf(ready().copy(subscriptionQuotas = mapOf("codex" to ProviderQuotaSnapshot(provider.id, reading))))
         show(state)
         repeat(2) { compose.onNodeWithTag("provider-query").assertIsEnabled().performClick() }
-        compose.runOnIdle { assertEquals(listOf("codex-local","codex-local"),queries.map { it.id }) }
-        compose.runOnIdle { state.value=state.value.copy(agentProviders=state.value.agentProviders.copy(hostId="dial-host",
-            quotaRequestId="query",quotaProviderId="codex-local",quotaKind="codex")) }
+        compose.runOnIdle {
+            assertEquals(listOf(provider.id, provider.id), queries.map { it.id })
+            state.value = state.value.beginSubscriptionQuery(provider, "query")
+        }
         compose.onNodeWithTag("provider-query").assertIsNotEnabled()
         compose.onAllNodesWithText("查询中").assertCountEquals(2)
-        compose.runOnIdle { state.value=state.value.copy(agentProviders=state.value.agentProviders.copy(quotaRequestId=null),
-            subscriptionQuotas=mapOf("codex" to ProviderQuotaSnapshot("codex-local",reading,"登录过期"))) }
-        compose.onNodeWithTag("provider-quota-error").assertTextEquals("登录过期")
-        compose.onNodeWithTag("provider-query").assertIsEnabled()
+        compose.runOnIdle { state.value = state.value.failSubscriptionQuery("query", "登录过期，请重新登录电脑端") }
+        compose.onNodeWithText("登录过期，请重新登录电脑端").assertIsDisplayed()
+        val error = compose.onNodeWithTag("provider-quota-error").fetchSemanticsNode().boundsInRoot
+        for (name in listOf("five_hour", "seven_day")) {
+            val quota = compose.onNodeWithTag("provider-quota-$name").fetchSemanticsNode().boundsInRoot
+            assertTrue("$name ($quota) must sit above the error ($error)", quota.bottom <= error.top)
+        }
+        compose.onNodeWithText("82%").assertIsDisplayed()
+        compose.onNodeWithText("35%").assertIsDisplayed()
+        progress("provider-arc", 1f)
+        compose.onNodeWithTag("provider-quota-error").assertDoesNotExist()
+        progress("provider-arc", 0f)
+        compose.onNodeWithTag("provider-quota-error").assertIsDisplayed()
+        compose.onNodeWithTag("provider-query").assertIsEnabled().performClick()
+        compose.runOnIdle { state.value = state.value.beginSubscriptionQuery(provider, "retry") }
+        compose.onNodeWithTag("provider-quota-error").assertDoesNotExist()
     }
     @Test fun hostChangesAndDisconnectionCannotConfirmAStalePreview() {
         val state=mutableStateOf(ready());show(state)
@@ -126,6 +285,48 @@ class ProviderDialInstrumentedTest {
             .assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "DeepSeek"))
         dragOuterRingToSecondProfile()
         compose.runOnIdle { assertTrue(changes.isEmpty()) }
+    }
+
+    /** AGENT-DIAL-01: wheel navigation cannot commit; only an armed, horizontal pin release sends a choice. */
+    @Test fun pinRequiresPastMidpointHorizontalReleaseAndKeepsItsChannelSeparate() {
+        val revision = 7L
+        val rows = listOf(AgentEnablementRow("pi", "Pi", true), AgentEnablementRow("codex", "Codex CLI", false))
+        val state = ready().copy(agentEnablementAvailable = true, agentEnablementRevision = revision, agentEnablementRows = rows,
+            agentDial = AgentDialSync(cached = AgentDialSnapshot(revision, rows), synchronized = true))
+        compose.setContent { OrbisTheme {
+            ProviderDialScreen(state, emptyList(), {}, {}, { provider, host -> changes += provider to host }, { _, _ -> },
+                showBack = false, onAgentEnabled = { _, kind, target, review, _ -> enablementChanges += Triple(kind, target, review) })
+        } }
+        compose.onNodeWithTag("provider-summary").assertExists()
+        val dial = compose.onNodeWithTag("provider-dual-dial")
+        val bounds = dial.fetchSemanticsNode().boundsInRoot
+        val geometry = with(compose.density) { DualDialGeometry.measure(bounds.width.toDp().value, bounds.height.toDp().value) }
+        val x = with(compose.density) { (geometry.pinStart + geometry.pinTravel / 2).dp.toPx() }
+        val y = with(compose.density) { geometry.cy.dp.toPx() }
+        val travel = with(compose.density) { geometry.pinTravel.dp.toPx() }
+        dial.performTouchInput {
+            down(androidx.compose.ui.geometry.Offset(x, y))
+            moveTo(androidx.compose.ui.geometry.Offset(x + travel * 0.4f, y), 250)
+            up()
+        }
+        compose.runOnIdle { assertTrue(enablementChanges.isEmpty()) }
+        dial.performTouchInput {
+            down(androidx.compose.ui.geometry.Offset(x, y))
+            moveTo(androidx.compose.ui.geometry.Offset(x + travel * 0.8f, y), 250)
+            up()
+        }
+        compose.runOnIdle {
+            assertEquals(listOf(Triple("pi", false, null)), enablementChanges)
+            assertTrue(changes.isEmpty())
+        }
+        val selection = compose.onNodeWithTag("provider-agent-reel")
+        selection.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(1f)) }
+        compose.waitForIdle()
+        compose.runOnIdle {
+            assertEquals(1, enablementChanges.size)
+            assertEquals("codex", enablementChanges.single().first)
+            assertTrue(changes.isEmpty())
+        }
     }
 
     /** SC63: every Agent's ring follows the finger before release, then supports a reverse drag. */

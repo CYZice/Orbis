@@ -85,6 +85,256 @@ private final class SingleCommitGate: @unchecked Sendable {
 
 @Suite("Native app state") @MainActor
 struct StoreTests {
+    // Published Hosts can send translated labels; display names still follow the known wire kinds.
+    @Test func agentExtensionsNegotiateParseSanitizedSnapshotAndGuardRevision() async throws {
+        let offer: [String: Any] = ["hostFeatures": ["device.features", "agent.extensions.v1"], "dshDesktop": NSNull()]
+        #expect(deviceAgentFeatures(offer).contains("agent.extensions.v1"))
+        #expect(!readyAdmitsAgentExtensions(offer))
+
+        let (store, transport) = setup()
+        let owner = store.activeConnection
+        await transport.emit([
+            "type": "device.ready",
+            "runtimes": [],
+            "dshDesktop": NSNull(),
+            "hostFeatures": ["device.features", "agent.extensions.v1"],
+            "deviceFeatures": ["agent.extensions.v1"],
+        ])
+        #expect(owner.agentExtensionsAvailable)
+        let initialReadId = try #require(transport.sent.last { $0["type"] as? String == "agent.extensions.read" }?["requestId"] as? String)
+        #expect(owner.agentExtensionsRequestId == initialReadId)
+
+        func makeSnapshot(_ revision: Int, mcpState: String = "synced", skillState: String = "drifted") -> [String: Any] {
+            [
+                "revision": revision,
+                "skillDeployMode": "auto",
+                "targets": [[
+                    "target": "claude",
+                    "installed": true,
+                    "remote": false,
+                    "supportsMcp": true,
+                    "supportsSkills": true,
+                    "mcpReloadEffect": "next_session",
+                    "skillReloadEffect": "next_session",
+                ]],
+                "skills": [[
+                    "id": "code-review",
+                    "directory": "code-review",
+                    "name": "Code Review",
+                    "source": "manual",
+                    "targets": [["target": "claude", "enabled": true, "state": skillState]],
+                ]],
+                "mcpServers": [[
+                    "id": "ctx7",
+                    "name": "Context7",
+                    "transport": "stdio",
+                    "endpointSummary": "stdio: npx",
+                    "envKeys": ["CTX7_API_KEY"],
+                    "headerKeys": [],
+                    "source": "cc-switch",
+                    "targets": [["target": "claude", "enabled": true, "state": mcpState]],
+                ]],
+                "unmanaged": [[
+                    "kind": "skill",
+                    "target": "openclaw",
+                    "id": "local-helper",
+                    "name": "Local Helper",
+                ]],
+            ]
+        }
+
+        await transport.emit(["type": "agent.extensions.snapshot", "requestId": initialReadId, "snapshot": makeSnapshot(4)])
+        #expect(owner.agentExtensionsRequestId == nil)
+        #expect(owner.agentExtensionsSnapshot?.revision == 4)
+        #expect(owner.agentExtensionsSnapshot?.driftedCount == 1)
+        #expect(owner.agentExtensionsSnapshot?.mcpServers.first?.envKeys == ["CTX7_API_KEY"])
+        #expect(owner.agentExtensionsSnapshot?.unmanaged.first?.target == "openclaw")
+
+        // Stale broadcast must not regress revision
+        await transport.emit(["type": "agent.extensions.snapshot", "snapshot": makeSnapshot(2)])
+        #expect(owner.agentExtensionsSnapshot?.revision == 4)
+
+        // Toggle MCP sends expectedRevision = 4
+        owner.toggleExtensionMcp(serverId: "ctx7", target: "claude", enabled: false)
+        let toggleMsg = try #require(transport.sent.last { $0["type"] as? String == "agent.extensions.mcp.toggle" })
+        #expect(toggleMsg["expectedRevision"] as? Int == 4)
+        #expect(toggleMsg["serverId"] as? String == "ctx7")
+        #expect(toggleMsg["enabled"] as? Bool == false)
+        await transport.emit([
+            "type": "agent.extensions.result",
+            "requestId": toggleMsg["requestId"]!,
+            "status": "applied",
+            "snapshot": makeSnapshot(5, skillState: "drifted"),
+        ])
+        #expect(owner.agentExtensionsSnapshot?.revision == 5)
+        #expect(owner.agentExtensionsRequestId == nil)
+
+        // Resync sends expectedRevision = 5
+        owner.resyncAgentExtensions(target: nil)
+        let resyncMsg = try #require(transport.sent.last { $0["type"] as? String == "agent.extensions.resync" })
+        #expect(resyncMsg["expectedRevision"] as? Int == 5)
+        await transport.emit([
+            "type": "agent.extensions.result",
+            "requestId": resyncMsg["requestId"]!,
+            "status": "conflict",
+            "message": "扩展配置已在其他设备或桌面端更新，请刷新后重试",
+            "snapshot": makeSnapshot(6, skillState: "synced"),
+        ])
+        #expect(owner.agentExtensionsSnapshot?.revision == 6)
+        #expect(owner.agentExtensionsSnapshot?.driftedCount == 0)
+        #expect(owner.agentExtensionsNotice == "扩展配置已在其他设备或桌面端更新，请刷新后重试")
+
+        transport.state?(.offline, nil)
+        #expect(!owner.agentExtensionsAvailable)
+        #expect(owner.agentExtensionsSnapshot == nil)
+    }
+
+    @Test func olderHostLabelsDoNotChangeDesktopProductNames() async throws {
+        let (store, transport) = setup()
+        await transport.emit(["type": "device.ready", "runtimes": [], "dshDesktop": NSNull(),
+            "hostFeatures": ["device.features", "agent.enablement.v1"], "deviceFeatures": ["agent.enablement.v1"]])
+        let read = try #require(transport.sent.last { $0["type"] as? String == "agent.enablement.read" }?["requestId"])
+        let agents: [[String: Any]] = [
+            ["kind": "codexDesktop", "label": "Codex 桌面版", "enabled": true],
+            ["kind": "dshDesktop", "label": "DeepSeek 桌面版", "enabled": false],
+            ["kind": "kimiCodeDesktop", "label": "Kimi Code 桌面版", "enabled": true],
+            ["kind": "futureAgent", "label": "Future Agent", "enabled": false],
+        ]
+        await transport.emit(["type": "agent.enablement.snapshot", "requestId": read,
+            "snapshot": ["revision": 1, "agents": agents]])
+        let rows = store.activeConnection.agentEnablementRows
+        #expect(rows.map(\.label) == ["Codex Desktop", "DeepSeek Desktop", "Kimi Code Desktop", "Future Agent"])
+        #expect(rows.map(\.enabled) == [true, false, true, false])
+    }
+
+    @Test func agentEnablementWaitsForHostAndRejectsStaleSettings() async throws {
+        let (store, transport) = setup()
+        let owner = store.activeConnection
+        await transport.ready([])
+        #expect(!owner.agentEnablementAvailable)
+        await transport.emit(["type": "device.ready", "runtimes": [], "dshDesktop": NSNull(),
+            "hostFeatures": ["device.features", "agent.enablement.v1"], "deviceFeatures": ["agent.enablement.v1"]])
+        let read = try #require(transport.sent.last { $0["type"] as? String == "agent.enablement.read" }?["requestId"])
+        func snapshot(_ revision: Int, _ enabled: Bool) -> [String: Any] {
+            ["revision": revision, "agents": [["kind": "futureAgent", "label": "Future Agent", "enabled": enabled]]]
+        }
+        await transport.emit(["type": "agent.enablement.snapshot", "requestId": read, "snapshot": snapshot(1, false)])
+        #expect(owner.enabledAgentKinds == [])
+        let oldCount = transport.sent.count
+        owner.createSession(agentKind: "futureAgent", cwd: "/repo")
+        #expect(transport.sent.count == oldCount)
+        owner.setAgentEnabled("futureAgent", enabled: true, expectedRevision: 1)
+        let write = try #require(transport.sent.last { $0["type"] as? String == "agent.enablement.write" })
+        #expect(write["expectedRevision"] as? Int == 1)
+        #expect(owner.agentEnablementRows.first?.enabled == false)
+        await transport.emit(["type": "agent.enablement.result", "requestId": write["requestId"]!, "status": "applied", "snapshot": snapshot(2, true)])
+        await transport.emit(["type": "agent.enablement.snapshot", "snapshot": snapshot(1, false)])
+        #expect(owner.agentEnablementPending == nil)
+        #expect(owner.agentEnablementRows.first?.enabled == true)
+        #expect(owner.enabledAgentKinds == ["futureAgent"])
+        transport.state?(.offline, nil)
+        #expect(!owner.agentEnablementAvailable)
+        #expect(owner.agentEnablementRows.isEmpty)
+        #expect(owner.enabledAgentKinds == nil)
+    }
+
+    // AGENT-DIAL-01: correlated receipts settle presentation; a broadcast is immediately authoritative for policy.
+    @Test func agentDialHoldsItsOwnPinAndDoesNotReplayAfterReconnect() async throws {
+        let (store, transport) = setup()
+        let owner = store.activeConnection
+        let features = ["agent.enablement.v1", "agent.enablement.review.v1"]
+        func ready() async {
+            await transport.emit(["type": "device.ready", "runtimes": [], "dshDesktop": NSNull(),
+                                  "hostFeatures": ["device.features"] + features, "deviceFeatures": features])
+        }
+        func snapshot(_ revision: Int, pi: Bool, codex: Bool) -> [String: Any] {
+            ["revision": revision, "agents": [["kind": "pi", "label": "Pi", "enabled": pi], ["kind": "codex", "label": "Codex CLI", "enabled": codex]]]
+        }
+        await ready()
+        let initialRead = try #require(owner.agentEnablementPending)
+        await transport.emit(["type": "agent.enablement.snapshot", "requestId": initialRead, "snapshot": snapshot(1, pi: true, codex: false)])
+        owner.setAgentEnabled("pi", enabled: false)
+        let off = try #require(owner.agentEnablementPending)
+        owner.setAgentEnabled("codex", enabled: true)
+        #expect(owner.agentDialQueued("codex"))
+        let applied = snapshot(2, pi: false, codex: false)
+        await transport.emit(["type": "agent.enablement.snapshot", "snapshot": applied])
+        #expect(owner.enabledAgentKinds == [])
+        #expect(owner.agentDialVisualEnabled("pi", committed: false))
+        #expect(owner.agentEnablementPending == off)
+        await transport.emit(["type": "agent.enablement.result", "requestId": off, "status": "applied", "snapshot": applied])
+        #expect(!owner.agentDialVisualEnabled("pi", committed: false))
+        #expect(owner.agentDialNotice?.revision == 2)
+        let enable = try #require(transport.sent.last { $0["type"] as? String == "agent.enablement.write" })
+        #expect(enable["kind"] as? String == "codex")
+        #expect(enable["expectedRevision"] as? Int == 2)
+        owner.setAgentEnabled("pi", enabled: true, expectedRevision: 2)
+        #expect(owner.agentDialQueued("pi"))
+        transport.state?(.offline, nil)
+        #expect(!owner.agentDialCanEdit && owner.agentDialQueue.isEmpty && owner.enabledAgentKinds == nil)
+        #expect(owner.agentDialCached?.count == 2)
+        await ready()
+        let reread = try #require(owner.agentEnablementPending)
+        let recovered = snapshot(3, pi: false, codex: true)
+        await transport.emit(["type": "agent.enablement.result", "requestId": enable["requestId"]!, "status": "applied", "snapshot": recovered])
+        #expect(owner.agentEnablementRevision == nil)
+        #expect(!owner.agentDialCanEdit)
+        await transport.emit(["type": "agent.enablement.snapshot", "requestId": reread, "snapshot": recovered])
+        #expect(owner.agentDialCanEdit && owner.enabledAgentKinds == ["codex"])
+        #expect(transport.sent.filter { $0["type"] as? String == "agent.enablement.write" }.count == 2)
+    }
+
+    @Test func lateAppliedReceiptCannotMoveThePolicyBehindANewerBroadcast() async throws {
+        let (store, transport) = setup()
+        let owner = store.activeConnection
+        let features = ["agent.enablement.v1", "agent.enablement.review.v1"]
+        await transport.emit(["type": "device.ready", "runtimes": [], "dshDesktop": NSNull(),
+                              "hostFeatures": ["device.features"] + features, "deviceFeatures": features])
+        let read = try #require(owner.agentEnablementPending)
+        func snapshot(_ revision: Int, _ pi: Bool) -> [String: Any] {
+            ["revision": revision, "agents": [["kind": "pi", "label": "Pi", "enabled": pi]]]
+        }
+        await transport.emit(["type": "agent.enablement.snapshot", "requestId": read, "snapshot": snapshot(1, true)])
+        owner.setAgentEnabled("pi", enabled: false)
+        let write = try #require(owner.agentEnablementPending)
+        await transport.emit(["type": "agent.enablement.snapshot", "snapshot": snapshot(3, true)])
+        #expect(owner.agentDialVisualEnabled("pi", committed: true))
+        await transport.emit(["type": "agent.enablement.result", "requestId": write, "status": "applied", "snapshot": snapshot(2, false)])
+        #expect(owner.enabledAgentKinds == ["pi"])
+        #expect(owner.agentDialVisualEnabled("pi", committed: true))
+        #expect(owner.agentDialNotice?.status == "conflict")
+    }
+
+    // AGENT-DIAL-01: a review holds the queue, and its approved write goes first at the reviewed revision.
+    @Test func agentDialReviewIsScopedAndQueuedFirst() async throws {
+        let (store, transport) = setup()
+        let owner = store.activeConnection
+        let features = ["agent.enablement.v1", "agent.enablement.review.v1"]
+        await transport.emit(["type": "device.ready", "runtimes": [], "dshDesktop": NSNull(),
+                              "hostFeatures": ["device.features"] + features, "deviceFeatures": features])
+        let read = try #require(owner.agentEnablementPending)
+        func snapshot(_ revision: Int) -> [String: Any] {
+            ["revision": revision, "agents": [["kind": "pi", "label": "Pi", "enabled": true], ["kind": "codex", "label": "Codex CLI", "enabled": false]]]
+        }
+        await transport.emit(["type": "agent.enablement.snapshot", "requestId": read, "snapshot": snapshot(1)])
+        owner.setAgentEnabled("pi", enabled: false)
+        let write = try #require(owner.agentEnablementPending)
+        owner.setAgentEnabled("codex", enabled: true)
+        let token = String(repeating: "a", count: 64)
+        await transport.emit(["type": "agent.enablement.review", "requestId": write,
+                              "review": ["kind": "pi", "revision": 1, "token": token, "total": 1, "sessions": ["Working"]]])
+        let review = try #require(owner.agentDialReview)
+        #expect(review.sessions == ["Working"])
+        #expect(owner.agentEnablementPending == nil && owner.agentDialQueued("codex"))
+        owner.setAgentEnabled("pi", enabled: false, review: review)
+        let confirmed = try #require(transport.sent.last { $0["type"] as? String == "agent.enablement.write" })
+        #expect(confirmed["kind"] as? String == "pi" && confirmed["review"] as? String == token)
+        #expect(confirmed["confirmDisable"] == nil)
+        await transport.emit(["type": "agent.enablement.result", "requestId": confirmed["requestId"]!, "status": "conflict", "snapshot": snapshot(2)])
+        #expect(owner.agentDialReview == nil && owner.enabledAgentKinds == ["pi"])
+        #expect(transport.sent.last { $0["type"] as? String == "agent.enablement.write" }?["kind"] as? String == "codex")
+    }
+
     @Test func pathAnnouncementsUpdateLatencyAndDisconnectClearsTheSample() async {
         let (store, transport) = setup()
         transport.state?(.secured, nil)
@@ -159,6 +409,116 @@ struct StoreTests {
         ["type": "session.snapshot", "sessionId": sync["sessionId"]!, "syncId": sync["syncId"]!, "mode": "replace",
          "display": ["entries": [["message": message(text, text: text)]]]]
     }
+    @Test func downloadBrowserPathIsRememberedPerSelectedHost() throws {
+        let suiteName = "orbis-download-browser-tests-\(UUID().uuidString)"
+        let preferences = try #require(UserDefaults(suiteName: suiteName))
+        defer { preferences.removePersistentDomain(forName: suiteName) }
+        let first = DownloadBrowserPathStore(preferences: preferences)
+        let second = DownloadBrowserPathStore(preferences: preferences)
+
+        #expect(first.path(hostId: "host-1") == nil)
+        first.remember("/Users/test/build", hostId: "host-1")
+        #expect(second.path(hostId: "host-1") == "/Users/test/build")
+        #expect(second.path(hostId: "host-2") == nil)
+        second.remember("D:\\work", hostId: "host-2")
+        #expect(first.path(hostId: "host-1") == "/Users/test/build")
+        #expect(first.path(hostId: "host-2") == "D:\\work")
+        second.remove(hostId: "host-1")
+        #expect(first.path(hostId: "host-1") == nil)
+    }
+
+    /// FILE-BROWSER-02: only a successful listing on its original Host updates the next opening,
+    /// including when the app's store is rebuilt from its persisted preferences.
+    @Test func downloadBrowserReopensLastSuccessfulDirectoryWithoutMixingHostsOrPickers() async throws {
+        let key = "orbis-download-resume-" + UUID().uuidString
+        let preferences = try #require(UserDefaults(suiteName: key))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(key)
+        defer { preferences.removePersistentDomain(forName: key); try? FileManager.default.removeItem(at: root) }
+        let secure = MemorySecureStore(), first = TestTransport(), second = TestTransport()
+        secure.hosts.append(HostPairing(hostId: "host-2", hostName: "Second", hostPub: "second-public",
+            pskRoot: Base64URL.encode(Data(repeating: 2, count: 32)),
+            relay: RelayCredential(relayUrl: "wss://relay.example", deviceId: "device-2", credential: "test-only"), lan: []))
+        let store = OrbisStore(secure: secure, autoConnect: false, preferences: preferences, transferRoot: root,
+            transportFactory: { $0.hostId == "host-1" ? first : second })
+        first.drain = { [weak store] in await store?.waitForPendingEvents() }; second.drain = first.drain
+        let paths = DownloadBrowserPathStore(preferences: preferences)
+
+        func request(_ transport: TestTransport, path: String?) throws -> String {
+            let request = try #require(transport.sent.last { $0["type"] as? String == "session.browse" })
+            #expect(request["path"] as? String == path)
+            #expect(Set(request.keys) == (path == nil ? ["type", "protocolVersion", "requestId"] : ["type", "protocolVersion", "requestId", "path"]))
+            return try #require(request["requestId"] as? String)
+        }
+        func listing(_ id: String, path: String) -> [String: Any] {
+            ["type": "session.browse.result", "requestId": id, "path": path, "entries": []]
+        }
+
+        store.connect(hostId: "host-1"); await first.ready([])
+        let owner = store.activeConnection
+        owner.openDownloadBrowser()
+        let rootRead = try request(first, path: nil)
+        await first.emit(listing(rootRead, path: ""))
+        owner.browseDownloadDirectory("/tmp/../build output")
+        let jump = try request(first, path: "/tmp/../build output")
+        await first.emit(listing(jump, path: "/build output"))
+        #expect(paths.path(hostId: "host-1") == "/build output")
+
+        owner.browseDownloadDirectory("/unreadable")
+        let failed = try request(first, path: "/unreadable")
+        // Wrong request, missing fields, and an already rejected request must not settle the browse.
+        await first.emit(listing(jump, path: "/late"))
+        await first.emit(["type": "session.browse.result", "requestId": failed, "entries": []])
+        #expect(owner.browse?.loading == true)
+        await first.emit(["type": "protocol.error", "requestId": failed, "code": "session_request_failed", "message": "目录不可读"])
+        await first.emit(listing(failed, path: "/late"))
+        #expect(owner.browse?.error == "目录不可读")
+        #expect(paths.path(hostId: "host-1") == "/build output")
+
+        owner.dismissDownloadBrowser()
+        owner.openDownloadBrowser()
+        let reopening = try request(first, path: "/build output")
+        store.connect(hostId: "host-2"); await second.ready([])
+        let otherOwner = store.activeConnection
+        otherOwner.openDownloadBrowser()
+        let secondRoot = try request(second, path: nil)
+        await first.emit(listing(reopening, path: "/late-on-first"))
+        #expect(paths.path(hostId: "host-1") == "/build output")
+        #expect(paths.path(hostId: "host-2") == nil)
+        await second.emit(listing(secondRoot, path: ""))
+        otherOwner.browseDownloadDirectory("D:\\work")
+        let secondJump = try request(second, path: "D:\\work")
+        await second.emit(listing(secondJump, path: "D:\\work"))
+
+        store.selectHost("host-1")
+        owner.browseDownloadDirectory("/Projects/orbis", rememberPath: false)
+        let mentionBrowse = try request(first, path: "/Projects/orbis")
+        await first.emit(listing(mentionBrowse, path: "/Projects/orbis"))
+        #expect(owner.browse?.path == "/Projects/orbis")
+        #expect(paths.path(hostId: "host-1") == "/build output")
+
+        owner.browseDirectory("/new-session")
+        let workspace = try request(first, path: "/new-session")
+        await first.emit(listing(workspace, path: "/new-session"))
+        owner.dismissDownloadBrowser() // A closing downloads sheet must not clear the workspace picker.
+        #expect(owner.workDirectoryBrowse?.path == "/new-session")
+        #expect(paths.path(hostId: "host-1") == "/build output")
+        first.acceptsSends = false
+        owner.browseDownloadDirectory("/not-sent")
+        #expect(owner.browse?.loading == false)
+        #expect(paths.path(hostId: "host-1") == "/build output")
+
+        let afterRestart = TestTransport()
+        let restored = OrbisStore(secure: secure, transport: afterRestart, autoConnect: false,
+            preferences: try #require(UserDefaults(suiteName: key)), transferRoot: root)
+        afterRestart.drain = { [weak restored] in await restored?.waitForPendingEvents() }
+        restored.connect(hostId: "host-1"); await afterRestart.ready([])
+        restored.activeConnection.openDownloadBrowser()
+        _ = try request(afterRestart, path: "/build output")
+        restored.unpair(hostId: "host-1"); await restored.waitForPendingEvents()
+        #expect(paths.path(hostId: "host-1") == nil)
+        #expect(paths.path(hostId: "host-2") == "D:\\work")
+    }
+
     private func setup() -> (OrbisStore, TestTransport) {
         let transport = TestTransport()
         let store = OrbisStore(secure: MemorySecureStore(), transport: transport, preferences: nil)
@@ -412,6 +772,21 @@ struct StoreTests {
         #expect(store.activeConnection.sessionOperationErrors.isEmpty)
         store.activeConnection.editDraft("fixed", for: try #require(store.selectedRuntime))
         #expect(ChatScreenSnapshot(store: store).inputError == nil)
+    }
+
+    // FEEDBACK-POSITION-01: a picker failure belongs to its initiating composer, never Downloads or the next session.
+    @Test func attachmentPickerFailureStaysInItsComposer() async {
+        let (store, transport) = setup(); await transport.ready([runtime("a"), runtime("b")])
+        let actions = ChatSessionActions(store: store, target: .capture(store))
+        let reason = L10n.tr("无法读取所选照片")
+        actions.uploadFailed(reason)
+        #expect(ChatScreenSnapshot(store: store).inputError == reason)
+        #expect(store.activeConnection.transfers.error == nil)
+        store.selectRuntime("b")
+        actions.uploadFailed("stale result")
+        #expect(ChatScreenSnapshot(store: store).inputError == nil)
+        store.selectRuntime("a")
+        #expect(ChatScreenSnapshot(store: store).inputError == reason)
     }
 
     @Test func activatingAnOnlineSessionDoesNotLaunchADuplicateRuntime() async throws {
@@ -717,9 +1092,10 @@ struct StoreTests {
         #expect(store.respond(pending, response: ["kind": "confirm", "value": true]))
         #expect(!store.respond(pending, response: ["kind": "confirm", "value": true]))
         #expect(store.respondingRequestIds("a") == ["approval"])
-        #expect(store.interactionStatus("a")?.text == "已允许")
+        #expect(store.interactionStatus("a")?.text == L10n.tr("正在发送…"))
         let command = try #require(transport.sent.last?["commandId"] as? String)
         await transport.event(["type": "command.result", "commandId": command, "ok": true], sequence: 2, channel: "ctl")
+        #expect(store.interactionStatus("a")?.text == L10n.tr("已提交，等待处理结果…"))
         #expect(store.interactions["a"]?.count == 1)
         await transport.event(["type": "interaction.resolved", "requestId": "approval", "source": "remote"], sequence: 3, channel: "ctl")
         #expect(store.interactions["a"]?.isEmpty == true)
@@ -1545,6 +1921,50 @@ struct StoreTests {
         #expect(store.runtimes.map(\.runtimeId) == ["pi-a"])
     }
 
+    // OPENCLAW-03: an offline Gateway does not cause repeated declarations; a
+    // later advertisement or fresh handshake can still introduce the backend.
+    @Test func negotiatesOpenClawOnAuthenticatedReadyEvenWhenGatewayIsOffline() async throws {
+        let (store, transport) = setup()
+        let hello: [String: Any] = ["type": "device.ready", "modelEpoch": "m", "runtimes": [],
+            "hostFeatures": ["device.features", "agent.openclaw"], "sessionConfiguration": 1, "agents": ["pi"], "launchableAgents": ["pi"]]
+        await transport.emit(hello, channel: nil)
+        #expect(transport.sent.allSatisfy { $0["type"] as? String != "device.features" })
+        await transport.emit(hello)
+        await transport.emit(hello)
+        func declarations() -> [[String: Any]] { transport.sent.filter { $0["type"] as? String == "device.features" } }
+        #expect(declarations().count == 1)
+        #expect(declarations().first?["features"] as? [String] == ["agent.dshDesktop", "agent.openclaw"])
+        #expect(!store.openClawNegotiated)
+        let offline = hello.merging(["deviceFeatures": ["agent.dshDesktop", "agent.openclaw"], "dshDesktop": NSNull()]) { _, new in new }
+        await transport.emit(offline)
+        await transport.emit(offline)
+        #expect(store.openClawNegotiated)
+        #expect(store.launchableAgents == ["pi"])
+        #expect(declarations().count == 1)
+        let claw = runtime("openclaw:fixture", session: "openclaw:session")
+        await transport.emit(offline.merging(["runtimes": [claw], "agents": ["pi", "openclaw"], "launchableAgents": ["pi", "openclaw"]]) { _, new in new })
+        #expect(store.launchableAgents == ["pi", "openclaw"])
+        #expect(store.runtimes.first?.agentKind == "openclaw")
+        transport.state?(.connecting, nil)
+        await transport.emit(hello)
+        #expect(declarations().count == 2)
+        await transport.ready([])
+        #expect(!store.openClawNegotiated)
+        #expect(!store.supportsSessionConfiguration(for: "openclaw"))
+    }
+
+    // HERMES-UI-01: negotiated ready keeps the native Hermes identity rather than treating it as Pi.
+    @Test func appliesNegotiatedHermesRuntime() async throws {
+        let (store, transport) = setup()
+        await transport.emit(["type": "device.ready", "protocolVersion": orbisProtocolVersion, "deviceId": "device-1",
+            "runtimes": [], "hostFeatures": ["device.features", "agent.hermes"]])
+        await transport.emit(["type": "device.ready", "protocolVersion": orbisProtocolVersion, "deviceId": "device-1",
+            "runtimes": [runtime("hermes:fixture")], "hostFeatures": ["device.features", "agent.hermes"],
+            "dshDesktop": NSNull(), "launchableAgents": ["hermes"]])
+        #expect(store.launchableAgents == ["hermes"])
+        #expect(store.runtimes.map(\.runtimeId) == ["hermes:fixture"])
+    }
+
     @Test func authenticatedDesktopAvailabilityClearsWhenOmitted() async throws {
         let (store, transport) = setup()
         await transport.emit(["type": "device.ready", "protocolVersion": orbisProtocolVersion, "runtimes": [],
@@ -2164,6 +2584,12 @@ extension StoreTests {
         transport.state?(.offline, nil)
         #expect(store.activeConnection.closeRuntimes(["b"]).isEmpty)
         #expect(store.activeConnection.objectError("b") == L10n.tr("关闭会话未发送：请先连接电脑。"))
+        store.selectRuntime("b")
+        #expect(ChatScreenSnapshot(store: store).inputError == nil)
+        if let runtime = store.selectedRuntime { store.activeConnection.editDraft("draft", for: runtime) }
+        #expect(store.activeConnection.objectError("b") != nil)
+        #expect(store.activeConnection.closeRuntimes(["gone"]).isEmpty)
+        #expect(ChatScreenSnapshot(store: store).inputError == nil)
     }
 
     // SC93: typed Relay rejection reasons choose a solving action instead of displaying remote codes.
@@ -2177,6 +2603,10 @@ extension StoreTests {
         store.dismissFeedbackBanner()
         await transport.emit(["type": "protocol.error", "code": "unauthorized", "message": "unauthorized"], channel: nil)
         #expect(store.feedback.banner?.action == .reconnect)
+        store.presentFeedback(.banner, L10n.tr("电脑端 Orbis 未打开，打开后会自动连接"), condition: .computerClosed, action: .reconnect)
+        #expect(store.feedback.banner?.text == L10n.tr("电脑端 Orbis 未打开，打开后会自动连接"))
+        await transport.ready([runtime("a")])
+        #expect(store.feedback.banner == nil)
     }
 
     // SC95: the reader consumes its nonfatal error before the stale conn: policy, then the menu owns recovery.

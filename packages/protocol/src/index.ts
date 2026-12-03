@@ -1,12 +1,23 @@
 import { TurnChangesListRequestSchema, TurnChangesReadRequestSchema, FileChangeDetailReadRequestSchema, FileChangeDetailCancelSchema, TurnChangesSummariesSchema, TurnChangesUpdatedSchema, TurnChangesPageSchema, FileChangeDetailPageSchema, TurnChangesFailedSchema } from "./turn-file-changes.js";
 export * from "./turn-file-changes.js";
 import { z } from "zod";
+import { AgentEnablementReadSchema, AgentEnablementWriteSchema, AgentEnablementUpdateSchema } from "./agent-enablement.js";
+import {
+  HostResourcesReadRequestSchema,
+  HostResourcesActionRequestSchema,
+  HostResourcesSnapshotMessageSchema,
+  HostResourcesActionResultMessageSchema,
+} from "./host-resources.js";
+export * from "./host-resources.js";
+import { AgentExtensionsReadSchema, AgentExtensionsSkillToggleSchema, AgentExtensionsMcpToggleSchema, AgentExtensionsResyncSchema, AgentExtensionsUpdateSchema } from "./agent-extensions.js";
 import { DshDesktopAttachSchema } from "./host-model-domains.js";
 import { ModelSelectionValuesSchema, TurnConfigurationSchema } from "./turn-configuration.js";
 export * from "./turn-configuration.js";
 import { SessionConfigurationReadSchema, SessionConfigurationSaveSchema, ConfiguredSessionLaunchSchema, SessionLaunchReadSchema,
   SessionConfigurationResultSchema, SessionLaunchResultSchema } from "./session-configuration.js";
 export * from "./session-configuration.js";
+import { CodexLaunchModeSchema } from "./codex-history.js";
+export * from "./codex-history.js";
 export { orbisEnvironment } from "./product-environment.js";
 export { parseQaActivation, type QaActivation } from "./qa-activation.js";
 import {
@@ -21,6 +32,7 @@ import { ToolSummarySchema, ToolContentReadRequestSchema, ToolContentCancelSchem
   ToolInventoryPatchSchema, ToolInventoryChangedSchema, ToolInventoryProducedSchema, ToolInventoryReferenceSchema,
   ToolInventoryOpenRequestSchema, ToolInventoryOpenedSchema } from "./tool-activity.js";
 export * from "./notifications.js";
+export * from "./live-activity.js";
 export * from "./subscription-quota.js";
 export { RecoverableSessionSource } from "./session-source.js";
 export * from "./tool-activity.js";
@@ -28,6 +40,9 @@ export * from "./tool-message-projection.js";
 export * from "./tool-inventory-receiver.js";
 export * from "./tool-inventory-source.js";
 export * from "./message-rendering.js";
+import { NativePreviewFormatSchema, MAX_NATIVE_FILE_PREVIEW_BYTES, NATIVE_FILE_PREVIEW_BYTES, WEB_PREVIEW_RESOURCE_BYTES,
+  WebPreviewEncodingSchema, WebPreviewRequestSchema, type NativePreviewFormat, type WebPreviewRequest } from "./file-preview.js";
+export * from "./file-preview.js";
 
 /**
  * 内部业务 schema 修订（ADR-0064 / ADR-0032 §7）。
@@ -49,6 +64,8 @@ export const PROTOCOL_VERSION = 19 as const;
  */
 export const PROTOCOL_VERSION_ERROR_CODE = "protocol_version";
 export const ARTIFACT_CHUNK_BYTES = 1024 * 1024;
+/** ADR-0093: one preview range, independent of the ordinary download window and file size. */
+export const FILE_PREVIEW_CHUNK_BYTES = 128 * 1024;
 
 /**
  * 手机上传到电脑的单文件上限。
@@ -215,12 +232,16 @@ export const RuntimeMetadataSchema = z.strictObject({
   cwd: z.string().min(1).max(4096),
   status: RuntimeStatusSchema,
   sessionId: z.string().min(1).max(256).optional(),
+  /** Catalog identity is not a command/approval/history transport address. */
+  codexCatalogId: z.string().regex(/^codex-history:[a-f0-9]{64}$/u).optional(),
   sessionGraphSync: z.boolean().optional(),
   sessionLeafId: z.string().max(256).nullable().optional(),
   // Machine identity of the Pi host. Needs no user setup, so the APP can tell Pi processes
   // apart across devices. 可选的原因是 `os.hostname()` 可能抛——不是兼容旧中继。
   hostname: z.string().min(1).max(256).optional(),
-  sessionName: z.string().min(1).max(256).optional(),
+  // Empty is reserved for an explicit native title-clear notification; omitted
+  // means the current provider snapshot has no title fact.
+  sessionName: z.string().max(256).optional(),
   // Active model, thinking level, and context utilization are reported so the APP can show them
   // in the chat status line. All are optional because a runtime may not know them yet.
   model: RuntimeModelInfoSchema.optional(),
@@ -231,6 +252,8 @@ export const RuntimeMetadataSchema = z.strictObject({
   contextUsage: RuntimeContextUsageSchema.optional(),
   permissions: RuntimePermissionsSchema.optional(),
   permissionManagement: PermissionManagementSchema.optional(),
+  /** ADR-0064 / claude.send-now.v1: runtime can abort active turn and submit immediately. */
+  steerSupported: z.boolean().optional(),
 });
 export type RuntimeMetadata = z.infer<typeof RuntimeMetadataSchema>;
 
@@ -248,14 +271,16 @@ export type SessionCatalogEntry = z.infer<typeof SessionCatalogEntrySchema>;
 /**
  * 会话条目来源（spec §7.2 的 AgentBackend）与 ADR-0032 的共享状态模型。
  *
- * agentKind、Agent 身份与领域 envelope 都定义在 `agent-state.ts`；它只依赖 zod，
- * 因此不会与这里的 schema 形成循环。客户端仍从 `@orbis/protocol` 取类型。
+ * `agent-kind.ts` 是多个领域共用的身份枚举；AgentKey 与领域 envelope 在 `agent-state.ts`。
+ * 客户端仍从 `@orbis/protocol` 取类型。
  */
 export * from "./agent-state.js";
+export * from "./agent-enablement.js";
+export * from "./agent-extensions.js";
 export * from "./host-model-domains.js";
 
 /**
- * Codex 桌面版 app-server 的接入分档（ADR-0022）。
+ * Codex Desktop app-server 的接入分档（ADR-0022）。
  *
  * 它描述的是 **Host 到桌面版 daemon 的 proxy 连接**，不是进程目录：`attached` 时
  * 桌面会话才算这条后端的在线会话，`closed` / `notInstalled` 时它只是不可用，
@@ -272,13 +297,34 @@ export type CodexDesktopAttach = z.infer<typeof CodexDesktopAttachSchema>;
  * 设备与 Host 按实际解析能力协商的功能（ADR-0064、ADR-0076 DSH-DESKTOP-06）。
  *
  * Host 先在 `device.ready.hostFeatures` 公告自己能接收 `device.features`；设备只在看到公告后声明。
- * 未声明 `agent.dshDesktop` 的设备（包括全部已发布 App）不会收到 `dshDesktop` 枚举、会话或运行时。
+ * 未声明对应能力的设备不会收到该 Agent 的枚举、会话或运行时。
  */
 export const HOST_FEATURE_DEVICE_FEATURES = "device.features";
+/** ADR-0090: prefer `auto` over the legacy mobile default of `tui` for this Host. */
+export const HOST_FEATURE_SESSION_SPAWN_AUTO = "session.spawn.auto";
+/** MOBILE-SPAWN-COMPAT-01: a declared `tui` request is mandatory, not a legacy default. */
+export const DEVICE_FEATURE_EXPLICIT_TUI = "session.spawn.explicit-tui.v1";
 export const DEVICE_FEATURE_DSH_DESKTOP = "agent.dshDesktop";
 /** ADR-0084: clients advertising this feature can consume normalized rich message blocks. */
 export const DEVICE_FEATURE_MESSAGE_RENDER = "message.content-render.v1";
 export const DEVICE_FEATURE_KIMI_CODE = "agent.kimiCode";
+/** Kimi Code Desktop has its own AgentKind and is hidden from clients that only know Kimi Web. */
+export const DEVICE_FEATURE_KIMI_CODE_DESKTOP = "agent.kimiCodeDesktop";
+export const DEVICE_FEATURE_OPENCLAW = "agent.openclaw";
+export const DEVICE_FEATURE_HERMES = "agent.hermes";
+/** ADR-0064: clients request compact state immediately so Host cancels legacy bootstrap replay timer. */
+export const DEVICE_FEATURE_COMPACT_BOOTSTRAP = "state.compact-bootstrap.v1";
+/** ADR-0064: clients and Claude mod support interrupting active Claude turns on busy send. */
+export const DEVICE_FEATURE_CLAUDE_SEND_NOW = "claude.send-now.v1";
+/** SESSION-CLOSE-01: opt in to Activity-aware close requests and the Host-owned close capability. */
+export const RUNTIME_CLOSE_FEATURE = "runtime.close.v1";
+export const RUNTIME_CLOSE_CAPABILITY = "orbis-close";
+/** SHARED-VIEW-01: Host-scoped viewer detach, with no native execution mutation. */
+export const RUNTIME_VIEW_CLOSE_FEATURE = "runtime.view-close.v1";
+export const RUNTIME_VIEW_CLOSE_CAPABILITY = "orbis-exit-view";
+export const HOST_FEATURE_IMPORT_TARGET = "external-import.target-v1";
+export const DEVICE_FEATURE_OPENCODE = "agent.opencode";
+export const DEVICE_FEATURE_AGY = "agent.agy";
 const DeviceFeatureSchema = z.string().min(1).max(64).regex(/^[a-z][A-Za-z0-9.-]*$/);
 
 /**
@@ -857,6 +903,7 @@ export const RuntimeSlashCommandSchema = z.strictObject({
   description: z.string().max(4_000).optional(),
   source: z.enum(["builtin", "extension", "prompt", "skill", "mcp"]),
   argument: RuntimeSlashCommandArgumentSchema.optional(),
+  closeGeneration: z.string().min(1).max(256).optional(),
 });
 export type RuntimeSlashCommand = z.infer<typeof RuntimeSlashCommandSchema>;
 
@@ -1086,12 +1133,23 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
 export type RuntimeEvent = z.infer<typeof RuntimeEventSchema>;
 
 const downloadOffset = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional();
+const previewDownloadFields = {
+  offset: downloadOffset,
+  maxBytes: z.number().int().positive().max(MAX_NATIVE_FILE_PREVIEW_BYTES).optional(),
+  previewFormat: NativePreviewFormatSchema.optional(),
+  web: WebPreviewRequestSchema.optional(),
+};
+/** An ordinary download carries no preview field; a native preview names its bound; a web preview uses the Host's fixed bounds. */
+const validPreviewLimit = ({ maxBytes, previewFormat, web }: { maxBytes?: number | undefined; previewFormat?: NativePreviewFormat | undefined; web?: WebPreviewRequest | undefined }) =>
+  web !== undefined ? maxBytes === undefined && previewFormat === undefined
+    : previewFormat === undefined ? maxBytes === undefined
+      : maxBytes !== undefined && maxBytes <= NATIVE_FILE_PREVIEW_BYTES[previewFormat];
 
 export const RuntimeCommandSchema = z.discriminatedUnion("type", [
   TurnChangesListRequestSchema, TurnChangesReadRequestSchema, FileChangeDetailReadRequestSchema, FileChangeDetailCancelSchema,
   ToolContentReadRequestSchema, ToolContentCancelSchema, ToolInventoryReadRequestSchema, ToolInventoryOpenRequestSchema,
-  z.strictObject({ type: z.literal("file.download"), path: z.string().min(1), offset: downloadOffset }),
-  z.strictObject({ type: z.literal("artifact.download"), artifactId: z.string().uuid(), offset: downloadOffset }),
+  z.strictObject({ type: z.literal("file.download"), path: z.string().min(1), ...previewDownloadFields }).refine(validPreviewLimit),
+  z.strictObject({ type: z.literal("artifact.download"), artifactId: z.string().uuid(), ...previewDownloadFields }).refine(validPreviewLimit),
   z.strictObject({
     type: z.literal("artifact.cancel"),
     transferId: TransferIdSchema,
@@ -1164,6 +1222,9 @@ export const RuntimeCommandSchema = z.discriminatedUnion("type", [
   }),
   z.strictObject({ type: z.literal("permissions.update"), settingId: z.string().min(1).max(256), value: z.string().max(4096) }),
   z.strictObject({ type: z.literal("stop") }),
+  // Only the negotiated Host consumes this. Legacy runtimes continue to receive `/quit`.
+  z.strictObject({ type: z.literal("session.close"), sessionId: z.string().min(1).max(256),
+    confirmed: z.boolean(), closeGeneration: z.string().min(1).max(256).optional() }),
   z.strictObject({
     type: z.literal("interaction.respond"),
     requestId: z.string().min(1),
@@ -1259,7 +1320,24 @@ export const RelayDeviceClientMessageSchema = z.discriminatedUnion("type", [
  * 与 `DeviceClientMessage` 分开：后者是 Relay 看得见的**明文**设备消息，而现在那里
  * 只剩 `device.authenticate` 与 v2 帧——命令只存在于 E2E 密文里（ADR-0009）。
  */
+// Host-only fence on the device envelope. Older runtimes still receive the existing command shape.
+const ExternalImportTargetSchema = z.strictObject({ sessionId: z.string().min(1).max(256), cwd: z.string().min(1).max(4096) });
+export type ExternalImportTarget = z.infer<typeof ExternalImportTargetSchema>;
+const ExternalImportReceiptIdentity = {
+  runtimeId: z.string().min(1).max(128),
+  commandId: z.string().min(1).max(256),
+  importTarget: ExternalImportTargetSchema,
+};
+
 export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
+  AgentEnablementReadSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  AgentEnablementWriteSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostResourcesReadRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostResourcesActionRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  AgentExtensionsReadSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  AgentExtensionsSkillToggleSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  AgentExtensionsMcpToggleSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  AgentExtensionsResyncSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.catalog.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),
   CatalogQueryRequestSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.history.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),
@@ -1283,7 +1361,10 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
     runtimeId: z.string().min(1),
     commandId: z.string().min(1),
     command: RuntimeCommandSchema,
+    importTarget: ExternalImportTargetSchema.optional(),
   }),
+  // Querying a lost receipt must never admit or re-dispatch the command.
+  z.strictObject({ type: z.literal("external-import.result.read"), protocolVersion: z.literal(PROTOCOL_VERSION), ...ExternalImportReceiptIdentity }),
   // ── 进程激活（spec §8）。请求/响应都用 requestId 关联；失败走 protocol.error 并带回 requestId。
   SessionConfigurationReadSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SessionConfigurationSaveSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
@@ -1315,6 +1396,7 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
       z.strictObject({ type: z.literal("new"), agentKind: AgentKindSchema, cwd: z.string().min(1).max(4096) }),
     ]),
     spawnMode: SpawnModeSchema.optional(),
+    codexLaunchMode: CodexLaunchModeSchema.optional(),
   }),
   // ── 统一 Agent 状态模型（ADR-0032）：读一个作用域的当前投影。负载形状在 agent-state.ts。
   AgentStateRequestSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
@@ -1355,6 +1437,7 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
     size: z.number().int().nonnegative().max(MAX_UPLOAD_BYTES),
     sha256: z.string().regex(HASH_PATTERN),
     mimeType: z.string().max(255).optional(),
+    importTarget: ExternalImportTargetSchema.optional(),
   }),
   z.strictObject({
     type: z.literal("file.upload.cancel"),
@@ -1372,6 +1455,10 @@ export const SharedSessionContentSchema = z.strictObject({
 });
 
 export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
+  ...AgentEnablementUpdateSchema.options,
+  HostResourcesSnapshotMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostResourcesActionResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  ...AgentExtensionsUpdateSchema.options,
   SessionConfigurationResultSchema,
   SessionLaunchResultSchema,
   z.strictObject({ type: z.literal("session.catalog.capabilities"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128), format: z.literal("v1") }),
@@ -1405,7 +1492,7 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
      /** Agent kinds that Host can start or attach on a session request. Unlike `agents`, these need not be ready yet. */
      launchableAgents: z.array(AgentKindSchema).nullable().optional(),
      /**
-      * Codex 桌面版 app-server 的接入状态（ADR-0022）。
+      * Codex Desktop app-server 的接入状态（ADR-0022）。
       *
       * `null` = Host 或客户端尚不能报告这条后端状态（例如版本不一致）。`launchableAgents`
       * 说明 Host 能否按需启动 / 接入；本分档继续区分未安装、未打开和打开但接入失败。
@@ -1415,6 +1502,8 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
      dshDesktop: DshDesktopAttachSchema.nullable().optional(),
      /** Host 能接收的设备侧协商消息；旧 App 忽略此字段。 */
      hostFeatures: z.array(DeviceFeatureSchema).max(32).optional(),
+     /** Echo the admitted features only to an App that has declared OpenClaw support. */
+     deviceFeatures: z.array(DeviceFeatureSchema).max(32).optional(),
   }),
   /**
    * 当前生效的传输路径（spec §6.2 / §14 B4）。
@@ -1428,8 +1517,31 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
     path: PathKindSchema,
     rttMs: z.number().nonnegative().optional(),
   }),
+  z.strictObject({ type: z.literal("external-import.result"), protocolVersion: z.literal(PROTOCOL_VERSION), ...ExternalImportReceiptIdentity,
+    status: z.enum(["pending", "accepted", "failed", "unconfirmed", "unknown"]) }),
   z.strictObject({ type: z.literal("runtime.online"), runtime: RuntimeMetadataSchema }),
   z.strictObject({ type: z.literal("runtime.offline"), runtimeId: z.string(), reason: z.string() }),
+  // Preview replies are unsequenced Host/device control messages, not conversation events.
+  z.strictObject({
+    type: z.literal("file.preview.started"), protocolVersion: z.literal(PROTOCOL_VERSION),
+    runtimeId: z.string().min(1), commandId: z.string().min(1).max(128), transferId: TransferIdSchema,
+    artifactId: z.string().uuid(), referenceId: z.string().min(1).optional(),
+    format: z.enum(["web", ...NativePreviewFormatSchema.options]), size: z.number().int().positive().max(MAX_NATIVE_FILE_PREVIEW_BYTES),
+    sha256: z.string().regex(HASH_PATTERN),
+    // FILE-PREVIEW-03 web responses: `size` is the encoded transfer length, `sha256` and `contentSize` describe the decoded body.
+    contentSize: z.number().int().positive().max(WEB_PREVIEW_RESOURCE_BYTES).optional(),
+    encoding: WebPreviewEncodingSchema.optional(),
+    mimeType: z.string().min(1).max(128).optional(),
+    resource: z.string().min(1).max(1024).optional(),
+    notModified: z.literal(true).optional(),
+  }).refine(({ format, size, contentSize, encoding, mimeType, resource }) => format === "web"
+    ? contentSize !== undefined && encoding !== undefined && mimeType !== undefined && resource !== undefined && size <= contentSize
+    : size <= NATIVE_FILE_PREVIEW_BYTES[format] && contentSize === undefined && encoding === undefined),
+  z.strictObject({
+    type: z.literal("file.preview.failed"), protocolVersion: z.literal(PROTOCOL_VERSION),
+    runtimeId: z.string().min(1), commandId: z.string().min(1).max(128),
+    reason: z.enum(["unavailable", "too_large", "unsupported", "busy", "invalid_request", "transfer_failed"]),
+  }),
   /** Host 服务不了这次范围请求：读盘失败、越界、或 artifact 身份在传输中变了。 */
   z.strictObject({
     type: z.literal("artifact.read.failed"),
@@ -1540,6 +1652,7 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
     agentKind: AgentKindSchema,
     /** L2 新建时 Host 生成的新会话 id，手机后续拿它对账 runtime.online。 */
     sessionId: z.string().min(1).max(256).optional(),
+    codexCatalogId: z.string().regex(/^codex-history:[a-f0-9]{64}$/u).optional(),
     /** 实际生效的拉起形态（auto 降级后是 "headless"，手机据此标注「此会话无头」，§8.3）。 */
     spawnMode: z.enum(["tui", "headless"]),
     pid: z.number().int().positive().optional(),

@@ -10,9 +10,10 @@
  * 会话目录聚合、进程激活能力（`browse` / L1 / L2）见 `sessions.ts` / `spawner.ts`（spec §8）。
  */
 import { homedir, hostname } from "node:os";
-import { readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { access, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { isAbsolute, join, normalize } from "node:path";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { createProcessToolContentStore, type ToolContentStore } from "@orbis/runtime-bridge";
 import { TurnFileChangeService } from "./turn-file-change-service.js";
@@ -23,7 +24,20 @@ import { AgentToolInventory, type PreparedToolInventory } from "./agent-tool-inv
 import { ToolInventoryIngestion } from "./tool-inventory-ingestion.js";
 import { relayHistoryMode, type RelayHistoryMode } from "./history-delivery.js";
 import { PushWakeReceipts } from "./push-wake.js";
+import { HermesHostConnection, type HermesHostOptions } from "./hermes-host-connection.js";
+import type { HermesAgentBackend } from "./hermes-agent-backend.js";
+import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEnablementController, type AgentEnablementSnapshot, type AgentLifecycleLease, type AgentLifecycleRegistration } from "./agent-enablement.js";
+import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
 import { LiveActivityPublisher } from "./live-activity.js";
+import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
+import { sharedViewBackend } from "./shared-session-view.js";
+import { KeyedLanes, ProviderLaunchGate, providerGroup } from "./launch-lanes.js";
+import type { ProviderSummary } from "./provider-manager.js";
+import {
+  HostResourceManager,
+  type ResourceRuntimeSource,
+  type ResourceSharedServiceSource,
+} from "./resource-manager.js";
 
 import {
   E2eError,
@@ -43,17 +57,49 @@ import {
 import {
   DeviceE2ePayloadSchema,
   DEVICE_FEATURE_MESSAGE_RENDER,
+  DEVICE_FEATURE_OPENCODE,
+  DEVICE_FEATURE_AGY,
   DEVICE_FEATURE_KIMI_CODE,
+  DEVICE_FEATURE_KIMI_CODE_DESKTOP,
+  DEVICE_FEATURE_OPENCLAW,
+  DEVICE_FEATURE_HERMES,
+  DEVICE_FEATURE_COMPACT_BOOTSTRAP,
+  DEVICE_FEATURE_CLAUDE_SEND_NOW,
+  RUNTIME_CLOSE_FEATURE,
+  RUNTIME_CLOSE_CAPABILITY,
+  RUNTIME_VIEW_CLOSE_FEATURE,
+  RUNTIME_VIEW_CLOSE_CAPABILITY,
+  agentTasksAllowQuit,
+  type AgentExecutionState,
+  type AgentDeliveryItem,
+  type AgentCapabilityItem,
+  CODEX_UNIFIED_HISTORY,
   HOST_FEATURE_DEVICE_FEATURES,
+  HOST_FEATURE_IMPORT_TARGET,
+  HOST_FEATURE_WEB_PREVIEW,
+  HOST_FEATURE_NATIVE_FILE_PREVIEW,
+  HOST_FEATURE_SESSION_SPAWN_AUTO,
+  HOST_FEATURE_RESOURCES,
+  DEVICE_FEATURE_EXPLICIT_TUI,
+  AGENT_ENABLEMENT_FEATURE,
+  AGENT_ENABLEMENT_REVIEW_FEATURE,
+  AGENT_EXTENSIONS_FEATURE,
   PROTOCOL_VERSION,
+  type HostResourceAction,
+  type HostResourceSnapshot,
+  type HostResourcesActionResultMessage,
+  type AgentDisableReview,
+  type AgentExtensionsSnapshot,
   type AgentKind,
   type HostProviderSummary,
   type AgentSessionSummary,
   type CodexDesktopAttach,
+  type CodexLaunchMode,
   type DshDesktopAttach,
   type DeviceE2ePayload,
   type EnvelopeChannel,
   type EnvelopeV2,
+  type ExternalImportTarget,
   type OutboundQueueSource,
   type PathKind,
   type HostCatalogBackend,
@@ -65,6 +111,7 @@ import {
   type RelayToDeviceMessage,
   type RuntimeMetadata,
   type RuntimeEvent,
+  type SessionLaunchResult,
   assertToolWireBudget,
   agentKeyId,
 } from "@orbis/protocol";
@@ -88,13 +135,13 @@ import { HostDownloadService, hostArtifactIndexPath } from "./artifact-download.
 import { normalizeDeviceRequest } from "./device-protocol.js";
 import { FieldTrafficMeter } from "./field-traffic-meter.js";
 import { SessionWireContent } from "./session-wire-content.js";
-import { encodeDeviceMessage, projectCompactDeviceMessage } from "./device-message-projection.js";
+import { encodeDeviceMessage, omitRuntimeSendNow, projectCompactDeviceMessage, type DeviceMessageProjectionOptions } from "./device-message-projection.js";
 import { CompactStateModel } from "./compact-state-model.js";
 import { HostUploadService, hostUploadIndexPath } from "./artifact-upload.js";
-import type { AgentBackend, BackendActivation } from "./agent-backend.js";
-import { ClaudeBackend, PiBackend } from "./agent-backend.js";
+import type { AgentActivateContext, AgentBackend, BackendActivation, NativeRunningSession } from "./agent-backend.js";
+import { AgentLaunchRevoked, ClaudeBackend, PiBackend } from "./agent-backend.js";
 import type { KimiRuntime } from "./kimi-runtime.js";
-import { isKimiId, KIMI_KIND, KimiLaunchBlocked } from "./kimi-sessions.js";
+import { isKimiId, kimiKindFromId, KIMI_DESKTOP_KIND, KIMI_KIND, KimiLaunchBlocked, kimiLocalDirectory, type KimiKind } from "./kimi-sessions.js";
 import { ClaudeArchiveStore, ClaudeSessionCatalog } from "./claude-catalog.js";
 import { ClaudeHookBridge } from "./claude-hook-bridge.js";
 import { TerminalClaudeLauncher, type ClaudeLauncher } from "./claude-launcher.js";
@@ -102,9 +149,19 @@ import { ClaudeModsBridge } from "./claude-mods-bridge.js";
 import { claudeConfigDir } from "./claude-transcript.js";
 import { relayHttpBase } from "./config.js";
 import { CodexRuntime } from "./codex-runtime.js";
+import { CodexHistoryCatalog, codexMode, isCodexHistoryId, isCodexKind, type CodexHistoryRead } from "./codex-history-catalog.js";
+import { OpenCodeServiceConnection, type OpenCodeServiceStatus } from "./opencode-service-connection.js";
+import { OpenCodeBackend } from "./opencode-backend.js";
 import type { DshRuntime } from "./dsh-runtime.js";
-import { DSH_DESKTOP_KIND, agentViews, allowsAgent, allowsAgentIdentity, allowsAgentRequest, allowsRuntime, applyDeviceViewEpoch, deviceAgentView,
-  hiddenKinds, projectAgentMessage, projectBackendDomain, type AgentView } from "./device-agent-visibility.js";
+import { DSH_DESKTOP_KIND, OPENCODE_KIND, OPENCODE_RUNTIME_PREFIX, policyAgentViews, allowsAgent, allowsAgentIdentity, allowsAgentRequest, allowsRuntime, applyDeviceViewEpoch, deviceAgentView,
+  hiddenKinds, negotiatedAgentFeature, projectAgentMessage, projectBackendDomain, type AgentView } from "./device-agent-visibility.js";
+import { OpenClawBackend } from "./openclaw-backend.js";
+import { loadOpenClawConfig, openClawUrl, type OpenClawConfig } from "./openclaw-gateway.js";
+import { localOpenClawPort, waitForOpenClawAttachment, type OpenClawLocalLauncher } from "./openclaw-local-launch.js";
+import { LocalAgentStart, LocalAgentStartTimeout } from "./local-agent-start.js";
+import { openClawAdvice, OpenClawSetupError } from "./openclaw-diagnostics.js";
+import { isNativeProviderKind } from "./provider-native.js";
+import { OPENCLAW_PREFIX } from "./openclaw-history.js";
 import { describeError } from "./describe-error.js";
 import { parseGitBranchRequest, readGitBranch, type GitBranchRequest } from "./git-branch.js";
 import { DeviceLink, type ActivePathChange, type PathSink } from "./device-link.js";
@@ -123,6 +180,7 @@ import { ClaudeStartupBlocked } from "./claude-startup.js";
 import { SessionArchiveError } from "./session-archive.js";
 import { ProviderManager, ProviderError } from "./provider-manager.js";
 import { SessionConfigurationStore, SessionConfigurationError, validateSessionConfiguration } from "./session-configuration-store.js";
+import { parseVoiceCleanupRequest, runVoiceCleanup, VOICE_CLEANUP_FEATURE, type VoiceCleanupRequest } from "./voice-cleanup.js";
 import { parseProviderRequest, providerResult, type ProviderRequest } from "./provider-messages.js";
 import type { UsageSnapshot } from "./provider-usage-cache.js";
 
@@ -136,10 +194,28 @@ import type { UsageSnapshot } from "./provider-usage-cache.js";
 const CATALOG_TTL_MS = 5_000;
 type DshKind = "dsh" | "dshDesktop";
 const DSH_KINDS: readonly DshKind[] = ["dsh", "dshDesktop"];
+const KIMI_KINDS: readonly KimiKind[] = [KIMI_KIND, KIMI_DESKTOP_KIND];
+const isKimiKind = (kind: AgentKind | undefined): kind is KimiKind => kind === KIMI_KIND || kind === KIMI_DESKTOP_KIND;
+const OPENCLAW_KIND = "openclaw" as const;
 type DshSlot = {
   runtime?: DshRuntime | undefined; starting?: Promise<DshRuntime | undefined> | undefined; startingExistingOnly: boolean;
   recoveryTimer?: ReturnType<typeof setTimeout> | undefined; recoveryError?: string | undefined;
 };
+/** LAUNCH-QUEUE-01 lane keys: a launch identity is scoped to its device, a session ID to the Host. */
+const launchLane = (deviceId: string, launchId: string): string => JSON.stringify(["launch", deviceId, launchId]);
+const sessionLane = (sessionId: string): string => JSON.stringify(["session", sessionId]);
+/** The backend a resume addresses, from its explicit kind or namespaced ID; a legacy bare ID stays undefined. */
+function resumeAgentKind(target: { sessionId: string; agentKind?: AgentKind | undefined }): AgentKind | undefined {
+  const id = target.sessionId, history = isCodexHistoryId(id as unknown);
+  return (kimiKindFromId(id) ?? (isAgyId(id) ? AGY_KIND : undefined) ?? target.agentKind) ?? (id.startsWith(OPENCLAW_PREFIX) ? OPENCLAW_KIND : id.startsWith("hermes:") ? "hermes"
+    : history ? "codex" : id.startsWith("codex-desktop:") ? "codexDesktop"
+    : id.startsWith("dsh-desktop:") ? "dshDesktop" : id.startsWith("dsh:") ? "dsh" : undefined);
+}
+function legacyKimiLaunchKind(value: { agentKind?: AgentKind | undefined; sessionId?: string | undefined }, binding?: string): KimiKind | undefined {
+  const identity = value.sessionId ? kimiKindFromId(value.sessionId) : undefined;
+  if (identity) return identity;
+  return value.agentKind === KIMI_KIND && binding?.startsWith("kimi-code:desktop-") ? KIMI_DESKTOP_KIND : undefined;
+}
 /**
  * 一条 Host→设备的消息该走哪个 channel（票 07）。
  *
@@ -190,18 +266,16 @@ export function channelForDeviceMessage(message: {
 /** 水位告警的节流窗口，与 relay 的 `MUX_WARN_INTERVAL_MS` 同一判据。 */
 const BULK_WARN_INTERVAL_MS = 10_000;
 
-import type { RelayTransportMode, RelayTransportKind, RelaySocketOptions } from "./relay-socket.js";
-
 export type HostServiceOptions = {
   relayUrl: string;
-  relayTransport?: RelayTransportMode;
   relayHistoryMode?: RelayHistoryMode;
-  relaySocketOptions?: RelaySocketOptions;
   credential: string;
   /** 只在 `pair` 时用得到：签发设备管道凭据。 */
   adminToken?: string;
   stateDir?: string;
   reconnect?: boolean;
+  /** ADR-0090: recommend `auto` to clients using the Linux headless CLI profile. */
+  preferAutoSessionSpawn?: boolean;
   /** 关掉本机 loopback 端点（只有测试会这么做：它要的是纯 Relay 路径）。 */
   loopback?: boolean;
   /** 关掉 LAN 端点。关掉后只剩 Relay 一条路径，不影响其他功能。 */
@@ -235,12 +309,22 @@ export type HostServiceOptions = {
    */
   codexRuntime?: CodexRuntime;
   codexDesktopRuntime?: CodexRuntime;
-  /** 按需启动并连接 Codex 桌面版；返回的 runtime 会被动态挂载到本服务。 */
+  /** Connection monitor; a production launcher is injected only when local startup is permitted. */
+  opencodeConnection?: OpenCodeServiceConnection | false;
+  createAgyRuntime?: (hostId: string) => AgyRuntime;
+  agyCredentialConfigured?: () => boolean;
+  agyCredentialVerified?: () => boolean;
+  agyAuthenticationMethod?: () => "managed_account" | "native_oauth" | "api_key" | "none" | "unknown";
+  createOpenCodeConnection?: () => OpenCodeServiceConnection;
+  /** 按需启动并连接 Codex Desktop；返回的 runtime 会被动态挂载到本服务。 */
   ensureCodexDesktop?: () => Promise<CodexRuntime | undefined>;
-  /** Codex 桌面版已安装，可在手机新建会话时按需启动；不代表 GUI 当前在线。 */
+  /** Codex Desktop 已安装，可在手机新建会话时按需启动；不代表 GUI 当前在线。 */
   codexDesktopLaunchable?: boolean;
+  ensureCodexRuntime?: () => Promise<CodexRuntime | undefined>;
+  prepareManagedCodex?: (kind: "codex" | "codexDesktop", lease: AgentLifecycleLease) => Promise<boolean>;
+  releaseManagedCodex?: (kind: "codex" | "codexDesktop") => Promise<void>;
   /**
-   * Codex 桌面版 app-server 此刻的接入分档（ADR-0022），随 `device.ready` 下发。
+   * Codex Desktop app-server 此刻的接入分档（ADR-0022），随 `device.ready` 下发。
    * 缺省/返回 `undefined` 时下发 `null`：手机端只能知道「不知道」，不能把它当成未接入。
    */
   codexDesktopStatus?: () => CodexDesktopAttach | undefined;
@@ -253,10 +337,14 @@ export type HostServiceOptions = {
   recoverDshRuntime?: () => Promise<DshRuntime | undefined>;
   /** DeepSeek Harness 已安装且 Host 可启动；与当前是否已连接分开公告。 */
   dshLaunchable?: boolean;
+  prepareManagedDsh?: (kind: DshKind, lease: AgentLifecycleLease) => Promise<boolean>;
+  releaseManagedDsh?: (kind: DshKind) => void;
   /** DeepSeek Harness Desktop (ADR-0076): a separate entry with its own kind, namespace and connection. */
   dshDesktopRuntime?: DshRuntime;
-  /** Existing, user-managed Kimi Web service. */
+  /** Local Kimi Web or Desktop adapter. */
   kimiCodeRuntime?: KimiRuntime;
+  createKimiCodeRuntime?: (kind: KimiKind) => Promise<KimiRuntime>;
+  kimiCodeDesktopSupported?: boolean;
   /** Open Desktop when closed and attach to the backend it owns; never a substitute Web service. */
   ensureDshDesktopRuntime?: () => Promise<DshRuntime | undefined>;
   /** Reconnect only to the Desktop instance Orbis launched; automatic recovery never opens Desktop. */
@@ -272,9 +360,21 @@ export type HostServiceOptions = {
    * Sessions appear only while an attached TUI reports in.
    */
   claude?: { configDir?: string; launcher?: ClaudeLauncher };
+  /** Explicit isolated fixture, or false to prevent QA from inheriting a user's opt-in. */
+  openClaw?: OpenClawConfig | false;
+  openClawLauncher?: OpenClawLocalLauncher;
+  /** Staged composition: only sources with a registered lifecycle can be edited by paired clients. */
+  agentEnablement?: AgentEnablementController;
+  extensionManager?: ExtensionManager;
+  prepareLocalAgent?: (kind: "pi" | "claude", lease: AgentLifecycleLease) => Promise<void>;
+  hermes?: HermesHostOptions;
   providers?: ProviderManager;
   providerUsage?: (kind: AgentKind, providerId: string) => UsageSnapshot | undefined;
   managementBackends?: () => HostManagementState["backends"];
+  desktopUiPid?: number;
+  sharedResourceServices?: () => Promise<readonly ResourceSharedServiceSource[]> | readonly ResourceSharedServiceSource[];
+  restartResourceService?: (serviceId: string) => Promise<boolean>;
+  terminateResourceService?: (serviceId: string) => Promise<boolean>;
   log?: (line: string) => void;
   /** 配对成功。调用方负责对外报告；落盘已经由 HostService 完成。 */
   onPaired?: (device: DeviceRecord) => void;
@@ -312,12 +412,63 @@ export class HostService {
   #loopback: HostLoopbackServer | undefined;
   #lan: HostLanServer | undefined;
   readonly #spawner: SessionSpawner;
+  readonly #resources: HostResourceManager;
   /**
    * 本机的全部 agent 后端（spec §7.4 的适配器收口）。顺序即 resume 的尝试顺序：
    * Pi 在前（磁盘会话），Codex 在后（thread 空间）。分派只面向 `AgentBackend`
    * 接口，不为单个后端写特判。
    */
   #backends: AgentBackend[];
+  #agy: AgyRuntime | undefined;
+  #agyRetry: ReturnType<typeof setTimeout> | undefined;
+  #openClaw: OpenClawBackend | undefined;
+  #openClawSetupIssue: "configuration_invalid" | "host_state_unavailable" | "connect_unconfirmed" | undefined;
+  #openClawStart: { startup: LocalAgentStart; local: boolean; installed: boolean | undefined } | undefined;
+  readonly #managedDshLaunchable = new Set<DshKind>();
+  readonly #managedCodexLaunchable = new Set<"codex" | "codexDesktop">();
+  readonly #managedAgents = new AgentLifecycleRegistry({
+    pi: { start: async lease => this.#options.prepareLocalAgent?.("pi", lease), stop: async () => { this.#loopback?.disconnectRuntimes("agent_disabled"); } },
+    claude: {
+      start: async lease => {
+        await this.#options.prepareLocalAgent?.("claude", lease);
+        if (lease.isCurrent()) await this.#startClaudeBridge(lease.isCurrent);
+      },
+      stop: async () => {
+        this.#claudeLaunchable = false;
+        this.#stopClaudeBridge();
+      },
+    },
+    codex: { start: lease => this.#startManagedCodex("codex", lease), stop: () => this.#stopManagedCodex("codex") },
+    codexDesktop: { start: lease => this.#startManagedCodex("codexDesktop", lease), stop: () => this.#stopManagedCodex("codexDesktop") },
+    dsh: { start: lease => this.#startManagedDsh("dsh", lease), stop: () => this.#stopManagedDsh("dsh") },
+    dshDesktop: { start: lease => this.#startManagedDsh("dshDesktop", lease), stop: () => this.#stopManagedDsh("dshDesktop") },
+    kimiCode: { start: lease => this.#startManagedKimi(KIMI_KIND, lease), stop: () => this.#stopManagedKimi(KIMI_KIND) },
+    kimiCodeDesktop: { start: lease => this.#startManagedKimi(KIMI_DESKTOP_KIND, lease), stop: () => this.#stopManagedKimi(KIMI_DESKTOP_KIND) },
+    hermes: {
+      start: async lease => {
+        if (!this.#options.hermes || !lease.isCurrent()) return;
+        const connection = this.#hermes = this.#makeHermesConnection(this.#options.hermes, lease.isCurrent);
+        await connection.discover();
+      },
+      stop: async () => {
+        const connection = this.#hermes;
+        this.#hermes = undefined;
+        if (connection?.backend) this.#updateHermesBackend(undefined, connection.backend);
+        await connection?.close();
+      },
+    },
+    agy: { start: async lease => this.#startManagedAgy(lease), stop: () => this.#stopManagedAgy() },
+    opencode: { start: async lease => this.#startOpenCode(true, lease.isCurrent), stop: async () => this.#stopOpenCode() },
+    openclaw: { start: async lease => this.#startOpenClaw(lease.isCurrent), stop: async () => this.#stopManagedOpenClaw() },
+  } satisfies Record<AgentKind, AgentLifecycleRegistration>, (kind, phase) => this.#options.log?.(`Agent ${kind} ${phase} failed`));
+  #managedPolicy: AgentEnablementSnapshot | undefined;
+  #disabledSources = new Set<AgentKind>();
+  #unsubscribeEnablement: (() => void) | undefined;
+  #unsubscribeExtensions: (() => void) | undefined;
+  #hermes: HermesHostConnection | undefined;
+  #kimi: Partial<Record<KimiKind, KimiRuntime>> = {};
+  /** Keep the per-backend announcement ledger aligned when a viewer detaches. */
+  readonly #hermesAnnouncements = new Map<HermesAgentBackend, Set<string>>();
   /** DSH Web and Desktop each own their connection, start and recovery state (ADR-0076 DSH-DESKTOP-03). */
   readonly #dsh: Record<DshKind, DshSlot> = { dsh: { startingExistingOnly: false }, dshDesktop: { startingExistingOnly: false } };
   /** Features each device declared on its current handshake (ADR-0064); absent = released App behaviour. */
@@ -390,7 +541,7 @@ export class HostService {
 
   #recordAgentDiagnostic(runtimeId: string, category: string, message: string, severity: "info" | "warning" | "error" = "info", operationId?: string): void {
     const scope = this.#agentFacts.scopeOf(runtimeId);
-    this.recordDiagnostic({ scope: scope ? "agent" : "host", agentKind: scope?.kind === "agent" ? scope.key.agentKind : isKimiId(runtimeId) ? KIMI_KIND : null,
+    this.recordDiagnostic({ scope: scope ? "agent" : "host", agentKind: scope?.kind === "agent" ? scope.key.agentKind : kimiKindFromId(runtimeId) ?? null,
       sessionId: scope?.kind === "agent" ? scope.key.sessionId : isKimiId(runtimeId) ? runtimeId : null, category, severity, message,
       ...(operationId === undefined ? {} : { operationId }) });
   }
@@ -429,7 +580,7 @@ export class HostService {
   }
 
   #acceptConversation(runtimeId: string, event: Extract<RuntimeEvent, { type: "session.snapshot" | "session.patch" }>,
-                      onRejected?: (reason: string) => void): boolean {
+                      onRejected?: (reason: string) => void, verifiedPreview = false): boolean {
     const scope = this.#agentFacts.scopeOf(runtimeId);
     let reason = "runtime_scope_missing";
     let inventory: PreparedToolInventory | undefined;
@@ -438,17 +589,17 @@ export class HostService {
       if (scope && this.#isCodexScope(scope) && (!event.source ||
           !this.#agentStateRegistry.isCurrentConversationEpoch(scope, event.source.epoch))) {
         reason = "inactive_conversation_source";
-        onRejected?.(reason);
-      } else accepted = scope !== undefined && this.#conversationState.accept(scope, event, ready => {
+      } else accepted = scope !== undefined && this.#conversationState.accept(scope, event, (ready, verifiedBaseline) => {
         const facts = this.#agentFacts.prepareConversation(runtimeId, event, ready);
         if (!ready || scope.kind !== "agent" || !event.source || !event.live?.toolInventory) return facts;
-        inventory = this.#toolIngestion.prepare(runtimeId, scope.key, event.source, event.live.toolInventory);
+        inventory = this.#toolIngestion.prepare(runtimeId, scope.key, event.source, event.live.toolInventory, verifiedBaseline);
         const plans = [inventory, ...(facts ? [facts] : [])];
         return { changes: plans.flatMap(plan => [...plan.changes]), conversationSource: inventory.conversationSource!,
           isCurrent: () => plans.every(plan => plan.isCurrent?.() !== false),
           onCommitted: () => { for (const plan of plans) plan.onCommitted(); } };
-      }, code => { reason = code; onRejected?.(code); });
+      }, code => { reason = code; }, verifiedPreview);
     } catch (error) { reason = error instanceof Error ? error.message : "tool_inventory_rejected"; }
+    if (!accepted) onRejected?.(reason);
     if (accepted && inventory?.publication) this.#broadcastDeviceMessage(this.#runtimeEventMessage(runtimeId, inventory.publication));
     if (!accepted) this.recordDiagnostic({ scope: scope ? "agent" : "host",
       agentKind: scope?.kind === "agent" ? scope.key.agentKind : null, sessionId: event.sessionId,
@@ -554,14 +705,28 @@ export class HostService {
     const generation = ++this.#providerFactsGeneration;
     const modelEpoch = this.#agentStateRegistry.currentModelEpoch();
     const kinds: AgentKind[] = ["pi", "codex", "dsh", "claude"];
+    if (this.#options.createAgyRuntime) kinds.push("agy");
     if (this.#backends.some(backend => backend.kind === "codexDesktop")) kinds.push("codexDesktop");
-    const providers = await Promise.all(kinds.map(async (kind) => {
+    const providers = await Promise.all(kinds.filter(kind => kind === "agy" || !this.#disabledSources.has(kind) || (kind === "codex" && !this.#disabledSources.has("codexDesktop"))).map(async (kind) => {
       const switching = providerSwitchingFact(this.#providerChanging, kind);
       const empty = { agentKind: kind, availability: "unknown" as const, current: null, profiles: null, authenticated: null, switching,
         usage: { availability: "unknown" as const, detail: null } };
       let summary: HostProviderSummary = empty;
       try {
-        if (manager && kind !== "codexDesktop") summary = await manager.publicState(kind, { switching,
+        if (kind === "agy" && this.#options.createAgyRuntime) {
+          const authenticated = this.#options.agyCredentialConfigured?.() === true;
+          summary = { agentKind: "agy", availability: "ready", current: authenticated ? "antigravity" : null,
+            profiles: [{ id: "antigravity", name: "Antigravity", enabled: authenticated, globalDefault: true,
+              mode: "exclusive", official: true, subscriptionSupported: false }],
+            profilesTruncated: false, authenticated, authentication: { availability: authenticated ? "ready" : "unknown",
+              method: this.#options.agyAuthenticationMethod?.() ?? (authenticated ? "unknown" : "none"),
+              credentialPresent: authenticated, bindingReady: authenticated,
+              verified: this.#options.agyCredentialVerified?.() === true ? true : null },
+            switching, usage: { availability: "unknown", detail: null },
+            health: { availability: "unknown", circuits: [] },
+            routing: { availability: "unknown", enabled: null, running: null, failoverEnabled: null, queue: [],
+              activeRequests: null, lastProviderId: null, totalRequests: null, successfulRequests: null, failoverCount: null, requests: [] } };
+        } else if (manager && kind !== "codexDesktop") summary = await manager.publicState(kind, { switching,
           ...(this.#options.providerUsage === undefined ? {} : { usage: this.#options.providerUsage }) });
       } catch (error) {
         if (this.#providerFactsClosing) return empty;
@@ -576,7 +741,7 @@ export class HostService {
       }
       // ADR-0032 §8：profile id 与原生会话 provider 分开；终端和桌面分别核对各自 app-server。
       if (kind === "codex" || kind === "codexDesktop") {
-        const backend = this.#backends.find(candidate => candidate.kind === kind && candidate.isReady());
+        const backend = this.#disabledSources.has(kind) ? undefined : this.#backends.find(candidate => candidate.kind === kind && candidate.isReady());
         let modelProvider: string | undefined;
         try { modelProvider = await backend?.currentProvider?.(); }
         catch (error) { this.#options.log?.(`读取 ${kind} 当前 provider 失败：${describeError(error)}`); }
@@ -586,6 +751,7 @@ export class HostService {
     }));
     if (!this.#providerFactsClosing && generation === this.#providerFactsGeneration && modelEpoch === this.#agentStateRegistry.currentModelEpoch()) {
       this.#hostStateFacts.providers({ providers });
+      this.#hostStateFacts.catalogProviders(providers.flatMap((row: HostProviderSummary) => row.modelProvider ? [{ agentKind: row.agentKind, provider: row.modelProvider }] : []));
     }
   }
 
@@ -600,17 +766,32 @@ export class HostService {
     }
     facts.identity({ hostId: this.#identity.hostId, hostName: this.#identity.hostName, protocolVersion: PROTOCOL_VERSION });
     const agents = this.#agentsSnapshot(); const launchableAgents = this.#launchableAgentsSnapshot();
-    const kinds: AgentKind[] = ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", ...(this.#options.kimiCodeRuntime ? [KIMI_KIND] as const : [])];
-    facts.backends({ backends: kinds.map(kind => {
+    const kinds: AgentKind[] = ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", ...(this.#openCodeBackend ? [OPENCODE_KIND] as const : []), ...(this.#agy ? [AGY_KIND] : []), ...KIMI_KINDS.filter(kind => this.#kimi[kind] !== undefined || this.#managedPolicy && !this.#disabledSources.has(kind) && (kind !== KIMI_DESKTOP_KIND || this.#options.kimiCodeDesktopSupported === true))];
+    // A configured Gateway can fail before a backend exists. Project its diagnosis,
+    // not an Agent or launch capability. Unconfigured hosts still have no row.
+    if (this.#openClaw || this.#openClawSetupIssue) kinds.push(OPENCLAW_KIND);
+    if (this.#hermes?.installed) kinds.push("hermes");
+    const openCodeReason = this.#opencodeConnection?.starting ? "starting" : this.#opencodeConnection?.status.state === "unavailable" ? this.#opencodeConnection.status.reason : "event_stream_unavailable";
+    const clawIssue = this.#openClaw?.issue ?? this.#openClawSetupIssue;
+    const openClawReason = this.#openClawStart?.startup.starting ? "starting"
+      : clawIssue === "pairing_required" ? clawIssue
+      : clawIssue === "local_port_closed" && this.#openClawStart?.installed === false
+        ? openClawAdvice.local_cli_unavailable
+        : clawIssue ? openClawAdvice[clawIssue] : "backend_not_ready";
+    facts.backends({ backends: kinds.filter(kind => !this.#disabledSources.has(kind)).map(kind => {
       const backend = this.#backends.find(candidate => candidate.kind === kind);
-      return { kind, ready: backend?.isReady() ?? false, launchable: launchableAgents.includes(kind),
+      const ready = backend?.isReady() ?? false;
+      return { kind, ready, launchable: launchableAgents.includes(kind),
         runtimeCount: runtimes.filter(runtime => backend?.ownsRuntime(runtime.runtimeId)).length,
-        reason: backend === undefined ? "backend_not_attached" : backend.isReady() ? null
-          : kind === KIMI_KIND ? this.#options.kimiCodeRuntime?.reason ?? "backend_not_ready" : "backend_not_ready" };
+        reason: ready ? null : kind === AGY_KIND ? this.#agy?.reason ?? "backend_not_attached" : kind === OPENCLAW_KIND ? openClawReason : kind === OPENCODE_KIND ? openCodeReason
+          : kind === "hermes" && this.#hermes?.starting ? "starting" : backend === undefined ? "backend_not_attached"
+          : isKimiKind(kind) ? this.#kimi[kind]?.reason ?? "backend_not_ready" : "backend_not_ready" };
     }), agents, launchableAgents, codexDesktop: this.#codexDesktopSnapshot(), dshDesktop: this.#dshDesktopSnapshot() });
     const catalog = this.#hostStateFacts.read();
     const candidates = [...(this.#catalogCache?.sessions ?? []), ...runtimes];
-    for (const view of agentViews) {
+    const views = policyAgentViews(this.#disabledSources);
+    for (const view of this.#workspaceViews.keys()) if (!views.includes(view)) this.#workspaceViews.delete(view);
+    for (const view of views) {
       const grouped = new Map<string, Set<string>>();
       for (const session of candidates) {
         if (!session.cwd || !allowsAgentIdentity(view, session)) continue;
@@ -638,7 +819,7 @@ export class HostService {
       sync: this.#sessionSync.aggregateStats(), transfers: { uploads: this.#uploads.activeUploads, downloads: this.#downloads.activeDownloads }, retentionMs: 300_000,
       items: [...this.#sharedOperations.values()], truncated: this.#sharedOperationsTruncatedAt > Date.now() - 300_000 });
     facts.management({ lifecycle: this.#modelLifecycle, platform: process.platform, nodeVersion: process.version,
-      backends: this.#options.managementBackends?.() ?? kinds.map(kind => ({ kind, installed: null, version: null })) });
+      backends: this.#options.managementBackends?.() ?? kinds.filter(kind => kind !== OPENCLAW_KIND).map(kind => ({ kind, installed: null, version: null })) });
   }
 
   /** Desktop and mobile share the same committed model and snapshot serializer. */
@@ -649,9 +830,9 @@ export class HostService {
   }
 
   /** The first range read reconciles the source; cursor continuations read one committed immutable inventory. */
-  async readHostRange(request: Pick<AgentStateRangeRequest, "cursor" | "limit"> = {}, hide?: readonly AgentKind[]): Promise<HostCatalogRange> {
+  async readHostRange(request: Pick<AgentStateRangeRequest, "cursor" | "limit"> = {}, hide?: readonly AgentKind[], unifiedCodex = false): Promise<HostCatalogRange> {
     if (!request.cursor && !this.#serviceClosed) await this.#catalogWithCache();
-    return this.#hostStateFacts.catalogRange(request, hide);
+    return this.#hostStateFacts.catalogRange(request, hide, unifiedCodex);
   }
 
   #beginSharedOperation(kind: HostSharedOperation["kind"], agentKind: AgentKind | null = null, sessionId: string | null = null): string | undefined {
@@ -715,12 +896,19 @@ export class HostService {
   #catalogRefreshFirstAt = 0;
   #catalogInFlight: { epoch: number; promise: Promise<AgentSessionSummary[]> } | undefined;
   #catalogEpoch = 0;
-  #sessionMutation: Promise<void> = Promise.resolve();
+  /** LAUNCH-QUEUE-01: launches serialize per launch identity, activations and archives per session. */
+  readonly #sessionLanes = new KeyedLanes();
+  readonly #providerGate = new ProviderLaunchGate();
+  #providerMutation: Promise<void> = Promise.resolve();
   readonly #gitReads = new Map<string, ReturnType<typeof readGitBranch>>();
   #providerChanging: AgentKind | undefined;
   #providerFactsGeneration = 0;
   #providerFactsClosing = false;
   #serviceClosed = false;
+  #opencodeConnection: OpenCodeServiceConnection | undefined;
+  #openCodeBackend: OpenCodeBackend | undefined;
+  readonly #openCodePublishedRuntimes = new Set<string>();
+  #unsubscribeOpenCodeStatus: (() => void) | undefined;
   readonly #providerFactsPending = new Set<Promise<void>>();
   #modelLifecycle: HostManagementState["lifecycle"] = "stopped";
   #activationsPending = 0;
@@ -731,8 +919,15 @@ export class HostService {
   readonly #sharedOperations = new Map<string, HostSharedOperation>();
   #sharedOperationsTruncatedAt = 0;
   readonly #desktopOwnedIds = new Set<string>();
+  readonly #codexHistory: CodexHistoryCatalog;
   readonly #sessionConfigurations: SessionConfigurationStore;
-  readonly #kimiConfigurations: SessionConfigurationStore;
+  readonly #kimiConfigurations: Record<KimiKind, SessionConfigurationStore>;
+  /** Pre-split shared Kimi ledger; read-only recovery fallback for old mobile launch journals. */
+  readonly #legacyKimiConfigurations: SessionConfigurationStore;
+  // Published Hosts strictly decode their launch journal. New Agent records cannot poison it on rollback.
+  readonly #openClawLaunches: SessionConfigurationStore;
+  readonly #openCodeConfigurations: SessionConfigurationStore;
+  readonly #hermesConfigurations: SessionConfigurationStore;
   #desktopLedgerWrite: Promise<void> = Promise.resolve();
 
   private constructor(
@@ -742,13 +937,24 @@ export class HostService {
     store: DeviceStore,
   ) {
     this.#options = { ...options, relayHistoryMode: relayHistoryMode(options.relayHistoryMode) };
+    if (!options.createAgyRuntime) this.#disabledSources.add(AGY_KIND);
     this.#stateDir = stateDir;
     this.#sessionConfigurations = new SessionConfigurationStore(join(stateDir, "session-configuration.json"));
     // Released Hosts parse every launch entry strictly; never mix new kinds into their file.
-    this.#kimiConfigurations = new SessionConfigurationStore(join(stateDir, "kimi-session-configuration.json"));
+    // Keep the original ledger as the Web store so saved preferences and receipts survive upgrades.
+    const legacyKimiWebLedger = new SessionConfigurationStore(join(stateDir, "kimi-session-configuration.json"));
+    this.#kimiConfigurations = {
+      [KIMI_KIND]: legacyKimiWebLedger,
+      [KIMI_DESKTOP_KIND]: new SessionConfigurationStore(join(stateDir, "kimi-desktop-session-configuration.json")),
+    };
+    this.#legacyKimiConfigurations = legacyKimiWebLedger;
+    this.#openClawLaunches = new SessionConfigurationStore(join(stateDir, "openclaw-session-configuration.json"));
+    this.#openCodeConfigurations = new SessionConfigurationStore(join(stateDir, "opencode-session-configuration.json"));
+    this.#hermesConfigurations = new SessionConfigurationStore(join(stateDir, "hermes-session-configuration.json"));
     // 记录要跨重启保留：重启后「上一轮为什么连不上」仍然读得到，否则排查只能靠现场的这一次。
     this.#diagnostics = new DiagnosticJournal({ persistence: createDiagnosticJournalFileStore(stateDir) });
     this.#identity = identity;
+    this.#codexHistory = new CodexHistoryCatalog(identity.hostId);
     this.#store = store;
     this.#toolContentService = new ToolContentService({
       observe: (runtimeId, event, bytes, gaps) => {
@@ -771,6 +977,7 @@ export class HostService {
     this.#spawner = options.spawner ?? new SessionSpawner({ stateDir, ...(options.log === undefined ? {} : { log: options.log }) });
     this.#downloads = new HostDownloadService({
       resolveMessageReference: (id, deviceId) => this.#messageFileReferences.resolve(id, deviceId),
+      resolvePreviewReference: (id, deviceId) => this.#messageFileReferences.resolveIdentity(id, deviceId),
       indexPath: hostArtifactIndexPath(stateDir),
       publishEvent: (deviceId, runtimeId, event) => {
         this.#sendToDevice(deviceId, {
@@ -814,12 +1021,12 @@ export class HostService {
         return !scope || !this.#conversationState.hasBaseline(scope);
       },
       encodeEvent: (runtimeId, event, deviceId) => {
-        if (!allowsRuntime(this.#agentView(deviceId), runtimeId)) throw new Error("agent_feature_required");
+        if (!this.#allowsDeviceRuntime(deviceId, runtimeId)) throw new Error("agent_feature_required");
         return this.#encodeForDevice(deviceId, this.#runtimeEventMessage(runtimeId, event));
       },
-      acceptSnapshot: (runtimeId, event) => {
+      acceptSnapshot: (runtimeId, event, verifiedPreview) => {
         let rejectionReason: string | undefined;
-        const accepted = this.#acceptConversation(runtimeId, event, reason => { rejectionReason = reason; });
+        const accepted = this.#acceptConversation(runtimeId, event, reason => { rejectionReason = reason; }, verifiedPreview);
         if (accepted) return true;
         if (rejectionReason === "range_epoch_mismatch" && event.range !== "preview" &&
             this.#invalidateConversationBaseline(runtimeId, event, rejectionReason)) return "baseline-required";
@@ -848,6 +1055,7 @@ export class HostService {
       hasRemoteDevice: () => [...this.#links.values()].some(link => link.active !== undefined),
       baseStatus: runtimeId => this.#claudeModsBridge.statusOf(runtimeId),
       hasSession: runtimeId => this.#claudeModsBridge.isOnline(runtimeId),
+      acceptEditsApprovalGeneration: runtimeId => this.#claudeModsBridge.acceptEditsApprovalGeneration(runtimeId),
       onRuntimeOnline: runtime => this.#registerClaudeRuntime(runtime),
       onRuntimeOffline: (runtimeId, reason) => this.#unregisterClaudeRuntime(runtimeId, reason),
       onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event),
@@ -909,6 +1117,7 @@ export class HostService {
       this.#claudeBackend,
     ];
     this.#backends = backends;
+    this.#hermes = options.hermes && !options.agentEnablement ? this.#makeHermesConnection(options.hermes) : undefined;
     // 共享同一个单写者：Agent 事实与设备视图回执都写进这一份模型。
     const agentStateRegistry = new AgentStateRegistry({ maxValueBytes: 4 * 1024 * 1024,
       isCurrentConversationEpoch: (scope, epoch) => scope.kind === "agent" && this.#backends.some(backend =>
@@ -945,9 +1154,17 @@ export class HostService {
     this.#agentStateRegistry = agentStateRegistry;
     this.#liveActivities = new LiveActivityPublisher({ registry: agentStateRegistry,
       hostId: this.#identity.hostId, relayUrl: options.relayUrl, credential: options.credential,
-      // The relay activity endpoint is a host-wide fanout, without per-device feature negotiation.
-      includeAgent: key => key.agentKind !== KIMI_KIND,
       ...(options.log === undefined ? {} : { log: options.log }) });
+    this.#resources = new HostResourceManager({
+      stateDir,
+      spawner: this.#spawner,
+      ...(options.desktopUiPid === undefined ? {} : { desktopUiPid: options.desktopUiPid }),
+      runtimes: () => this.#resourceRuntimes(),
+      sharedServices: () => this.#resourceSharedServices(),
+      closeSession: target => this.#closeSessionFromResources(target),
+      ...(options.restartResourceService === undefined ? {} : { restartService: options.restartResourceService }),
+      ...(options.terminateResourceService === undefined ? {} : { terminateService: options.terminateResourceService }),
+    });
     this.#conversationState = new AgentConversationState(agentStateRegistry);
     this.#toolInventory = new AgentToolInventory(agentStateRegistry);
     const changeScope = (runtimeId: string) => { const scope = this.#agentFacts.scopeOf(runtimeId); return scope?.kind === "agent" ? scope.key : undefined; };
@@ -978,7 +1195,7 @@ export class HostService {
     this.#toolIngestion = new ToolInventoryIngestion(this.#toolInventory);
     const project = (deviceId: string, scope: StateScope, domain: string, value: unknown) => this.#projectHostDomain(deviceId, scope, domain, value);
     this.#agentStateSubscriptions = new AgentStateSubscriptions(agentStateRegistry, (deviceId, message) => this.#sendToDevice(deviceId, message), project);
-    this.#compactState = new CompactStateModel(agentStateRegistry, value => new Map(agentViews.filter(view => view !== 0).map(view =>
+    this.#compactState = new CompactStateModel(agentStateRegistry, value => new Map(policyAgentViews(this.#disabledSources).filter(view => view !== 0).map(view =>
       [view, this.#projectCatalog(view, value)])));
     this.#compactStateSubscriptions = new AgentStateSubscriptions(this.#compactState.registry, (deviceId, message) => this.#sendToDevice(deviceId, message), project);
     for (const codex of [options.codexRuntime, options.codexDesktopRuntime]) {
@@ -986,34 +1203,202 @@ export class HostService {
     }
     if (options.dshRuntime !== undefined) this.#attachDshBackend(options.dshRuntime);
     if (options.dshDesktopRuntime !== undefined) this.#attachDshBackend(options.dshDesktopRuntime);
-    if (options.kimiCodeRuntime !== undefined) this.#attachKimiBackend(options.kimiCodeRuntime);
+    if (!options.agentEnablement && options.kimiCodeRuntime !== undefined) {
+      this.#kimi[options.kimiCodeRuntime.kind] = options.kimiCodeRuntime;
+      this.#attachKimiBackend(options.kimiCodeRuntime);
+    }
+    if (!options.agentEnablement) this.#startOpenCode(false);
     this.refreshHostFacts();
   }
 
-  #attachKimiBackend(runtime: KimiRuntime): void {
+  refreshAgyConnection(): Promise<void> {
+    return this.#providerFactsClosing ? Promise.resolve() : this.#managedAgents.restart(AGY_KIND);
+  }
+
+  async retryAgyConnection(): Promise<boolean | undefined> {
+    const runtime = this.#agy;
+    const lease = this.#managedAgents.lease(AGY_KIND);
+    if (this.#providerFactsClosing || !lease?.isCurrent() || !runtime) return undefined;
+    await runtime.start();
+    return lease.isCurrent() && this.#agy === runtime && runtime.isReady();
+  }
+
+  #startManagedAgy(lease: AgentLifecycleLease): void {
+    if (!this.#options.createAgyRuntime || !lease.isCurrent() || this.#agy) return;
+    const runtime = this.#agy = this.#options.createAgyRuntime(this.#identity.hostId);
+    this.#backends.push(runtime);
+    lease.signal.addEventListener("abort", () => runtime.revoke(), { once: true });
+    const current = () => lease.isCurrent() && this.#agy === runtime && !this.#providerFactsClosing;
+    runtime.setEventSink((event, id) => { if (current()) this.#publishRuntimeEvent(id, event); });
+    runtime.onCatalogChange = () => { if (current()) this.#invalidateCatalog(); };
+    runtime.onMetadataChange = metadata => {
+      if (!current()) return;
+      const { runtimeId, sessionId } = metadata;
+      if (!this.#notifications.has(runtimeId) || this.#notifications.needsAttach(runtimeId)) this.#notifications.attach(runtimeId, sessionId);
+      this.#publishRuntimeEvent(runtimeId, { type: "runtime.metadata", metadata });
+      this.#broadcastDeviceMessage({ type: "runtime.online", runtime: metadata });
+    };
+    runtime.onOffline = (metadata, reason) => {
+      if (!current()) return;
+      this.#notifications.end(metadata.runtimeId);
+      this.#markRuntimeOffline(metadata.runtimeId, reason);
+      this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId: metadata.runtimeId, reason });
+    };
+    let connected = false;
+    runtime.onReadyChange = () => {
+      if (!current()) return;
+      this.#invalidateCatalog();
+      this.#broadcastDeviceReady(AGY_KIND);
+      if (runtime.isReady()) { connected = true; return; }
+      // One transport-only reconnect after losing a previously verified backend.
+      // Never reload a turn or repeat a create/send; explicit actions can retry readiness.
+      if (connected) {
+        connected = false;
+        this.#agyRetry = setTimeout(() => { if (current()) void runtime.start(); }, 1_000);
+        this.#agyRetry.unref();
+      }
+    };
+    void runtime.start();
+  }
+
+  async #stopManagedAgy(): Promise<void> {
+    clearTimeout(this.#agyRetry); this.#agyRetry = undefined;
+    const runtime = this.#agy;
+    this.#agy = undefined;
+    if (!runtime) return;
+    this.#backends = this.#backends.filter(item => item !== runtime);
+    const reason = this.#disabledSources.has(AGY_KIND) ? "agent_disabled" : "Antigravity CLI 已断开";
+    for (const { runtimeId } of runtime.directoryEntries()) {
+      this.#notifications.end(runtimeId);
+      this.#markRuntimeOffline(runtimeId, reason);
+      this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
+    }
+    await runtime.stop();
+    this.#invalidateCatalog();
+    this.#broadcastDeviceReady(AGY_KIND);
+  }
+
+  async #ensureAgyReady(current: () => boolean): Promise<void> {
+    if (!current()) throw new AgentLaunchRevoked();
+    const runtime = this.#agy;
+    await runtime?.start();
+    if (!current()) throw new AgentLaunchRevoked();
+    if (!runtime?.isReady() || runtime !== this.#agy)
+      throw new ActivationError("agent_unsupported", runtime?.reason || "Antigravity CLI 未启用");
+  }
+
+  async #startManagedKimi(kind: KimiKind, lease: AgentLifecycleLease): Promise<void> {
+    if (kind === KIMI_DESKTOP_KIND && !this.#options.kimiCodeDesktopSupported && this.#options.kimiCodeRuntime?.kind !== KIMI_DESKTOP_KIND) return;
+    const factory = this.#options.createKimiCodeRuntime;
+    if (!factory) return;
+    const runtime = await factory(kind);
+    if (runtime.kind !== kind) { await runtime.stop(); throw new Error("Kimi Code runtime source does not match its Agent kind"); }
+    if (!lease.isCurrent()) { await runtime.stop(); return; }
+    this.#kimi[kind] = runtime;
+    this.#attachKimiBackend(runtime, lease.isCurrent);
+    runtime.start();
+  }
+
+  async #stopManagedKimi(kind: KimiKind): Promise<void> {
+    const runtime = this.#kimi[kind];
+    if (!runtime) return;
+    delete this.#kimi[kind];
+    this.#backends = this.#backends.filter(item => item !== runtime);
+    for (const entry of runtime.directoryEntries()) {
+      this.#notifications.end(entry.runtimeId);
+      this.#markRuntimeOffline(entry.runtimeId, "agent_disabled");
+    }
+    await runtime.stop();
+    this.#invalidateCatalog();
+    this.#broadcastDeviceReady();
+  }
+
+  #attachKimiBackend(runtime: KimiRuntime, current = (): boolean => true): void {
     this.#backends.push(runtime);
     if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
-    runtime.setEventSink((event, id) => this.#publishRuntimeEvent(id, event));
-    runtime.onCatalogChange = () => this.#invalidateCatalog();
-    runtime.onReadyChange = () => this.#broadcastDeviceReady();
+    runtime.setEventSink((event, id) => { if (current()) this.#publishRuntimeEvent(id, event); });
+    runtime.onCatalogChange = () => { if (current()) this.#invalidateCatalog(); };
+    runtime.onReadyChange = () => {
+      this.#desktopPresence.delete(runtime);
+      if (current()) this.#broadcastDeviceReady();
+    };
     runtime.onMetadataChange = metadata => {
+      if (!current()) return;
       const { runtimeId, sessionId } = metadata;
       if (!this.#notifications.has(runtimeId) || this.#notifications.needsAttach(runtimeId)) this.#notifications.attach(runtimeId, sessionId);
       this.#publishRuntimeEvent(runtimeId, { type: "runtime.metadata", metadata });
       this.#broadcastDeviceMessage({ type: "runtime.online", runtime: metadata });
     };
     runtime.onArchiveChange = (sessionId, archived) => {
+      if (!current()) return;
       this.#invalidateCatalog();
-      this.#broadcastDeviceMessage({ type: "session.archive.changed", agentKind: KIMI_KIND, sessionId, archived });
+      this.#broadcastDeviceMessage({ type: "session.archive.changed", agentKind: runtime.kind, sessionId, archived });
     };
     runtime.onOffline = (metadata, reason) => {
+      if (!current()) return;
       this.#notifications.end(metadata.runtimeId);
       this.#markRuntimeOffline(metadata.runtimeId, reason);
       this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId: metadata.runtimeId, reason });
     };
   }
 
+  #makeHermesConnection(options: HermesHostOptions, current = (): boolean => true): HermesHostConnection {
+    const scopedOptions: HermesHostOptions = { ...options, onRuntimeOffline: (runtimeId, reason) => {
+      if (!current() || this.#providerFactsClosing) return;
+      options.onRuntimeOffline?.(runtimeId, reason);
+      const backend = this.#hermes?.backend;
+      this.#hermesAnnouncements.get(backend as HermesAgentBackend)?.delete(runtimeId);
+      this.#markRuntimeOffline(runtimeId, reason);
+      this.#notifications.end(runtimeId);
+      this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
+    } };
+    return new HermesHostConnection(scopedOptions, this.hostId, (backend, retired) => {
+      if (current()) this.#updateHermesBackend(backend, retired);
+    }, () => { if (current()) this.refreshHostFacts(); });
+  }
+
   /** Wire a Codex runtime once. Desktop runtimes can be attached after relay startup. */
+  #updateHermesBackend(backend?: HermesAgentBackend, retired?: HermesAgentBackend): void {
+    if (this.#providerFactsClosing) return;
+    if (retired) {
+      this.#hermesAnnouncements.delete(retired);
+      this.#backends = this.#backends.filter(item => item !== retired);
+      for (const { runtimeId } of retired.directoryEntries()) {
+        this.#markRuntimeOffline(runtimeId, "hermes_gateway_disconnected");
+        this.#notifications.end(runtimeId);
+        this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason: "hermes_gateway_disconnected" });
+      }
+    }
+    if (backend && !this.#backends.includes(backend)) {
+      this.#backends.push(backend);
+      const announced = new Set<string>();
+      this.#hermesAnnouncements.set(backend, announced);
+      backend.setEventSink((event, runtimeId) => {
+        if (this.#providerFactsClosing || this.#hermes?.backend !== backend) return;
+        if (event.type === "runtime.metadata" && !announced.has(runtimeId)) {
+          announced.add(runtimeId);
+          this.#agentFacts.observe(runtimeId, event);
+          this.#broadcastDeviceMessage({ type: "runtime.online", runtime: event.metadata });
+        }
+        this.#publishRuntimeEvent(runtimeId, event);
+      });
+    }
+    this.#invalidateCatalog();
+    this.#broadcastDeviceReady();
+  }
+
+  async #ensureHermes(current = this.#sourceCurrent("hermes"), localOnly = false): Promise<HermesAgentBackend> {
+    try {
+      const connection = this.#hermes;
+      const admitted = () => current() && !this.#disabledSources.has("hermes") && this.#hermes === connection;
+      if (connection && admitted()) {
+        const backend = await connection.ensure(admitted, localOnly);
+        if (admitted()) return backend;
+      }
+    } catch { /* Native details may contain private paths; do not relay them. */ }
+    throw new ActivationError("agent_unsupported", "Hermes Gateway 不可用，请核对本机 CLI，或远程 SSH 配置与 Gateway 状态");
+  }
+
   #attachCodexBackend(codex: CodexRuntime): void {
     if (this.#backends.includes(codex)) return;
     if (this.#toolContentStore) codex.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
@@ -1024,10 +1409,10 @@ export class HostService {
     codex.seedDesktopThreads(this.#desktopOwnedIds);
     codex.setEventSink((event, threadId) => {
       const runtimeId = threadId === undefined ? codex.runtimeId : codex.runtimeIdFor(threadId);
-      this.#publishRuntimeEvent(runtimeId, event);
+      if (this.#backends.includes(codex)) this.#publishRuntimeEvent(runtimeId, event, codex);
     });
+    codex.onCatalogChange = () => this.#invalidateCatalog();
     codex.onMetadataChange = () => {
-      if (codex.kind === "codexDesktop") this.#invalidateCatalog();
       for (const runtime of codex.directoryEntries()) {
         if (!this.#notifications.has(runtime.runtimeId) || this.#notifications.needsAttach(runtime.runtimeId)) this.#notifications.attach(runtime.runtimeId, runtime.sessionId);
         this.#broadcastDeviceMessage({ type: "runtime.online", runtime });
@@ -1046,7 +1431,7 @@ export class HostService {
     };
     codex.onArchiveChange = (sessionId, archived) => {
       this.#invalidateCatalog();
-      this.#broadcastDeviceMessage({ type: "session.archive.changed", agentKind: codex.kind, sessionId, archived });
+      this.#publishCodexArchive(codex, codex.nativeHistoryId(sessionId), archived);
     };
     if (codex.kind === "codexDesktop") codex.onDesktopThread = id => this.#recordDesktopThread(id);
     this.#backends.push(codex);
@@ -1087,15 +1472,75 @@ export class HostService {
         this.#markRuntimeOffline(runtime.runtimeId, reason);
         this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId: runtime.runtimeId, reason });
       }
-      if (kind === "dshDesktop") this.#options.onDshDesktopOffline?.(reason);
+      // A single Session leaving (archived, removed, quit) reports here too while the connection stays ready.
+      if (kind === "dshDesktop" && !dsh.isReady()) this.#options.onDshDesktopOffline?.(reason);
       this.#broadcastDeviceReady();
     };
     this.#backends.push(dsh);
     this.#dsh[kind].runtime = dsh;
   }
 
+  #startOpenCode(start: boolean, current = (): boolean => true): void {
+    if (this.#options.opencodeConnection === false || !current()) return;
+    const connection = this.#options.createOpenCodeConnection?.() ?? this.#options.opencodeConnection ?? new OpenCodeServiceConnection();
+    this.#opencodeConnection = connection;
+    const admitted = () => current() && this.#opencodeConnection === connection && !this.#providerFactsClosing;
+    let launchable = connection.launchable;
+    this.#unsubscribeOpenCodeStatus = connection.subscribe(() => {
+      if (!admitted()) return;
+      if (launchable !== connection.launchable) {
+        launchable = connection.launchable;
+        this.#broadcastDeviceReady(OPENCODE_KIND);
+      } else this.refreshHostFacts();
+      this.#invalidateCatalog();
+    });
+    const backend = this.#openCodeBackend = new OpenCodeBackend({
+      connection,
+      hostId: this.#identity.hostId,
+      onRuntimeOnline: runtime => { if (admitted()) this.#registerOpenCodeRuntime(runtime); },
+      onRuntimeOffline: (runtimeId, reason) => this.#unregisterOpenCodeRuntime(runtimeId, reason),
+      onEvent: (runtimeId, event) => { if (admitted()) this.#publishRuntimeEvent(runtimeId, event); },
+      onCatalogChange: () => { if (admitted()) this.#invalidateCatalog(); },
+      onAvailabilityChange: () => { if (admitted()) this.#broadcastDeviceReady(OPENCODE_KIND); },
+    });
+    this.#backends.push(backend);
+    if (start) { backend.start(); void connection.start(); }
+  }
+
+  async #stopOpenCode(): Promise<void> {
+    const backend = this.#openCodeBackend, connection = this.#opencodeConnection;
+    this.#openCodeBackend = this.#opencodeConnection = undefined;
+    this.#unsubscribeOpenCodeStatus?.(); this.#unsubscribeOpenCodeStatus = undefined;
+    if (backend) this.#backends = this.#backends.filter(item => item !== backend);
+    backend?.close();
+    connection?.close();
+    this.#invalidateCatalog();
+    await connection?.drainStartup();
+  }
+
+  #registerOpenCodeRuntime(runtime: RuntimeMetadata): void {
+    const alreadyPublished = this.#openCodePublishedRuntimes.has(runtime.runtimeId);
+    const displaced = this.#agentFacts.displacedRuntime(runtime.runtimeId, runtime);
+    if (displaced) this.#markRuntimeOffline(displaced.runtimeId, "replaced_by_new_runtime");
+    this.#openCodePublishedRuntimes.add(runtime.runtimeId);
+    this.#agentFacts.observe(runtime.runtimeId, { type: "runtime.metadata", metadata: runtime });
+    if (!alreadyPublished) this.#notifications.attach(runtime.runtimeId, runtime.sessionId);
+    if (alreadyPublished) this.#publishRuntimeEvent(runtime.runtimeId, { type: "runtime.metadata", metadata: runtime });
+    else this.#broadcastDeviceMessage({ type: "runtime.online", runtime });
+    this.refreshHostFacts();
+  }
+
+  #unregisterOpenCodeRuntime(runtimeId: string, reason: string): void {
+    if (!this.#openCodePublishedRuntimes.delete(runtimeId) && this.#agentFacts.scopeOf(runtimeId) === undefined) return;
+    this.#notifications.end(runtimeId);
+    this.#markRuntimeOffline(runtimeId, reason);
+    this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
+    this.refreshHostFacts();
+  }
+
   /** Attach a newly connected DeepSeek backend and publish the changed capability. */
-  async attachDshRuntime(runtime: DshRuntime): Promise<void> {
+  async attachDshRuntime(runtime: DshRuntime, current = (): boolean => !this.#disabledSources.has(runtime.kind)): Promise<void> {
+    if (!current()) return;
     const existing = this.#backends.find(backend => backend.kind === runtime.kind);
     if (existing === runtime) return;
     if (existing !== undefined) {
@@ -1103,6 +1548,7 @@ export class HostService {
       this.detachDshRuntime(previous);
       await previous.stop().catch(error => this.#options.log?.(`关闭旧的 DeepSeek 接入失败：${describeError(error)}`));
     }
+    if (!current()) return;
     this.#attachDshBackend(runtime);
     try { await runtime.start(); }
     catch (error) { this.#options.log?.(`DeepSeek 会话发现暂时失败，将自动重试：${describeError(error)}`); }
@@ -1114,6 +1560,7 @@ export class HostService {
   detachDshRuntime(runtime: DshRuntime): void {
     const index = this.#backends.indexOf(runtime);
     if (index < 0 || (runtime.kind !== "dsh" && runtime.kind !== "dshDesktop")) return;
+    runtime.setEventSink(() => {});
     runtime.onDiagnostic = undefined;
     runtime.onFileChangeEvent = undefined;
     runtime.onCatalogChange = undefined;
@@ -1128,7 +1575,7 @@ export class HostService {
 
   /** Attach the terminal Codex backend once its app-server is ready, so Relay connectivity never waits for it. */
   attachCodexRuntime(runtime: CodexRuntime): void {
-    if (runtime.kind !== "codex") return;
+    if (runtime.kind !== "codex" || this.#disabledSources.has("codex")) return;
     const existing = this.#backends.find(backend => backend.kind === "codex");
     if (existing !== undefined && existing !== runtime) this.detachCodexRuntime(existing as CodexRuntime);
     this.#options.codexRuntime = runtime;
@@ -1143,7 +1590,9 @@ export class HostService {
   detachCodexRuntime(runtime: CodexRuntime): void {
     const index = this.#backends.indexOf(runtime);
     if (index < 0 || runtime.kind !== "codex") return;
+    runtime.setEventSink(() => {});
     runtime.onMetadataChange = undefined;
+    runtime.onCatalogChange = undefined;
     runtime.onOffline = undefined;
     runtime.onArchiveChange = undefined;
     this.#backends.splice(index, 1);
@@ -1154,6 +1603,7 @@ export class HostService {
 
   /** Attach a newly connected desktop proxy and immediately publish its capability. */
   attachCodexDesktopRuntime(runtime: CodexRuntime): void {
+    if (this.#disabledSources.has("codexDesktop")) return;
     const existing = this.#backends.find(backend => backend.kind === "codexDesktop");
     if (existing !== undefined && existing !== runtime) this.detachCodexDesktopRuntime(existing as CodexRuntime);
     this.#attachCodexBackend(runtime);
@@ -1166,7 +1616,9 @@ export class HostService {
   detachCodexDesktopRuntime(runtime: CodexRuntime): void {
     const index = this.#backends.indexOf(runtime);
     if (index < 0 || runtime.kind !== "codexDesktop") return;
+    runtime.setEventSink(() => {});
     runtime.onMetadataChange = undefined;
+    runtime.onCatalogChange = undefined;
     runtime.onOffline = undefined;
     runtime.onArchiveChange = undefined;
     runtime.onDesktopThread = undefined;
@@ -1207,9 +1659,93 @@ export class HostService {
     return this.#pairing;
   }
 
+  get kimiCodeConnectionState() { return this.#kimi[KIMI_KIND]?.connectionState ?? (this.#managedPolicy && !this.#disabledSources.has(KIMI_KIND) ? "unavailable" : "disabled"); }
+  get kimiCodeDesktopConnectionState() { return this.#kimi[KIMI_DESKTOP_KIND]?.connectionState ?? (this.#managedPolicy && !this.#disabledSources.has(KIMI_DESKTOP_KIND) ? "unavailable" : "disabled"); }
+  async startKimiCode(kind: KimiKind = KIMI_KIND): Promise<void> {
+    await this.#ensureKimiReady(kind, this.#sourceCurrent(kind));
+  }
+
+  async startAgy(): Promise<void> {
+    await this.#ensureAgyReady(this.#sourceCurrent(AGY_KIND));
+  }
+
+  async startLocalAgent(kind: "opencode" | "openclaw" | "hermes"): Promise<void> {
+    await this.#ensureSharedAgent(kind, this.#sourceCurrent(kind), true);
+  }
+
+  /** Desktop only: pin the live service with the native session, so a reconnect cannot retarget a handoff. */
+  async openCodeTerminalTarget(cwd: string) {
+    const current = this.#sourceCurrent(OPENCODE_KIND);
+    const connection = this.#opencodeConnection, backend = this.#openCodeBackend;
+    const client = connection?.client, service = connection?.identity;
+    if (!current() || this.#disabledSources.has(OPENCODE_KIND) || !backend?.isReady() || !connection?.isReady || !client || !service)
+      throw new Error("OpenCode 共享服务尚未就绪");
+    const selected = await backend.latestSessionInDirectory(cwd);
+    if (!current() || this.#openCodeBackend !== backend || this.#opencodeConnection !== connection || !backend.isReady() || connection.client !== client)
+      throw new Error("OpenCode 共享服务已断开或更换，请重试");
+    if (!selected) throw new Error("所选工作区没有可恢复的 OpenCode 会话，请选择 App 创建会话时使用的目录");
+    return { ...selected, service };
+  }
+
+  async #ensureSharedAgent(kind: "opencode" | "openclaw" | "hermes", current: () => boolean, localOnly = false): Promise<void> {
+    if (!current() || this.#disabledSources.has(kind)) throw new AgentLaunchRevoked();
+    try {
+      if (kind === "hermes") { await this.#ensureHermes(current, localOnly); return; }
+      if (kind === OPENCODE_KIND) {
+        const connection = this.#opencodeConnection, backend = this.#openCodeBackend;
+        if (!connection || !backend) throw new Error("请先在 Host 中启用 OpenCode 接入");
+        await connection.ensure(() => current() && this.#opencodeConnection === connection, () => backend.isReady());
+        return;
+      }
+      await this.#ensureOpenClaw(current, localOnly);
+    } catch (error) {
+      if (error instanceof AgentLaunchRevoked) throw error;
+      throw new ActivationError("agent_unsupported", describeError(error));
+    }
+  }
+
+  async #ensureOpenClaw(current: () => boolean, localOnly: boolean): Promise<void> {
+    const backend = this.#openClaw, launch = this.#openClawStart, launcher = this.#options.openClawLauncher;
+    if (!backend || !launch) throw new OpenClawSetupError(this.#openClawSetupIssue ?? "configuration_missing");
+    if (localOnly && !launch.local) throw new OpenClawSetupError("attach_only");
+    if (backend.isReady()) return;
+    const admitted = () => current() && this.#openClaw === backend && !this.#disabledSources.has(OPENCLAW_KIND);
+    try {
+      await launch.startup.run(admitted, () => { if (this.#openClaw === backend) this.#broadcastDeviceReady(OPENCLAW_KIND); }, async guard => {
+        const attachment = { ready: () => backend.isReady(), issue: () => backend.issue, retry: () => backend.retryLocal(guard.check) };
+        if (launch.local && launcher) await launcher.start(backend.url, guard, attachment);
+        else {
+          const outcome = await waitForOpenClawAttachment(guard, attachment);
+          if (outcome !== "ready") throw new OpenClawSetupError(outcome);
+        }
+        if (!backend.isReady()) throw new OpenClawSetupError(backend.issue ?? "connect_unconfirmed");
+      });
+    } catch (error) {
+      if (!admitted()) throw new AgentLaunchRevoked();
+      if (error instanceof OpenClawSetupError) throw error;
+      // Never forward CLI, SDK, or filesystem exception text to the phone.
+      const issue = backend.issue;
+      if (error instanceof LocalAgentStartTimeout && launch.local && launcher && (!issue || issue === "local_port_closed"))
+        throw new OpenClawSetupError("local_start_unconfirmed");
+      throw new OpenClawSetupError(issue ?? "connect_unconfirmed");
+    }
+  }
+
+  async #ensureKimiReady(kind: KimiKind, current: () => boolean, sessionId?: string): Promise<void> {
+    if (!current()) throw new AgentLaunchRevoked();
+    const runtime = this.#kimi[kind];
+    if (!runtime || this.#disabledSources.has(kind)) throw new ActivationError("agent_unsupported", "请先在 Host 中启用对应的 Kimi Code 接入");
+    if (runtime.isReady()) return;
+    if (sessionId !== undefined) await runtime.assertResumeSource(sessionId);
+    try { await runtime.ensureReady(() => current() && this.#kimi[kind] === runtime); }
+    catch (error) { throw new ActivationError("agent_unsupported", describeError(error)); }
+  }
+
   get relayState(): HostRelayState {
     return this.#relay?.state ?? "closed";
   }
+
+  get opencodeServiceStatus(): OpenCodeServiceStatus { return this.#opencodeConnection?.status ?? { state: "closed" }; }
 
   /** 本机 loopback 端点。未启用或未启动时为 `undefined`。 */
   get loopback(): HostLoopbackServer | undefined {
@@ -1230,11 +1766,13 @@ export class HostService {
 
   /** 当前已接入 Host 的本机 runtime（Pi 进程）。 */
   get localRuntimes(): readonly RuntimeMetadata[] {
-    return this.#loopback?.runtimes ?? [];
+    return this.#disabledSources.has("pi") ? [] : this.#loopback?.runtimes ?? [];
   }
 
   async assertProviderSwitchReady(kind: AgentKind): Promise<void> {
     try {
+      // LAUNCH-QUEUE-01: a running launch still reads this group's provider; refuse instead of waiting behind it.
+      if (this.#providerGate.busy(providerGroup(kind))) throw new ProviderError("有会话正在启动，请等启动完成后再切换供应商");
       if (kind === "codex") {
         this.#options.codexRuntime?.assertProviderSwitchReady();
         for (const backend of this.#backends) {
@@ -1250,24 +1788,31 @@ export class HostService {
   }
 
   async reloadProviderConfiguration(kind: AgentKind, env: NodeJS.ProcessEnv, live = false): Promise<void> {
-    if (kind === "codex") await this.#options.codexRuntime?.reloadProviderConfiguration();
-    if (kind === "dsh") await this.#dsh.dsh.runtime?.reloadProviderConfiguration(env, live);
+    if (kind === "codex" && !this.#disabledSources.has("codex")) await this.#options.codexRuntime?.reloadProviderConfiguration(this.#sourceCurrent("codex"));
+    if (kind === "dsh" && !this.#disabledSources.has("dsh")) await this.#dsh.dsh.runtime?.reloadProviderConfiguration(env, live);
     this.#invalidateCatalog();
   }
 
   changeProvider<T>(kind: AgentKind, operation: () => Promise<T>, mode: "switch" | "save" = "switch"): Promise<T> {
-    const operationId = this.#beginSharedOperation("provider.change", kind);
-    const result = this.#sessionMutation.then(async () => {
+    const current = this.#providerCurrent(kind);
+    const requireCurrent = () => { if (!current()) throw new ProviderError("此 Agent 未启用"); };
+    // PROVIDER-NATIVE-01: these kinds are managed on the computer only; older Apps never receive them as provider groups.
+    const publicKind = isNativeProviderKind(kind) ? null : kind;
+    const operationId = this.#beginSharedOperation("provider.change", publicKind);
+    // Changes stay ordered among themselves; the gate only holds back new launches of this provider group.
+    const result = this.#providerMutation.then(() => this.#providerGate.exclusive(providerGroup(kind), async () => {
       this.#providerChanging = kind;
       this.#settleSharedOperation(operationId, "running");
       void this.refreshProviderFacts();
       try {
+        requireCurrent();
         const desktopReady = this.#backends.some(backend => backend.kind === "codexDesktop" && backend.isReady());
         // DSH saves defer readiness to ProviderManager: only an actual activation
         // needs idle; editing the active provider is validated by live reload.
         if (!(kind === "dsh" && mode === "save") && !(kind === "codex" && this.#options.providers?.proxyTakeoverActive && !desktopReady)) {
           await this.assertProviderSwitchReady(kind);
         }
+        requireCurrent();
         const value = await operation();
         this.#settleSharedOperation(operationId, "succeeded");
         return value;
@@ -1277,7 +1822,7 @@ export class HostService {
         // 不含配置内容或凭据——诊断记录永远不装秘密（ADR-0032 模块 23）。
         this.recordDiagnostic({
           scope: "host",
-          agentKind: kind,
+          agentKind: publicKind,
           sessionId: null,
           category: "provider",
           severity: "error",
@@ -1287,12 +1832,13 @@ export class HostService {
         throw error;
       }
       finally { this.#providerChanging = undefined; void this.refreshProviderFacts(); }
-    });
-    this.#sessionMutation = result.then(() => {}, () => {});
+    }));
+    this.#providerMutation = result.then(() => {}, () => {});
     return result;
   }
 
   announceProviderChange(kind: AgentKind, exceptDeviceId?: string): void {
+    if (isNativeProviderKind(kind)) return;
     for (const id of this.#links.keys()) if (id !== exceptDeviceId) {
       this.#sendJsonToDevice(id, { type: "provider.changed", protocolVersion: PROTOCOL_VERSION, kind }, "ctl");
     }
@@ -1305,6 +1851,10 @@ export class HostService {
    * 「这台电脑不知道这个会话」。
    */
   async #handleAgentStateRequest(deviceId: string, request: Extract<DeviceE2ePayload, { type: "agent.state.request" }>): Promise<void> {
+    const compact = request.stateFormat === "compact-v1" || request.stateFormat === "compact-v2";
+    // Cancel the fallback replay timer synchronously before any async work so slow
+    // cold connections never emit redundant legacy bootstrap events mid-handshake.
+    if (compact) this.#cancelBootstrapReplay(deviceId);
     const authenticatedLink = this.#links.get(deviceId);
     const view = this.#agentView(deviceId), epoch = this.#deviceViewEpochs.get(deviceId);
     this.refreshHostFacts();
@@ -1338,11 +1888,14 @@ export class HostService {
         if (threadId !== undefined) backend.announce(threadId);
       }
       for (const kind of DSH_KINDS) if (this.#dsh[kind].runtime?.ownsRuntime(runtimeId)) this.#dsh[kind].runtime!.announce();
-      if (this.#options.kimiCodeRuntime?.ownsRuntime(runtimeId)) this.#options.kimiCodeRuntime.announce();
+      for (const runtime of Object.values(this.#kimi)) if (runtime?.ownsRuntime(runtimeId)) runtime.announce();
       if (this.#claudeBackend.ownsRuntime(runtimeId)) this.#claudeBackend.announce(runtimeId);
+      if (this.#openClaw?.ownsRuntime(runtimeId)) this.#openClaw.announce(runtimeId);
+      if (this.#agy?.ownsRuntime(runtimeId)) this.#agy.announce(runtimeId);
+      if (this.#hermes?.backend?.ownsRuntime(runtimeId)) this.#hermes.backend.announce(runtimeId);
+      if (this.#openCodeBackend?.ownsRuntime(runtimeId)) this.#openCodeBackend.announce(runtimeId);
     }
     if (request.runtimeId && request.domains?.includes("records")) this.#agentFacts.refreshRecords(request.runtimeId);
-    const compact = request.stateFormat === "compact-v1" || request.stateFormat === "compact-v2";
     const registry = compact ? this.#compactState.ensure(scope) : this.#agentStateRegistry;
     const subscriptions = compact ? this.#compactStateSubscriptions : this.#agentStateSubscriptions;
     if (request.subscribe !== undefined) (compact ? this.#agentStateSubscriptions : this.#compactStateSubscriptions).register(deviceId, scope, { ...request, subscribe: false });
@@ -1358,7 +1911,7 @@ export class HostService {
       scope,
       identity,
       stateFormat: request.stateFormat,
-      ...(compact ? { catalogBaseline: (epoch: string, revision: number) => this.#compactState.catalogBaseline(epoch, revision, view) } : {}),
+      ...(compact && !this.#unifiedCodex(deviceId) ? { catalogBaseline: (epoch: string, revision: number) => this.#compactState.catalogBaseline(epoch, revision, view) } : {}),
       projectValue: (domain, value) => this.#projectHostDomain(deviceId, scope, domain, value),
       ...(request.domains === undefined ? {} : { domains: request.domains }),
       ...(known === undefined ? {} : { known }),
@@ -1367,7 +1920,49 @@ export class HostService {
     }
   }
 
-  #agentView(deviceId: string): AgentView { return deviceAgentView(this.#deviceFeatures.get(deviceId)); }
+  #agentView(deviceId: string): AgentView { return deviceAgentView(this.#deviceFeatures.get(deviceId), this.#disabledSources); }
+
+  #allowsDeviceRuntime(deviceId: string, runtimeId: string): boolean {
+    const view = this.#agentView(deviceId);
+    const scope = this.#agentFacts.scopeOf(runtimeId);
+    return (scope?.kind !== "agent" || allowsAgent(view, scope.key.agentKind)) && allowsRuntime(view, runtimeId);
+  }
+
+  /** Capture the source generation before starting an async operation. A later
+   * re-enable must not resume an operation from the previous generation. */
+  #sourceCurrent(kind: AgentKind): () => boolean {
+    const policy = this.#options.agentEnablement;
+    const lease = policy?.lease(kind);
+    return () => !this.#providerFactsClosing && !this.#serviceClosed && (policy === undefined || lease?.isCurrent() === true);
+  }
+
+  #providerCurrent(kind: AgentKind): () => boolean {
+    const current = this.#sourceCurrent(kind);
+    const desktopKind = kind === "codex" ? "codexDesktop" : kind === "dsh" ? "dshDesktop" : kind === KIMI_KIND ? KIMI_DESKTOP_KIND : undefined;
+    if (!desktopKind) return current;
+    const desktop = this.#sourceCurrent(desktopKind);
+    return () => current() || desktop();
+  }
+
+  #allowsDeviceRequest(deviceId: string, message: object): boolean {
+    const view = this.#agentView(deviceId);
+    const request = message as DeviceE2ePayload;
+    const unified = this.#unifiedCodex(deviceId);
+    if (request.type === "session.catalog.query" && unified && request.query.agentKind === "codex") return true;
+    if (request.type === "session.archive" && isCodexHistoryId(request.sessionId)) return unified && request.agentKind === "codex";
+    if (request.type === "session.activate") {
+      if (request.target.type === "resume" && isCodexHistoryId(request.target.sessionId)) return unified && request.target.agentKind === "codex";
+      if (request.codexLaunchMode !== undefined) {
+        // A new Codex activation can carry the launch mode as a separate dimension,
+        // but its legacy route kind must still select the same backend. Resumes of
+        // canonical catalog IDs use the branch above and may choose either mode.
+        return unified && request.target.type === "new" && isCodexKind(request.target.agentKind)
+          && request.codexLaunchMode === codexMode(request.target.agentKind) && allowsAgentRequest(view, message);
+      }
+    }
+    const { runtimeId } = message as { runtimeId?: unknown };
+    return (typeof runtimeId !== "string" || this.#allowsDeviceRuntime(deviceId, runtimeId)) && allowsAgentRequest(view, message);
+  }
 
   #resetAgentView(deviceId: string): void {
     this.#deviceViewEpochs.set(deviceId, randomUUID());
@@ -1379,15 +1974,62 @@ export class HostService {
     this.#toolContentService.releaseDevice(deviceId); this.#toolInventory.closeOwner(deviceId);
   }
 
-  #projectCatalog(view: AgentView, value: unknown): unknown {
-    return value && typeof value === "object" ? this.#hostStateFacts.hiddenCatalog(value as Record<string, unknown>, hiddenKinds(view)) : value;
+  #unifiedCodex(deviceId: string): boolean { return this.#deviceFeatures.get(deviceId)?.has(CODEX_UNIFIED_HISTORY) === true; }
+
+  #codexRuntimeIdentity(value: unknown): unknown {
+    if (value === null || typeof value !== "object") return value;
+    const row = value as Partial<RuntimeMetadata>;
+    if (!row.runtimeId || !row.sessionId) return value;
+    const backend = this.#codexRuntimes().find(runtime => runtime.ownsRuntime(row.runtimeId!));
+    if (!backend) return value;
+    const threadId = backend.catalogIdentityFor({ runtimeId: row.runtimeId, sessionId: row.sessionId });
+    if (threadId === undefined) return value;
+    return { ...value, codexCatalogId: this.#codexHistory.id(backend.historyStore, threadId) };
+  }
+
+  #codexMessageIdentity(message: object): object {
+    const envelope = message as RelayToDeviceMessage;
+    if (envelope.type === "runtime.online") return { ...envelope, runtime: this.#codexRuntimeIdentity(envelope.runtime) };
+    if (envelope.type === "device.ready") return { ...envelope, runtimes: envelope.runtimes.map(runtime => this.#codexRuntimeIdentity(runtime)) };
+    if (envelope.type === "runtime.event" && envelope.event.type === "runtime.metadata") return {
+      ...envelope, event: { ...envelope.event, metadata: this.#codexRuntimeIdentity(envelope.event.metadata) },
+    };
+    return message;
+  }
+
+  #codexRuntimes(store?: string): CodexRuntime[] {
+    return this.#backends.filter((backend): backend is CodexRuntime => backend instanceof CodexRuntime && backend.isReady()
+      && !this.#disabledSources.has(backend.kind) && (store === undefined || backend.historyStore === store));
+  }
+
+  #publishCodexArchive(backend: CodexRuntime, threadId: string, archived: boolean, requester?: { deviceId: string; requestId: string }): void {
+    for (const deviceId of this.#links.keys()) {
+      const unified = this.#unifiedCodex(deviceId);
+      const message = { type: "session.archive.changed" as const, agentKind: unified ? "codex" as const : backend.kind,
+        sessionId: unified ? this.#codexHistory.id(backend.historyStore, threadId) : backend.legacySessionIdFor(threadId), archived,
+        ...(requester?.deviceId === deviceId ? { requestId: requester.requestId } : {}) };
+      this.#sendToDevice(deviceId, message);
+    }
+  }
+
+  #projectCatalog(view: AgentView, value: unknown, unified = false): unknown {
+    return value && typeof value === "object" ? this.#hostStateFacts.hiddenCatalog(value as Record<string, unknown>, hiddenKinds(view), unified) : value;
   }
 
   #projectHostDomain(deviceId: string, scope: StateScope, domain: string, value: unknown): unknown {
+    if (scope.kind === "agent" && domain === "capabilities" && value && typeof value === "object") {
+      const entries = Object.entries(value);
+      const visible = entries.filter(([name]) => this.#allowsCloseCapability(deviceId, name));
+      if (entries.length !== visible.length) return Object.fromEntries(visible);
+    }
+    if (scope.kind === "agent" && domain === "identity") {
+      const identity = !this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ? omitRuntimeSendNow(value) : value;
+      return this.#unifiedCodex(deviceId) ? this.#codexRuntimeIdentity(identity) : identity;
+    }
     const view = this.#agentView(deviceId);
+    if (scope.kind === "host" && domain === "catalog") return this.#projectCatalog(view, value, this.#unifiedCodex(deviceId));
     if (!view) return value;
     if (scope.kind === "host") {
-      if (domain === "catalog") return this.#projectCatalog(view, value);
       if (domain === "workspaces") return this.#workspaceViews.get(view) ?? { workspaces: [], truncated: true };
       if (domain === "diagnostics") {
         const stats = this.#diagnostics.stats(row => allowsAgentIdentity(view, row));
@@ -1402,8 +2044,25 @@ export class HostService {
   }
 
   #visibleTo(deviceId: string, message: object): object | undefined {
-    const visible = projectAgentMessage(this.#agentView(deviceId), message);
-    return visible === undefined ? undefined : applyDeviceViewEpoch(visible, this.#deviceViewEpochs.get(deviceId));
+    const runtimeId = (message as { runtimeId?: string }).runtimeId;
+    if (runtimeId && !this.#allowsDeviceRuntime(deviceId, runtimeId)) return undefined;
+    const view = this.#agentView(deviceId);
+    const category = message as { type?: string; kind?: AgentKind };
+    const unified = this.#unifiedCodex(deviceId);
+    const canonicalArchive = unified && category.type === "session.archive.changed" && isCodexHistoryId((message as { sessionId?: string }).sessionId);
+    const unifiedList = unified && category.type === "session.list.result";
+    const sharedCodexProvider = category.type?.startsWith("provider.") && category.kind === "codex" && allowsAgent(view, "codexDesktop");
+    const visible = sharedCodexProvider || canonicalArchive || unifiedList ? message : projectAgentMessage(view, message);
+    if (visible === undefined) return undefined;
+    // Policy visibility never changes the set of parsers negotiated by this device.
+    const ready = message as { type?: string; deviceFeatures?: string[] };
+    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE)) && ready.type === "device.ready" ? {
+      ...visible,
+      ...(ready.deviceFeatures ? { deviceFeatures: ready.deviceFeatures } : {}),
+      ...(this.#disabledSources.has("dshDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("dshDesktop")!) ? { dshDesktop: null } : {}),
+    } : visible;
+    return applyDeviceViewEpoch(this.#unifiedCodex(deviceId) ? this.#codexMessageIdentity(projected) : projected,
+      this.#deviceViewEpochs.get(deviceId));
   }
 
   #rejectAgentFeature(deviceId: string, message: { requestId?: unknown; commandId?: unknown }): void {
@@ -1436,16 +2095,38 @@ export class HostService {
 
   async #handleProviderRequest(deviceId: string, request: ProviderRequest): Promise<void> {
     const send = (message: object): void => this.#sendJsonToDevice(deviceId, message, "ctl");
+    const current = request.kind === "agy"
+      ? () => !this.#providerFactsClosing && !this.#serviceClosed && this.#options.createAgyRuntime !== undefined &&
+        this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_AGY) === true
+      : this.#providerCurrent(request.kind);
+    const requireCurrent = () => { if (!current()) throw new ProviderError("此 Agent 未启用"); };
     try {
+      requireCurrent();
+      if (request.kind === "agy") {
+        if (request.type === "provider.list") {
+          const authenticated = this.#options.agyCredentialConfigured?.() === true;
+          const providers: ProviderSummary[] = [{ id: "antigravity", kind: "agy", name: "Antigravity", enabled: authenticated,
+            mode: "exclusive", globalDefault: true, official: true,
+            subscriptionSupported: false }];
+          send(providerResult(request, providers));
+          return;
+        }
+        if (request.type !== "provider.subscription" || request.id !== "antigravity") throw new ProviderError("Antigravity 供应商请求无效");
+        // AGY-18: a client with cached support still needs a correlated, local rejection.
+        // Native Google sign-in is for ACP only; never use its credentials to query quota.
+        throw new ProviderError("Antigravity 不支持查询订阅配额");
+      }
       const manager = this.#options.providers;
       if (!manager) throw new ProviderError("此 Host 尚未启用供应商管理，请升级并重启 Host");
       if (request.type === "provider.subscription") {
         const quota = await manager.querySubscription(request.kind, request.id!);
+        requireCurrent();
         send({ type: "provider.subscription.result", protocolVersion: PROTOCOL_VERSION, requestId: request.requestId, kind: request.kind, id: request.id, quota });
         return;
       }
       const providers = request.type === "provider.list" ? await manager.list(request.kind)
         : await this.changeProvider(request.kind, () => manager.switch(request.kind, request.id!, request.enabled));
+      requireCurrent();
       send(providerResult(request, providers, request.kind === "codex" && manager.proxyTakeoverActive));
       if (request.type === "provider.switch") this.announceProviderChange(request.kind, deviceId);
       // 这次真的读了清单：把完整摘要写进模型。会话列表那条路径不再写这个领域，所以不会互相覆盖。
@@ -1467,6 +2148,7 @@ export class HostService {
   #runtimesSnapshot(): RuntimeMetadata[] {
     const runtimes = [...this.localRuntimes];
     for (const backend of this.#backends) {
+      if (this.#disabledSources.has(backend.kind)) continue;
       runtimes.push(...(backend.directoryEntries?.() ?? []));
     }
     return runtimes;
@@ -1479,19 +2161,24 @@ export class HostService {
    * `#launchableAgentsSnapshot` 公告，手机不把它们误画成已连接。
    */
   #agentsSnapshot(): AgentKind[] {
-    return this.#backends.filter((backend) => backend.isReady()).map((backend) => backend.kind);
+    return this.#backends.filter((backend) => !this.#disabledSources.has(backend.kind) && backend.isReady()).map((backend) => backend.kind);
   }
 
   #launchableAgentsSnapshot(): AgentKind[] {
     // Claude Code runs only in its official TUI: launchable where the Host can open a terminal.
     const agents = this.#agentsSnapshot().filter(kind => kind !== "claude" || this.#claudeLaunchable);
-    if (this.#options.codexDesktopLaunchable === true && !agents.includes("codexDesktop")) agents.push("codexDesktop");
-    if (this.#options.dshLaunchable === true && !agents.includes("dsh")) agents.push("dsh");
+    if (this.#managedCodexLaunchable.has("codex") && !agents.includes("codex")) agents.push("codex");
+    if ((this.#managedPolicy ? this.#managedCodexLaunchable.has("codexDesktop") : this.#options.codexDesktopLaunchable === true) && !agents.includes("codexDesktop")) agents.push("codexDesktop");
+    if ((this.#managedPolicy ? this.#managedDshLaunchable.has("dsh") : this.#options.dshLaunchable === true) && !agents.includes("dsh")) agents.push("dsh");
+    for (const kind of KIMI_KINDS) if (this.#kimi[kind]?.canLaunch() && !agents.includes(kind)) agents.push(kind);
+    if (this.#opencodeConnection?.launchable && !agents.includes(OPENCODE_KIND)) agents.push(OPENCODE_KIND);
+    if (this.#openClawStart?.local && (this.#openClawStart.installed || this.#openClawStart.startup.starting && this.#options.openClawLauncher) && !agents.includes(OPENCLAW_KIND)) agents.push(OPENCLAW_KIND);
     // A Desktop whose version cannot be attached is not offered as launchable (DSH-DESKTOP-01).
-    const desktop = this.#options.dshDesktopStatus?.()?.state;
-    if (this.#options.dshDesktopLaunchable === true && !agents.includes("dshDesktop")
+    if (this.#hermes?.installed && !agents.includes("hermes")) agents.push("hermes");
+    const desktop = this.#dshDesktopSnapshot()?.state;
+    if ((this.#managedPolicy ? this.#managedDshLaunchable.has("dshDesktop") : this.#options.dshDesktopLaunchable === true) && !agents.includes("dshDesktop")
       && desktop !== "unsupported" && desktop !== "notInstalled" && desktop !== "incompatible") agents.push("dshDesktop");
-    return agents;
+    return agents.filter(kind => !this.#disabledSources.has(kind));
   }
 
   /** Recover existing native work without creating a Session, starting a Web service or opening Desktop. */
@@ -1509,6 +2196,8 @@ export class HostService {
 
   #scheduleDshRecovery(kind: DshKind = "dsh"): void {
     const slot = this.#dsh[kind];
+    const lease = this.#managedPolicy ? this.#managedAgents.lease(kind) : undefined;
+    if (this.#managedPolicy && !lease) return;
     if (!(kind === "dsh" ? this.#options.recoverDshRuntime : this.#options.recoverDshDesktopRuntime) || this.#providerFactsClosing || this.#serviceClosed) return;
     void this.recoverDshRuntime(kind).then(() => { slot.recoveryError = undefined; }, error => {
       const message = describeError(error);
@@ -1517,14 +2206,16 @@ export class HostService {
         this.#options.log?.(`${kind === "dsh" ? "DeepSeek" : "DeepSeek Desktop"} 自动接入暂时失败，将重试：${message}`);
       }
     }).finally(() => {
-      if (this.#providerFactsClosing || this.#serviceClosed) return;
+      if (this.#providerFactsClosing || this.#serviceClosed || lease?.isCurrent() === false) return;
       slot.recoveryTimer = setTimeout(() => { slot.recoveryTimer = undefined; this.#scheduleDshRecovery(kind); }, 2_000);
       slot.recoveryTimer.unref();
     });
   }
 
   async #ensureDshRuntime(existingOnly = false, kind: DshKind = "dsh"): Promise<DshRuntime | undefined> {
-    if (this.#providerFactsClosing || this.#serviceClosed) return undefined;
+    const lease = this.#managedPolicy ? this.#managedAgents.lease(kind) : undefined;
+    const currentPolicy = () => !this.#providerFactsClosing && !this.#serviceClosed && (!this.#managedPolicy || lease?.isCurrent() === true);
+    if (!currentPolicy()) return undefined;
     const slot = this.#dsh[kind];
     const current = this.#backends.find(backend => backend.kind === kind && backend.isReady());
     if (current !== undefined) return current as DshRuntime;
@@ -1534,7 +2225,7 @@ export class HostService {
         // A failed read-only probe is not a failed App operation. Retry through the
         // explicit launch path, but never repeat a launch or native Session operation.
         const runtime = await slot.starting.catch(() => undefined);
-        return runtime ?? this.#ensureDshRuntime(false, kind);
+        return currentPolicy() ? runtime ?? this.#ensureDshRuntime(false, kind) : undefined;
       }
       return slot.starting;
     }
@@ -1545,9 +2236,9 @@ export class HostService {
     const pending = (async () => {
       const runtime = await connect();
       if (runtime !== undefined) {
-        if (this.#providerFactsClosing || this.#serviceClosed) { await runtime.stop(); return undefined; }
-        await this.attachDshRuntime(runtime);
-        if (this.#providerFactsClosing || this.#serviceClosed) {
+        if (!currentPolicy()) { await runtime.stop(); return undefined; }
+        await this.attachDshRuntime(runtime, currentPolicy);
+        if (!currentPolicy()) {
           this.detachDshRuntime(runtime);
           await runtime.stop();
           return undefined;
@@ -1561,7 +2252,7 @@ export class HostService {
   }
 
   #dshDesktopSnapshot(): DshDesktopAttach | null {
-    return this.#options.dshDesktopStatus?.() ?? null;
+    return this.#disabledSources.has("dshDesktop") ? null : this.#options.dshDesktopStatus?.() ?? null;
   }
 
   /** Desktop attach tier changed: devices that understand it see the new tier and launchability. */
@@ -1570,13 +2261,14 @@ export class HostService {
   }
 
   #codexDesktopSnapshot(): CodexDesktopAttach | null {
-    return this.#options.codexDesktopStatus?.() ?? null;
+    return this.#disabledSources.has("codexDesktop") ? null : this.#options.codexDesktopStatus?.() ?? null;
   }
 
   /** Re-send the authoritative capability list after a desktop GUI state change. */
-  #broadcastDeviceReady(): void {
+  #broadcastDeviceReady(kind?: AgentKind): void {
     this.refreshHostFacts();
     for (const deviceId of this.#links.keys()) {
+      if (kind !== undefined && !allowsAgent(this.#agentView(deviceId), kind)) continue;
       this.#sendToDevice(deviceId, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
     }
   }
@@ -1588,6 +2280,7 @@ export class HostService {
    * `device.ready` 当整体快照覆盖——分开发就会互相抹掉。
    */
   #deviceReadyPayload(deviceId: string): Omit<Extract<RelayToDeviceMessage, { type: "device.ready" }>, "type"> {
+    const features = this.#deviceFeatures.get(deviceId);
     return {
       protocolVersion: PROTOCOL_VERSION,
       deviceId,
@@ -1598,16 +2291,47 @@ export class HostService {
       launchableAgents: this.#launchableAgentsSnapshot(),
       codexDesktop: this.#codexDesktopSnapshot(),
       dshDesktop: this.#dshDesktopSnapshot(),
-      hostFeatures: [HOST_FEATURE_DEVICE_FEATURES, DEVICE_FEATURE_MESSAGE_RENDER, ...(this.#options.kimiCodeRuntime ? [DEVICE_FEATURE_KIMI_CODE] : [])],
+      hostFeatures: [
+        HOST_FEATURE_DEVICE_FEATURES,
+        ...(this.#managedPolicy || this.#codexRuntimes().length || this.#options.ensureCodexRuntime || this.#options.ensureCodexDesktop ? [CODEX_UNIFIED_HISTORY] : []),
+        ...(this.#managedPolicy ? [AGENT_ENABLEMENT_FEATURE, AGENT_ENABLEMENT_REVIEW_FEATURE] : []),
+        ...(this.#options.extensionManager ? [AGENT_EXTENSIONS_FEATURE] : []),
+        HOST_FEATURE_IMPORT_TARGET,
+        HOST_FEATURE_WEB_PREVIEW,
+        HOST_FEATURE_NATIVE_FILE_PREVIEW,
+        HOST_FEATURE_RESOURCES,
+        ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
+        DEVICE_FEATURE_EXPLICIT_TUI,
+        DEVICE_FEATURE_MESSAGE_RENDER,
+        DEVICE_FEATURE_OPENCLAW,
+        DEVICE_FEATURE_HERMES,
+        DEVICE_FEATURE_OPENCODE,
+        ...(this.#options.createAgyRuntime ? [DEVICE_FEATURE_AGY] : []),
+        DEVICE_FEATURE_COMPACT_BOOTSTRAP,
+        DEVICE_FEATURE_CLAUDE_SEND_NOW,
+        RUNTIME_CLOSE_FEATURE,
+        RUNTIME_VIEW_CLOSE_FEATURE,
+        ...(this.#kimi[KIMI_KIND] || this.#options.createKimiCodeRuntime ? [DEVICE_FEATURE_KIMI_CODE] : []),
+        ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
+        ...(this.#options.providers ? [VOICE_CLEANUP_FEATURE] : []),
+      ],
       sessionConfiguration: 1,
+        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE)) ? { deviceFeatures: [...features] } : {}),
     };
+  }
+
+  #cancelBootstrapReplay(deviceId: string): void {
+    const old = this.#bootstrapReplayTimers.get(deviceId);
+    if (old === undefined) return;
+    clearTimeout(old);
+    this.#bootstrapReplayTimers.delete(deviceId);
   }
 
   /** Give compact clients time to request their scoped model after device.ready;
    * strict old clients still receive the full menu after the bounded grace period. */
   #scheduleBootstrapReplay(deviceId: string, kind: PathKind): void {
-    const old = this.#bootstrapReplayTimers.get(deviceId);
-    if (old !== undefined) clearTimeout(old);
+    this.#cancelBootstrapReplay(deviceId);
+    if (this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_COMPACT_BOOTSTRAP)) return;
     const timer = setTimeout(() => {
       if (this.#bootstrapReplayTimers.get(deviceId) !== timer) return;
       this.#bootstrapReplayTimers.delete(deviceId);
@@ -1617,12 +2341,16 @@ export class HostService {
         for (const threadId of backend.activeThreadIds()) backend.announce(threadId);
       for (const kind of DSH_KINDS) this.#dsh[kind].runtime?.announce();
       this.#claudeBackend.announce();
+      this.#openClaw?.announce();
+      this.#agy?.announce();
+      this.#hermes?.backend?.announce();
+      this.#openCodeBackend?.announce();
       for (const { runtimeId, event } of this.#loopback?.runtimeCapabilities() ?? []) {
         if (this.#compactStateSubscriptions.owns(deviceId, runtimeId, "capabilities")) continue;
         this.#sendToDeviceOn(deviceId, kind, { type: "runtime.event", protocolVersion: PROTOCOL_VERSION, runtimeId,
           sequence: this.#nextEventSequence(runtimeId, channelForDeviceMessage({ type: "runtime.event", event })), event });
       }
-    }, Math.max(0, Math.min(1_000, this.#options.bootstrapReplayDelayMs ?? 250)));
+    }, Math.max(0, Math.min(1_000, this.#options.bootstrapReplayDelayMs ?? 1_000)));
     this.#bootstrapReplayTimers.set(deviceId, timer);
   }
 
@@ -1636,22 +2364,16 @@ export class HostService {
     return this.#links.get(deviceId)?.active;
   }
 
-  get relayTransportKind(): RelayTransportKind | undefined { return this.#relay?.transportKind; }
-  get relayTransportMode(): RelayTransportMode { return this.#relay?.transportMode ?? this.#options.relayTransport ?? "auto"; }
-
-  async setRelayTransportMode(mode: RelayTransportMode): Promise<void> {
-    if (this.#relay === undefined) throw new Error("Host Relay has not started");
-    await this.#relay.setTransportMode(mode);
-  }
-
   async start(): Promise<void> {
-    this.#claudeModsSweep = setInterval(() => { this.#claudeModsBridge.expireStale(); }, 5_000);
-    this.#claudeModsSweep.unref();
-    void this.#claudeBackend.launchable().then(launchable => {
-      if (launchable === this.#claudeLaunchable || this.#serviceClosed) return;
-      this.#claudeLaunchable = launchable;
-      this.#broadcastDeviceReady();
-    });
+    if (this.#options.agentEnablement) {
+      this.#setManagedPolicy(await this.#options.agentEnablement.read());
+      this.#unsubscribeEnablement = this.#options.agentEnablement.subscribe(snapshot => this.#applyManagedPolicy(snapshot));
+    }
+    if (this.#options.extensionManager) {
+      this.#unsubscribeExtensions = this.#options.extensionManager.subscribe(snapshot => this.#broadcastExtensionsSnapshot(snapshot));
+    }
+    void this.#hermes?.discover().catch(() => undefined);
+    if (!this.#managedPolicy) void this.#startClaudeBridge();
     this.#modelLifecycle = "starting";
     this.refreshHostFacts();
     // Host 在 Relay 眼里就是一个普通 runtime，直接复用 v1 的身份空间。
@@ -1663,8 +2385,6 @@ export class HostService {
     };
     const relay = new HostRelayClient({
       relayUrl: this.#options.relayUrl,
-      ...(this.#options.relayTransport === undefined ? {} : { transportMode: this.#options.relayTransport }),
-      ...(this.#options.relaySocketOptions === undefined ? {} : { socketOptions: this.#options.relaySocketOptions }),
       credential: this.#options.credential,
       runtime,
       onFrame: (envelope) => {
@@ -1734,10 +2454,11 @@ export class HostService {
         hostId: this.#identity.hostId,
         ...(this.#options.log === undefined ? {} : { log: this.#options.log }),
         ...(this.#options.codexLaunch === undefined ? {} : { onCodexLaunch: this.#options.codexLaunch }),
-        onClaudeHook: (input, signal) => this.#claudeBridge.accept(input, signal),
-        onClaudeModsHello: input => this.#claudeModsBridge.hello(input),
-        onClaudeModsPoll: input => this.#claudeModsBridge.pollRequest(input),
-        onClaudeModsEvent: (input, signal) => this.#claudeModsBridge.receiveRequestWithBoundaries(input, signal),
+        admitRuntime: () => !this.#disabledSources.has("pi") && !this.#providerFactsClosing,
+        onClaudeHook: async (input, signal) => this.#disabledSources.has("claude") || this.#providerFactsClosing ? {} : this.#claudeBridge.accept(input, signal),
+        onClaudeModsHello: input => this.#disabledSources.has("claude") || this.#providerFactsClosing ? { ok: false, error: "bridge_offline" } : this.#claudeModsBridge.hello(input),
+        onClaudeModsPoll: input => this.#disabledSources.has("claude") || this.#providerFactsClosing ? { ok: false, error: "bridge_offline" } : this.#claudeModsBridge.pollRequest(input),
+        onClaudeModsEvent: (input, signal) => this.#disabledSources.has("claude") || this.#providerFactsClosing ? "offline" : this.#claudeModsBridge.receiveRequestWithBoundaries(input, signal),
         onFileChangeBoundary: (input, signal) => this.#acceptFileChangeBoundary(input, signal),
         onRuntimeOnline: (metadata) => {
           const displaced = this.#agentFacts.displacedRuntime(metadata.runtimeId, metadata);
@@ -1762,34 +2483,598 @@ export class HostService {
         onRuntimeFrame: (_runtimeId, frame) => {
           // artifact 分片是裸字节。以前它被当成 `data` 载荷发出去，手机按 UTF-8 解读再拿去
           // 解析 JSON，于是「下载」等于「界面报一句收到无效的中继服务器消息」。
-          this.#broadcastBinary(frame);
+          this.#broadcastBinary(frame, _runtimeId);
         },
       });
       this.#loopback = loopback;
       await loopback.start();
     }
 
-    if (this.#options.codexRuntime !== undefined) {
+    if (this.#options.codexRuntime !== undefined && !this.#disabledSources.has("codex")) {
       // Codex 后端就绪（app-server 子进程由调用方管理生命周期）。启动时还没有活跃
       // thread，不广播 runtime.online——目录里不该有一条 cwd=homedir 的「空壳 Codex」；
       // 会话激活后 onMetadataChange 会补上。
       this.#options.codexRuntime.markStarted();
       this.#options.log?.(`Codex 后端已就绪（runtimeId=${this.#options.codexRuntime.runtimeId}）`);
     }
-    if (this.#options.codexDesktopRuntime !== undefined) {
+    if (this.#options.codexDesktopRuntime !== undefined && !this.#disabledSources.has("codexDesktop")) {
       this.#options.codexDesktopRuntime.markStarted();
       this.#options.log?.(`Codex 桌面后端已就绪（runtimeId=${this.#options.codexDesktopRuntime.runtimeId}）`);
     }
 
     await relay.start();
     this.#modelLifecycle = "running";
-    this.#options.kimiCodeRuntime?.start();
+    for (const runtime of Object.values(this.#kimi)) runtime?.start();
+    if (this.#managedPolicy) void this.#managedAgents.reconcile(this.#managedPolicy, true);
+    else {
+      void this.#startOpenClaw();
+      this.#openCodeBackend?.start();
+      void this.#opencodeConnection?.start();
+    }
     // HOST-PREP-05: DeepSeek session discovery (a Web handshake or a Desktop attach) no longer holds the
     // Relay: phones connect first and DeepSeek sessions follow. Recovery for a kind starts only after its
     // prestarted backend settled, so it cannot open a second connection beside one still starting.
-    for (const kind of DSH_KINDS) void this.#startDshBackend(kind).finally(() => this.#scheduleDshRecovery(kind));
+    if (!this.#managedPolicy) for (const kind of DSH_KINDS) void this.#startDshBackend(kind).finally(() => this.#scheduleDshRecovery(kind));
     this.refreshHostFacts();
     void this.refreshProviderFacts();
+  }
+
+  async #startClaudeBridge(current = (): boolean => true): Promise<void> {
+    this.#claudeModsSweep ??= setInterval(() => { this.#claudeModsBridge.expireStale(); }, 5_000);
+    this.#claudeModsSweep.unref();
+    const launchable = await this.#claudeBackend.launchable();
+    if (!current() || this.#providerFactsClosing || launchable === this.#claudeLaunchable) return;
+    this.#claudeLaunchable = launchable;
+    this.#broadcastDeviceReady();
+  }
+
+  #stopClaudeBridge(): void {
+    if (this.#claudeModsSweep !== undefined) clearInterval(this.#claudeModsSweep);
+    this.#claudeModsSweep = undefined;
+    this.#claudeModsBridge.close();
+    this.#claudeBridge.close();
+  }
+
+  async #startManagedCodex(kind: "codex" | "codexDesktop", lease: AgentLifecycleLease): Promise<void> {
+    const launchable = await this.#options.prepareManagedCodex?.(kind, lease);
+    if (!lease.isCurrent()) return;
+    if (launchable) this.#managedCodexLaunchable.add(kind);
+    this.#broadcastDeviceReady();
+  }
+
+  async #stopManagedCodex(kind: "codex" | "codexDesktop"): Promise<void> {
+    this.#managedCodexLaunchable.delete(kind);
+    const runtime = this.#backends.find(item => item.kind === kind);
+    if (runtime instanceof CodexRuntime) {
+      for (const entry of runtime.directoryEntries()) {
+        this.#notifications.end(entry.runtimeId);
+        this.#markRuntimeOffline(entry.runtimeId, "agent_disabled");
+      }
+      if (kind === "codex") this.detachCodexRuntime(runtime);
+      else this.detachCodexDesktopRuntime(runtime);
+    }
+    await this.#options.releaseManagedCodex?.(kind);
+  }
+
+  async #ensureManagedCodex(kind: "codex" | "codexDesktop"): Promise<CodexRuntime | undefined> {
+    const lease = this.#managedPolicy ? this.#managedAgents.lease(kind) : undefined;
+    if (this.#managedPolicy && !lease) return undefined;
+    const runtime = await (kind === "codex" ? this.#options.ensureCodexRuntime?.() : this.#options.ensureCodexDesktop?.());
+    if (lease?.isCurrent() === false || this.#providerFactsClosing) return undefined;
+    if (runtime && !this.#backends.includes(runtime)) {
+      if (kind === "codex") this.attachCodexRuntime(runtime);
+      else this.attachCodexDesktopRuntime(runtime);
+    }
+    return runtime;
+  }
+
+  async #startManagedDsh(kind: DshKind, lease: AgentLifecycleLease): Promise<void> {
+    const launchable = await this.#options.prepareManagedDsh?.(kind, lease);
+    if (!lease.isCurrent()) return;
+    if (launchable) this.#managedDshLaunchable.add(kind);
+    await this.#startDshBackend(kind);
+    if (!lease.isCurrent()) return;
+    this.#scheduleDshRecovery(kind);
+    this.#broadcastDeviceReady();
+  }
+
+  async #stopManagedDsh(kind: DshKind): Promise<void> {
+    this.#managedDshLaunchable.delete(kind);
+    const slot = this.#dsh[kind];
+    clearTimeout(slot.recoveryTimer); slot.recoveryTimer = undefined;
+    this.#options.releaseManagedDsh?.(kind);
+    // Relinquish the slot now. The old connect closure still self-disposes on its revoked lease.
+    slot.starting = undefined;
+    const runtime = slot.runtime;
+    if (!runtime) return;
+    for (const entry of runtime.directoryEntries()) {
+      this.#notifications.end(entry.runtimeId);
+      this.#markRuntimeOffline(entry.runtimeId, "agent_disabled");
+    }
+    this.detachDshRuntime(runtime);
+    await runtime.stop();
+  }
+
+  readonly #agentReviewKey = randomBytes(32);
+
+  readonly #desktopPresenceInFlight = new Set<AgentBackend>();
+  #desktopHermesAttaching = false;
+  #desktopPresenceCheckedAt = -Infinity;
+  readonly #desktopPresence = new Map<AgentBackend, { rows: NativeRunningSession[]; expiresAt: number }>();
+
+  /** Driven by the desktop only. A read never activates a mobile session or starts a Gateway. */
+  refreshRunningAgentSessions(): void {
+    if (this.#providerFactsClosing || this.#serviceClosed ||
+        performance.now() - this.#desktopPresenceCheckedAt < 10_000) return;
+    this.#desktopPresenceCheckedAt = performance.now();
+    const current = (backend: AgentBackend) => !this.#providerFactsClosing && !this.#serviceClosed &&
+      this.#backends.includes(backend) && !this.#disabledSources.has(backend.kind) && backend.isReady();
+    const refresh = async (backend: AgentBackend) => {
+      if (!backend.readRunningSessions || !current(backend) || this.#desktopPresenceInFlight.has(backend)) return;
+      this.#desktopPresenceInFlight.add(backend);
+      try {
+        const rows = await backend.readRunningSessions();
+        if (current(backend)) this.#desktopPresence.set(backend, { rows, expiresAt: performance.now() + 20_000 });
+      } catch { /* Unsupported or temporarily unavailable: only show bounded, confirmed observations. */ }
+      finally { this.#desktopPresenceInFlight.delete(backend); }
+    };
+    for (const backend of this.#desktopPresence.keys()) if (!current(backend)) this.#desktopPresence.delete(backend);
+    const hermes = this.#hermes;
+    for (const backend of this.#backends) void refresh(backend);
+    if (hermes?.installed && !hermes.backend?.isReady() && !this.#disabledSources.has("hermes") && !this.#desktopHermesAttaching) {
+      this.#desktopHermesAttaching = true;
+      void hermes.attachExisting().then(refresh, () => {}).finally(() => { this.#desktopHermesAttaching = false; });
+    }
+  }
+
+  runningAgentSessions(): Record<string, { sessions: string[]; total: number }> {
+    const rows = new Map<AgentKind, Map<string, string>>();
+    const attached = new Map<AgentKind, Set<string>>();
+    const backends = this.#backends.filter(backend => !this.#disabledSources.has(backend.kind) && backend.isReady());
+    const sources = backends.map(backend => [backend.kind,
+      backend.kind === "pi" ? this.localRuntimes : backend.directoryEntries?.() ?? []] as const);
+    for (const [kind, entries] of sources) {
+      const identities = attached.get(kind) ?? new Set<string>();
+      const runtimes = rows.get(kind) ?? new Map<string, string>();
+      for (const entry of entries) {
+        const id = entry.sessionId ?? entry.runtimeId;
+        identities.add(id);
+        if (entry.status !== "idle") runtimes.set(id, entry.sessionName?.trim() || entry.name.trim());
+      }
+      attached.set(kind, identities);
+      rows.set(kind, runtimes);
+    }
+    for (const backend of backends) {
+      const observed = this.#desktopPresence.get(backend);
+      if (!observed || observed.expiresAt <= performance.now()) continue;
+      const runtimes = rows.get(backend.kind)!;
+      for (const entry of observed.rows) {
+        // The attached source has the current execution state, even when it says idle.
+        if (!attached.get(backend.kind)?.has(entry.sessionId)) runtimes.set(entry.sessionId, entry.name?.trim() ?? "");
+      }
+    }
+    return Object.fromEntries([...rows].filter(([, entries]) => entries.size).map(([kind, entries]) => [kind, {
+      sessions: [...entries.values()].slice(0, 24).map(name => (name || "未命名会话").slice(0, 256)),
+      total: entries.size,
+    }]));
+  }
+
+  readResources(forceFresh = false): Promise<HostResourceSnapshot> {
+    return this.#resources.readSnapshot(forceFresh);
+  }
+
+  executeResourceAction(requestId: string, action: HostResourceAction): Promise<HostResourcesActionResultMessage> {
+    return this.#resources.executeAction(requestId, action);
+  }
+
+  #resourceRuntimes(): readonly ResourceRuntimeSource[] {
+    const claudeProcesses = this.#claudeModsBridge.processIdentities();
+    const backends = this.#backends.filter(backend => !this.#disabledSources.has(backend.kind) && backend.isReady());
+    const result: ResourceRuntimeSource[] = [];
+    const seen = new Set<string>();
+
+    for (const backend of backends) {
+      const entries = backend.kind === "pi" ? this.localRuntimes : backend.directoryEntries?.() ?? [];
+      for (const entry of entries) {
+        if (seen.has(entry.runtimeId)) continue;
+        seen.add(entry.runtimeId);
+        const claudeProc = backend.kind === "claude" ? claudeProcesses.get(entry.runtimeId) : undefined;
+        const canCloseSession = !sharedViewBackend(backend.kind) && (
+          backend.kind === "pi"
+          || (backend.kind === "claude" && claudeProc !== undefined)
+          || backend.kind === AGY_KIND
+          || backend.kind === "codex"
+          || backend.kind === "dsh"
+          || backend.kind === KIMI_KIND
+        );
+        result.push({
+          runtimeId: entry.runtimeId,
+          sessionId: entry.sessionId ?? null,
+          agentKind: backend.kind,
+          title: (entry.sessionName?.trim() || entry.name.trim() || backend.kind).slice(0, 256),
+          cwd: entry.cwd,
+          status: entry.status === "running" || entry.status === "waiting_local_interaction" ? "running" : "idle",
+          ...(claudeProc ? { pid: claudeProc.pid, ownedProcess: true } : {}),
+          canCloseSession,
+        });
+      }
+    }
+    return result;
+  }
+
+  async #resourceSharedServices(): Promise<readonly ResourceSharedServiceSource[]> {
+    const extra = this.#options.sharedResourceServices ? await this.#options.sharedResourceServices() : [];
+    const services: ResourceSharedServiceSource[] = [...extra];
+    if (this.#opencodeConnection && !services.some(item => item.id === "service:opencode")) {
+      const status = this.#opencodeConnection.status;
+      if (status.state === "ready" || this.#opencodeConnection.starting) {
+        services.push({
+          id: "service:opencode",
+          agentKind: "opencode",
+          label: "OpenCode 服务",
+          pid: null,
+          status: this.#opencodeConnection.starting ? "starting" : "running",
+          ownedProcess: false,
+          canTerminate: false,
+          canRestart: false,
+        });
+      }
+    }
+    return services;
+  }
+
+  async #closeSessionFromResources(target: { runtimeId: string; sessionId: string | null; agentKind: AgentKind }): Promise<boolean> {
+    if (target.agentKind === "claude") {
+      const generation = this.#claudeModsBridge.generationOf(target.runtimeId);
+      if (!generation) return false;
+      await this.#claudeModsBridge.quit(target.runtimeId, { closeGeneration: generation, confirmed: true });
+      return true;
+    }
+    if (target.agentKind === "pi") {
+      return this.#loopback?.sendCommand(target.runtimeId, randomUUID(), { type: "slash.execute", name: "quit", args: "" }) ?? false;
+    }
+    if (sharedViewBackend(target.agentKind)) return false;
+    const backend = this.#backends.find(candidate => candidate.kind === target.agentKind && candidate.isReady() && candidate.ownsRuntime(target.runtimeId));
+    if (!backend) return false;
+    if (target.agentKind === AGY_KIND && target.sessionId) {
+      return backend.dispatchCommand(target.runtimeId, randomUUID(), {
+        type: "session.close",
+        sessionId: target.sessionId,
+        confirmed: true,
+      }) === "handled";
+    }
+    return backend.dispatchCommand(target.runtimeId, randomUUID(), { type: "slash.execute", name: "quit", args: "" }) === "handled";
+  }
+
+  verifyAgentDisable(kind: AgentKind, revision: number, token?: string, audience = "desktop"): void {
+    const review = this.reviewAgentDisable(kind, revision, audience);
+    if (review && review.token !== token) throw new AgentDisableConfirmationRequired(review);
+  }
+
+  reviewAgentDisable(kind: AgentKind, revision: number, audience: string): AgentDisableReview | undefined {
+    const backends = this.#backends.filter(item => item.kind === kind);
+    const runtimes = kind === "pi" ? this.localRuntimes : backends.flatMap(item => item.directoryEntries?.() ?? []);
+    const byRuntime = new Map(runtimes.map(runtime => [runtime.runtimeId, runtime]));
+    const commands = new Map<string, string[]>();
+    for (const owner of this.#commandOwners.values()) {
+      if (!owner.terminal && (byRuntime.has(owner.runtimeId) || backends.some(item => item.ownsRuntime(owner.runtimeId)))) {
+        const bucket = commands.get(owner.runtimeId) ?? [];
+        bucket.push(JSON.stringify([owner.commandId, owner.at])); commands.set(owner.runtimeId, bucket);
+      }
+    }
+    const affected = [...new Set([...runtimes.filter(runtime => runtime.status !== "idle").map(runtime => runtime.runtimeId), ...commands.keys()])].sort();
+    if (!affected.length) return;
+    const label = (runtime?: RuntimeMetadata): string => (runtime?.sessionName?.trim() || runtime?.name.trim() || "未命名会话").slice(0, 256);
+    const fingerprint = affected.map(id => {
+      const runtime = byRuntime.get(id);
+      const key = this.#agentFacts.scopeOf(id);
+      const execution = key ? this.#agentStateRegistry.read<AgentExecutionState>(key, "execution")?.value : undefined;
+      return [id, runtime?.sessionId, runtime?.status, label(runtime), execution?.turn?.turnId, execution?.waitingFor, commands.get(id)?.sort()];
+    });
+    const token = createHmac("sha256", this.#agentReviewKey).update(JSON.stringify([audience, kind, revision, fingerprint])).digest("hex");
+    return { kind, revision, token, sessions: affected.slice(0, 24).map(id => label(byRuntime.get(id))), total: affected.length };
+  }
+
+  #setManagedPolicy(snapshot: AgentEnablementSnapshot): void {
+    this.#managedPolicy = snapshot;
+    this.#disabledSources = new Set(snapshot.agents.filter(row => !row.enabled).map(row => row.kind));
+    if (!this.#options.createAgyRuntime) this.#disabledSources.add(AGY_KIND);
+  }
+
+  #applyManagedPolicy(snapshot: AgentEnablementSnapshot): void {
+    if (this.#providerFactsClosing || this.#serviceClosed) return;
+    const next = snapshot;
+    if (this.#managedPolicy && next.revision <= this.#managedPolicy.revision) return;
+    const changed = next.agents.filter(row => row.enabled !== this.#managedPolicy?.agents.find(old => old.kind === row.kind)?.enabled);
+    this.#setManagedPolicy(next);
+    if (this.#modelLifecycle === "running") void this.#managedAgents.reconcile(next, true);
+    if (changed.length > 0) {
+      for (const deviceId of this.#links.keys()) {
+        const features = this.#deviceFeatures.get(deviceId);
+        if (changed.some(({ kind }) => { const feature = negotiatedAgentFeature(kind); return !feature || features?.has(feature); })) this.#resetAgentView(deviceId);
+      }
+      this.#invalidateCatalog();
+      this.#broadcastDeviceReady();
+      void this.refreshProviderFacts();
+    }
+    for (const [id, features] of this.#deviceFeatures) {
+      if (features.has(AGENT_ENABLEMENT_FEATURE)) this.#sendToDevice(id, { type: "agent.enablement.snapshot", snapshot: this.#enablementForDevice(id, next) });
+    }
+  }
+
+  #enablementForDevice(deviceId: string, snapshot: AgentEnablementSnapshot) {
+    const features = this.#deviceFeatures.get(deviceId);
+    return { ...snapshot, agents: snapshot.agents.filter(row => {
+      const feature = negotiatedAgentFeature(row.kind);
+      return (row.kind !== AGY_KIND || this.#options.createAgyRuntime !== undefined) && (feature === undefined || features?.has(feature) === true);
+    }) };
+  }
+
+  async #handleAgentEnablement(deviceId: string, message: Extract<DeviceE2ePayload, { type: "agent.enablement.read" | "agent.enablement.write" }>): Promise<void> {
+    const controller = this.#options.agentEnablement;
+    const link = this.#links.get(deviceId);
+    const features = this.#deviceFeatures.get(deviceId);
+    const active = (): boolean => !this.#providerFactsClosing && !this.#serviceClosed && !!link?.active && link === this.#links.get(deviceId) && features === this.#deviceFeatures.get(deviceId);
+    const { requestId } = message;
+    if (!controller || !this.#managedPolicy || !features?.has(AGENT_ENABLEMENT_FEATURE) || !active()) {
+      this.#rejectAgentFeature(deviceId, { requestId }); return;
+    }
+    const scoped = features.has(AGENT_ENABLEMENT_REVIEW_FEATURE);
+    try {
+      if (message.type === "agent.enablement.read") {
+        const snapshot = await controller.read();
+        if (active()) this.#sendToDevice(deviceId, { type: "agent.enablement.snapshot", requestId, snapshot: this.#enablementForDevice(deviceId, snapshot) });
+        return;
+      }
+      const { kind, enabled, expectedRevision, confirmDisable, review } = message;
+      if (!this.#managedPolicy.agents.some(row => row.kind === kind)) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
+      if (kind === AGY_KIND && !this.#options.createAgyRuntime) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
+      const kindFeature = kind === AGY_KIND ? DEVICE_FEATURE_AGY : kind === KIMI_KIND ? DEVICE_FEATURE_KIMI_CODE : kind === KIMI_DESKTOP_KIND ? DEVICE_FEATURE_KIMI_CODE_DESKTOP : undefined;
+      if (kindFeature !== undefined && !features.has(kindFeature)) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
+      if (review !== undefined && !scoped) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
+      const permitted = () => active() && (kind !== AGY_KIND || !enabled || this.#options.agyCredentialConfigured?.() !== false);
+      if (!permitted()) {
+        this.#sendToDevice(deviceId, { type: "protocol.error", requestId, code: "agent_enablement_unavailable",
+          message: "请先在 Host 本机配置 Antigravity CLI" });
+        return;
+      }
+      const result = await controller.set({ kind, enabled, expectedRevision, ...(confirmDisable ? { confirmDisable } : {}), ...(review ? { review } : {}) },
+        permitted, (source, revision, token) => this.verifyAgentDisable(source, revision, token, `paired:${deviceId}`), scoped);
+      const snapshot = result.snapshot;
+      if (active()) this.#sendToDevice(deviceId, { type: "agent.enablement.result", requestId, status: result.status, snapshot: this.#enablementForDevice(deviceId, snapshot) });
+    } catch (error) {
+      if (active() && scoped && error instanceof AgentDisableConfirmationRequired) {
+        this.#sendToDevice(deviceId, { type: "agent.enablement.review", requestId, review: error.review });
+        return;
+      }
+      if (active()) this.#sendToDevice(deviceId, { type: "protocol.error", requestId,
+        code: error instanceof AgentDisableConfirmationRequired ? "agent_disable_confirmation_required" : "agent_enablement_unavailable",
+        message: error instanceof AgentDisableConfirmationRequired ? "请确认停用正在工作的 Agent" : "无法读取或保存 Agent 设置" });
+    }
+  }
+
+  #extensionsForDevice(deviceId: string, snapshot: AgentExtensionsSnapshot): AgentExtensionsSnapshot {
+    const features = this.#deviceFeatures.get(deviceId);
+    const targets = snapshot.targets.flatMap(info => {
+      const agentKinds = info.agentKinds.filter(kind => {
+        const feature = negotiatedAgentFeature(kind);
+        return (kind !== AGY_KIND || this.#options.createAgyRuntime !== undefined)
+          && (feature === undefined || features?.has(feature) === true);
+      });
+      return agentKinds.length > 0 ? [{ ...info, agentKinds }] : [];
+    });
+    const visibleTargets = new Set(targets.map(info => info.target));
+    return {
+      ...snapshot,
+      targets,
+      skills: snapshot.skills.map(skill => ({
+        ...skill,
+        targets: skill.targets.filter(binding => visibleTargets.has(binding.target)),
+      })),
+      mcpServers: snapshot.mcpServers.map(server => ({
+        ...server,
+        targets: server.targets.filter(binding => visibleTargets.has(binding.target)),
+      })),
+      unmanaged: snapshot.unmanaged.filter(item => visibleTargets.has(item.target)),
+    };
+  }
+
+  #broadcastExtensionsSnapshot(snapshot: AgentExtensionsSnapshot): void {
+    if (this.#providerFactsClosing || this.#serviceClosed) return;
+    for (const [id, features] of this.#deviceFeatures) {
+      if (features.has(AGENT_EXTENSIONS_FEATURE)) {
+        this.#sendToDevice(id, { type: "agent.extensions.snapshot", snapshot: this.#extensionsForDevice(id, snapshot) });
+      }
+    }
+  }
+
+  #allowsExtensionTarget(deviceId: string, target: string): boolean {
+    const features = this.#deviceFeatures.get(deviceId);
+    if (!features) return false;
+    if (target === "agy") return this.#options.createAgyRuntime !== undefined && features.has(DEVICE_FEATURE_AGY);
+    if (target === "opencode") return features.has(DEVICE_FEATURE_OPENCODE);
+    if (target === "hermes") return features.has(DEVICE_FEATURE_HERMES);
+    if (target === "kimiCode") return features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP);
+    if (target === "openclaw") return features.has(DEVICE_FEATURE_OPENCLAW);
+    return true;
+  }
+
+  async #handleAgentExtensions(
+    deviceId: string,
+    message: Extract<DeviceE2ePayload, {
+      type: "agent.extensions.read" | "agent.extensions.skill.toggle" | "agent.extensions.mcp.toggle" | "agent.extensions.resync";
+    }>,
+  ): Promise<void> {
+    const manager = this.#options.extensionManager;
+    const link = this.#links.get(deviceId);
+    const features = this.#deviceFeatures.get(deviceId);
+    const active = (): boolean => !this.#providerFactsClosing && !this.#serviceClosed
+      && !!link?.active && link === this.#links.get(deviceId) && features === this.#deviceFeatures.get(deviceId);
+    const { requestId } = message;
+    if (!manager || !features?.has(AGENT_EXTENSIONS_FEATURE) || !active()) {
+      this.#rejectAgentFeature(deviceId, { requestId });
+      return;
+    }
+    try {
+      if (message.type === "agent.extensions.read") {
+        const snapshot = await manager.read();
+        if (active()) {
+          this.#sendToDevice(deviceId, {
+            type: "agent.extensions.snapshot",
+            requestId,
+            snapshot: this.#extensionsForDevice(deviceId, snapshot),
+          });
+        }
+        return;
+      }
+      if (message.type === "agent.extensions.skill.toggle") {
+        if (!this.#allowsExtensionTarget(deviceId, message.target)) {
+          this.#rejectAgentFeature(deviceId, { requestId });
+          return;
+        }
+        const result = await manager.toggleSkill({
+          skillId: message.skillId,
+          target: message.target,
+          enabled: message.enabled,
+          expectedRevision: message.expectedRevision,
+        });
+        if (active()) {
+          this.#sendToDevice(deviceId, {
+            type: "agent.extensions.result",
+            requestId,
+            status: result.status,
+            ...(result.message ? { message: result.message } : {}),
+            snapshot: this.#extensionsForDevice(deviceId, result.snapshot),
+          });
+        }
+        return;
+      }
+      if (message.type === "agent.extensions.mcp.toggle") {
+        if (!this.#allowsExtensionTarget(deviceId, message.target)) {
+          this.#rejectAgentFeature(deviceId, { requestId });
+          return;
+        }
+        const result = await manager.toggleMcp({
+          serverId: message.serverId,
+          target: message.target,
+          enabled: message.enabled,
+          expectedRevision: message.expectedRevision,
+        });
+        if (active()) {
+          this.#sendToDevice(deviceId, {
+            type: "agent.extensions.result",
+            requestId,
+            status: result.status,
+            ...(result.message ? { message: result.message } : {}),
+            snapshot: this.#extensionsForDevice(deviceId, result.snapshot),
+          });
+        }
+        return;
+      }
+      if (message.target !== undefined && !this.#allowsExtensionTarget(deviceId, message.target)) {
+        this.#rejectAgentFeature(deviceId, { requestId });
+        return;
+      }
+      const result = await manager.resync({
+        expectedRevision: message.expectedRevision,
+        target: message.target,
+      });
+      if (active()) {
+        this.#sendToDevice(deviceId, {
+          type: "agent.extensions.result",
+          requestId,
+          status: result.status,
+          ...(result.message ? { message: result.message } : {}),
+          snapshot: this.#extensionsForDevice(deviceId, result.snapshot),
+        });
+      }
+    } catch (error) {
+      if (active()) {
+        this.#sendToDevice(deviceId, {
+          type: "protocol.error",
+          requestId,
+          code: error instanceof ExtensionError ? error.code : "extension_operation_failed",
+          message: error instanceof ExtensionError ? error.message : "无法读取或保存扩展设置",
+        });
+      }
+    }
+  }
+
+  // Desktop-only settings and diagnostics. Do not add credentials, grants, or config to mobile/Relay state.
+  get openClawConnectionState() { return this.#openClaw?.connectionState; }
+  get openClawSettingsConnection() { return this.#openClaw?.settingsConnection; }
+
+  async #stopManagedOpenClaw(): Promise<void> {
+    const backend = this.#openClaw;
+    const startup = this.#openClawStart?.startup;
+    startup?.cancel();
+    this.#openClawStart = undefined;
+    this.#openClawSetupIssue = undefined;
+    if (!backend) return;
+    this.#openClaw = undefined;
+    this.#backends = this.#backends.filter(item => item !== backend);
+    for (const runtime of backend.directoryEntries()) {
+      this.#notifications.end(runtime.runtimeId);
+      this.#markRuntimeOffline(runtime.runtimeId, "agent_disabled");
+    }
+    try { await Promise.all([backend.stop(), startup?.close()]); }
+    finally { this.#invalidateCatalog(); this.#broadcastDeviceReady(); }
+  }
+
+  async #startOpenClaw(current = (): boolean => true): Promise<void> {
+    if (this.#options.openClaw === false || this.#openClaw || this.#providerFactsClosing) return;
+    const active = () => current() && !this.#providerFactsClosing;
+    const report = (issue?: "configuration_invalid" | "host_state_unavailable" | "connect_unconfirmed") => {
+      if (!active() || issue === this.#openClawSetupIssue) return;
+      this.#openClawSetupIssue = issue;
+      if (issue) this.#options.log?.(openClawAdvice[issue]);
+      this.refreshHostFacts();
+    };
+    let config: OpenClawConfig | undefined;
+    try {
+      config = this.#options.openClaw ?? await loadOpenClawConfig(this.#stateDir);
+      if (config) config = { ...config, url: openClawUrl(config.url) };
+    } catch { report("configuration_invalid"); return; }
+    if (!active()) return;
+    if (!config) { report(undefined); return; }
+    try {
+      const backend = await OpenClawBackend.create(config, this.#stateDir, this.hostId, {
+        ready: () => {
+          this.#desktopPresence.delete(backend);
+          if (active() && this.#openClaw === backend) { this.#invalidateCatalog(); this.#broadcastDeviceReady(OPENCLAW_KIND); }
+        },
+        diagnostic: () => { if (active() && this.#openClaw === backend) this.refreshHostFacts(); },
+        catalog: () => { if (active()) this.#invalidateCatalog(); },
+        online: runtime => {
+          if (!current()) return;
+          this.#agentFacts.observe(runtime.runtimeId, { type: "runtime.metadata", metadata: runtime });
+          this.#notifications.attach(runtime.runtimeId, runtime.sessionId);
+          this.#broadcastDeviceMessage({ type: "runtime.online", runtime });
+        },
+        offline: (runtimeId, reason) => {
+          if (!current()) return;
+          this.#notifications.end(runtimeId); this.#markRuntimeOffline(runtimeId, reason);
+          this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
+        },
+        event: (runtimeId, event) => { if (current()) this.#publishRuntimeEvent(runtimeId, event); },
+        ...(this.#options.log ? { log: this.#options.log } : {}),
+      });
+      if (!active()) { await backend.stop(); return; }
+      const launch = { startup: new LocalAgentStart(), local: localOpenClawPort(config.url) !== undefined, installed: undefined as boolean | undefined };
+      this.#openClaw = backend;
+      this.#openClawSetupIssue = undefined;
+      this.#openClawStart = launch;
+      this.#backends.push(backend);
+      backend.start();
+      const launcher = this.#options.openClawLauncher;
+      if (launcher && launch.local) {
+        void launcher.available(config.url).then(installed => {
+          if (!active() || this.#openClawStart !== launch) return;
+          launch.installed = installed;
+          this.#broadcastDeviceReady(OPENCLAW_KIND);
+        }).catch(() => undefined);
+      }
+    } catch { report(this.#openClaw ? "connect_unconfirmed" : "host_state_unavailable"); }
   }
 
   async #startDshBackend(kind: DshKind): Promise<void> {
@@ -1809,10 +3094,19 @@ export class HostService {
     // Close publication gates before the first await: pending provider reads can
     // settle while file-change captures and comparisons are being drained.
     this.#providerFactsClosing = true;
+    const stoppedOpenCode = !this.#managedPolicy ? this.#stopOpenCode() : undefined;
     clearTimeout(this.#catalogRefreshTimer); this.#catalogRefreshTimer = undefined;
     this.#providerFactsGeneration++;
     this.#modelLifecycle = "stopping";
-    await this.#options.kimiCodeRuntime?.stop();
+    this.#unsubscribeEnablement?.();
+    this.#unsubscribeEnablement = undefined;
+    this.#unsubscribeExtensions?.();
+    this.#unsubscribeExtensions = undefined;
+    if (this.#managedPolicy) await this.#managedAgents.reconcile(this.#managedPolicy, false);
+    else await this.#stopManagedOpenClaw();
+    await stoppedOpenCode;
+    if (!this.#managedPolicy) await Promise.all(Object.values(this.#kimi).map(runtime => runtime?.stop()));
+    if (!this.#managedPolicy) await this.#hermes?.close().catch(() => undefined);
     await this.#liveActivities.close();
     for (const kind of DSH_KINDS) { clearTimeout(this.#dsh[kind].recoveryTimer); this.#dsh[kind].recoveryTimer = undefined; }
     this.#commandOwners.close();
@@ -1829,10 +3123,7 @@ export class HostService {
     this.#toolIngestion.clear(); this.#toolInventory.dispose();
     this.#piToolContents.close();
     this.#notifications.close();
-    if (this.#claudeModsSweep !== undefined) clearInterval(this.#claudeModsSweep);
-    this.#claudeModsSweep = undefined;
-    this.#claudeModsBridge.close();
-    this.#claudeBridge.close();
+    if (!this.#managedPolicy) this.#stopClaudeBridge();
     await this.#desktopLedgerWrite;
     this.#sessionSync.close();
     this.#agentStateSubscriptions.close();
@@ -1935,6 +3226,7 @@ export class HostService {
     this.#fileChanges.releaseDevice(deviceId); this.#changeSubscribers.delete(deviceId);
     this.#downloads.releaseDevice(deviceId);
     this.#uploads.releaseDevice(deviceId, "artifact_transport_disconnected");
+    this.#uploads.forgetImportAttachments(deviceId);
     this.#sessionSync.clearDevice(deviceId);
     this.#notifications.releaseDevice(deviceId);
     this.#deviceViewFacts.forget(deviceId);
@@ -2057,9 +3349,25 @@ export class HostService {
     }
     if (message.type === "device.features") {
       const before = this.#agentView(deviceId);
-      this.#deviceFeatures.set(deviceId, new Set(message.features.filter(feature => feature !== DEVICE_FEATURE_KIMI_CODE || this.#options.kimiCodeRuntime !== undefined)));
+      const previous = this.#deviceFeatures.get(deviceId);
+      const hadRender = previous?.has(DEVICE_FEATURE_MESSAGE_RENDER) ?? false;
+      const closeChanged = [RUNTIME_CLOSE_FEATURE, RUNTIME_VIEW_CLOSE_FEATURE].some(feature =>
+        !!previous?.has(feature) !== message.features.includes(feature));
+      const codexViewChanged = this.#unifiedCodex(deviceId) !== message.features.includes(CODEX_UNIFIED_HISTORY);
+      const extensionsChanged = !!this.#options.extensionManager && !!previous?.has(AGENT_EXTENSIONS_FEATURE) !== message.features.includes(AGENT_EXTENSIONS_FEATURE);
+      const managementChanged = !!this.#managedPolicy && (!!previous?.has(AGENT_ENABLEMENT_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_FEATURE) ||
+        !!previous?.has(AGENT_ENABLEMENT_REVIEW_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_REVIEW_FEATURE) ||
+        !!previous?.has(DEVICE_FEATURE_OPENCLAW) !== message.features.includes(DEVICE_FEATURE_OPENCLAW) ||
+        !!previous?.has(DEVICE_FEATURE_AGY) !== message.features.includes(DEVICE_FEATURE_AGY));
+      this.#deviceFeatures.set(deviceId, new Set(message.features.filter(feature =>
+        (feature !== DEVICE_FEATURE_AGY || this.#options.createAgyRuntime !== undefined) &&
+        (feature !== DEVICE_FEATURE_KIMI_CODE || this.#kimi[KIMI_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined) &&
+        (feature !== DEVICE_FEATURE_KIMI_CODE_DESKTOP || this.#kimi[KIMI_DESKTOP_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined && this.#options.kimiCodeDesktopSupported === true))));
+      const hadClaudeSendNow = previous?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ?? false;
+      if (message.features.includes(DEVICE_FEATURE_COMPACT_BOOTSTRAP)) this.#cancelBootstrapReplay(deviceId);
       const after = this.#agentView(deviceId);
-      if (before === after) return;
+      if (before === after && !managementChanged && !extensionsChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
+      if (codexViewChanged) this.#invalidateCatalog();
       this.#resetAgentView(deviceId);
       this.#sendToDevice(deviceId, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
       for (const runtime of this.#runtimesSnapshot()) {
@@ -2068,10 +3376,30 @@ export class HostService {
         }
       }
       if (allowsAgent(after, DSH_DESKTOP_KIND)) this.#dsh.dshDesktop.runtime?.announce();
-      if (allowsAgent(after, KIMI_KIND)) this.#options.kimiCodeRuntime?.announce();
+      for (const kind of KIMI_KINDS) if (allowsAgent(after, kind)) this.#kimi[kind]?.announce();
+      if (allowsAgent(after, OPENCLAW_KIND)) this.#openClaw?.announce();
+      if (allowsAgent(after, AGY_KIND)) this.#agy?.announce();
+      if (allowsAgent(after, "hermes")) this.#hermes?.backend?.announce();
+      if (allowsAgent(after, OPENCODE_KIND)) this.#openCodeBackend?.announce();
       return;
     }
-    if (!allowsAgentRequest(this.#agentView(deviceId), message)) { this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown }); return; }
+    if (message.type === "agent.enablement.read" || message.type === "agent.enablement.write") {
+      void this.#handleAgentEnablement(deviceId, message);
+      return;
+    }
+    if (
+      message.type === "agent.extensions.read" ||
+      message.type === "agent.extensions.skill.toggle" ||
+      message.type === "agent.extensions.mcp.toggle" ||
+      message.type === "agent.extensions.resync"
+    ) {
+      void this.#handleAgentExtensions(deviceId, message);
+      return;
+    }
+    if (!((message.type === "provider.list" || message.type === "provider.switch" || message.type === "provider.subscription")
+      ? message.kind === "agy" ? !this.#providerFactsClosing && !this.#serviceClosed && this.#options.createAgyRuntime !== undefined &&
+        this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_AGY) === true
+        : this.#providerCurrent(message.kind)() : this.#allowsDeviceRequest(deviceId, message))) { this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown }); return; }
     if (message.type === "device.version.report") {
       const device = findActiveDeviceRecord(this.#store, deviceId);
       if (device !== undefined && (device.appVersion !== message.version || device.appVersionCode !== message.versionCode)) {
@@ -2084,10 +3412,12 @@ export class HostService {
     if (message.type === "session.configuration.read" || message.type === "session.configuration.save"
       || message.type === "session.launch" || message.type === "session.launch.read") {
       if (message.type === "session.launch" || message.type === "session.launch.read") {
+        // LAUNCH-QUEUE-01: a read or duplicate waits for the same launch identity
+        // (it must not report absence or recover while the create runs), never for other launches.
         const epoch = this.#deviceViewEpochs.get(deviceId);
-        this.#sessionMutation = this.#sessionMutation.then(() => {
-          if (epoch === this.#deviceViewEpochs.get(deviceId)) return this.#handleSessionConfiguration(deviceId, message);
-        });
+        void this.#sessionLanes.run([launchLane(deviceId, message.launchId)], async () => {
+          if (!this.#providerFactsClosing && epoch === this.#deviceViewEpochs.get(deviceId)) await this.#handleSessionConfiguration(deviceId, message);
+        }).catch(error => this.#options.onDeviceError?.(deviceId, error));
       } else void this.#handleSessionConfiguration(deviceId, message);
       return;
     }
@@ -2099,15 +3429,21 @@ export class HostService {
     if (message.type === "session.catalog.query") {
       if (!this.#catalogQueryDevices.has(deviceId)) return;
       const link = this.#links.get(deviceId), epoch = this.#deviceViewEpochs.get(deviceId);
-      void (message.cursor ? Promise.resolve() : this.#catalogWithCache()).then(() => {
+      void (message.cursor ? Promise.resolve() : (async () => {
+        if (message.query.agentKind === "hermes") await this.#hermes?.attachExisting().catch(() => undefined);
+        await this.#catalogWithCache();
+      })()).then(() => {
         if (this.#serviceClosed || this.#links.get(deviceId) !== link || !link?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
-        const response = { ...this.#hostStateFacts.catalogQuery(message, hiddenKinds(this.#agentView(deviceId))), protocolVersion: PROTOCOL_VERSION };
+        const response = { ...this.#hostStateFacts.catalogQuery(message, hiddenKinds(this.#agentView(deviceId)), this.#unifiedCodex(deviceId)), protocolVersion: PROTOCOL_VERSION };
         if (encodeDeviceMessage(response).byteLength > 64 * 1024) {
           this.#sendToDevice(deviceId, { type: "protocol.error",
             requestId: message.requestId, code: "catalog_page_too_large", message: "目录页超出传输上限" }); return;
         }
         this.#sendToDevice(deviceId, response);
-      }).catch(error => this.#options.onDeviceError?.(deviceId, error));
+      }).catch(error => {
+        if (error instanceof ActivationError) this.#sendToDevice(deviceId, { type: "protocol.error", requestId: message.requestId, code: error.code, message: error.message });
+        else this.#options.onDeviceError?.(deviceId, error);
+      });
       return;
     }
     if (message.type === "session.history.capabilities.request") {
@@ -2134,6 +3470,15 @@ export class HostService {
       const scope = this.#agentFacts.scopeOf(message.runtimeId);
       if (scope) this.#compactState.ensure(scope);
       this.#sendToDevice(deviceId, this.#compactState.menuOptions.read(scope && this.#agentStateRegistry.read(scope, "capabilities")?.availability === "ready" ? JSON.stringify(scope) : undefined, message));
+      return;
+    }
+    if (message.type === "voice.cleanup.provider.request") {
+      const manager = this.#options.providers;
+      const reply = (result: object): void => this.#sendJsonToDevice(deviceId, {
+        type: "voice.cleanup.provider.result", protocolVersion: PROTOCOL_VERSION, requestId: message.requestId, ...result,
+      }, "ctl");
+      if (!manager) reply({ error: "unavailable" });
+      else void runVoiceCleanup(manager, message).then(reply, () => reply({ error: "unavailable" }));
       return;
     }
     if (message.type === "provider.list" || message.type === "provider.switch" || message.type === "provider.subscription") {
@@ -2166,7 +3511,35 @@ export class HostService {
     if (message.type === "file.upload.init") {
       if (isKimiId(message.runtimeId)) { this.#sendToDevice(deviceId, { type: "protocol.error", requestId: message.requestId,
         code: "unsupported_command", message: "Kimi Code 不提供文件上传" }); return; }
-      void this.#uploads.handleInit(deviceId, message);
+      if (message.runtimeId.startsWith(OPENCLAW_PREFIX)) {
+        this.#sendToDeviceOn(deviceId, path, { type: "file.upload.failed", protocolVersion: PROTOCOL_VERSION,
+          requestId: message.requestId, code: "unsupported_command", message: "OpenClaw 会话不支持附件" });
+        return;
+      }
+      const target = message.importTarget;
+      if (target === undefined) {
+        void this.#uploads.handleInit(deviceId, message);
+      } else {
+        const isCurrent = this.#externalImportFence(deviceId, message.runtimeId, target);
+        const directory = join(target.cwd, ".orbis-uploads", message.sha256);
+        if (!isAbsolute(target.cwd) || !isAbsolute(message.directory) || normalize(message.directory) !== directory || !isCurrent()) {
+          this.#sendToDevice(deviceId, { type: "file.upload.failed", protocolVersion: PROTOCOL_VERSION,
+            requestId: message.requestId, code: "import_target_changed", message: "所选会话已不可用" });
+          return;
+        }
+        void this.#uploads.handleInit(deviceId, { ...message, directory }, isCurrent);
+      }
+      return;
+    }
+    if (message.type === "external-import.result.read") {
+      if (!findActiveDeviceRecord(this.#store, deviceId)) return;
+      const { runtimeId, commandId, importTarget } = message;
+      const receipt = this.#commandOwners.importReceipt(deviceId, runtimeId, commandId, importTarget);
+      const status = receipt === undefined ? "unknown" : receipt.type === "runtime.error" ? "unconfirmed"
+        : receipt.status === "pending" ? "pending" : receipt.status === "unconfirmed" || receipt.status === "message_id_conflict" ? "unconfirmed"
+        : receipt.ok && (receipt.status === undefined || receipt.status === "success") ? "accepted" : "failed";
+      this.#sendToDeviceOn(deviceId, path, { type: "external-import.result", protocolVersion: PROTOCOL_VERSION,
+        runtimeId, commandId, importTarget, status });
       return;
     }
     if (message.type === "file.upload.cancel") {
@@ -2174,12 +3547,22 @@ export class HostService {
       return;
     }
     if (message.type === "session.activate" || message.type === "session.archive") {
-      // Serialize activation with file moves, including the gap before a spawned Pi registers.
-      const epoch = this.#deviceViewEpochs.get(deviceId);
-      this.#sessionMutation = this.#sessionMutation.then(() => {
-        if (epoch === this.#deviceViewEpochs.get(deviceId) && this.#links.get(deviceId)?.active !== undefined && allowsAgentRequest(this.#agentView(deviceId), message))
-          return this.#handleSessionRequest(deviceId, message);
-      });
+      // LAUNCH-QUEUE-01: a resume and an archive of the same session stay ordered with its file moves,
+      // including the gap before a spawned Pi registers. A new session shares no resource with other work.
+      const epoch = this.#deviceViewEpochs.get(deviceId), link = this.#links.get(deviceId);
+      const hermes = message.type === "session.activate" && message.target.agentKind === "hermes";
+      const sessionId = message.type === "session.archive" ? message.sessionId
+        : message.target.type === "resume" ? message.target.sessionId : undefined;
+      void this.#sessionLanes.run(sessionId === undefined ? [] : [sessionLane(sessionId)], async () => {
+        if (epoch !== this.#deviceViewEpochs.get(deviceId) || !this.#allowsDeviceRequest(deviceId, message)) return;
+        if (hermes ? this.#providerFactsClosing || link !== this.#links.get(deviceId) || !link?.active
+          : this.#links.get(deviceId)?.active === undefined) return;
+        if (message.type === "session.archive") { await this.#handleSessionRequest(deviceId, message); return; }
+        const target = message.target;
+        const kind = target.type === "new" ? target.agentKind : resumeAgentKind(target);
+        const release = await this.#providerGate.enter(kind === undefined ? undefined : providerGroup(kind));
+        try { await this.#handleSessionRequest(deviceId, message); } finally { release(); }
+      }).catch(error => this.#options.onDeviceError?.(deviceId, error));
       return;
     }
     if (message.type === "session.list" || message.type === "session.browse") {
@@ -2196,7 +3579,7 @@ export class HostService {
     if (message.type === "agent.state.range.request") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      void this.readHostRange(message, hiddenKinds(this.#agentView(deviceId))).then(page => {
+      void this.readHostRange(message, hiddenKinds(this.#agentView(deviceId)), this.#unifiedCodex(deviceId)).then(page => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { type: "agent.state.range.page", protocolVersion: PROTOCOL_VERSION,
           requestId: message.requestId, scope: "host", domain: "catalog", page });
@@ -2214,6 +3597,32 @@ export class HostService {
         ...(message.agentKind === undefined ? {} : { agentKind: message.agentKind }),
       }, this.#agentView(deviceId));
       this.#sendToDevice(deviceId, buildDiagnosticsPageMessage(message, page));
+      return;
+    }
+    if (message.type === "host.resources.read") {
+      const authenticatedLink = this.#links.get(deviceId);
+      const epoch = this.#deviceViewEpochs.get(deviceId);
+      void this.readResources(false).then(snapshot => {
+        if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
+        this.#sendToDevice(deviceId, {
+          type: "host.resources.snapshot",
+          protocolVersion: PROTOCOL_VERSION,
+          requestId: message.requestId,
+          snapshot,
+        });
+      }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
+      return;
+    }
+    if (message.type === "host.resources.action") {
+      const authenticatedLink = this.#links.get(deviceId);
+      const epoch = this.#deviceViewEpochs.get(deviceId);
+      void this.executeResourceAction(message.requestId, message.action).then(result => {
+        if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
+        this.#sendToDevice(deviceId, {
+          ...result,
+          protocolVersion: PROTOCOL_VERSION,
+        });
+      }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
       return;
     }
     if (message.type === "notification.sync" || message.type === "notification.dismiss") {
@@ -2240,7 +3649,13 @@ export class HostService {
     if (isKimiId(message.runtimeId) && (command.type === "file.download" || command.type.startsWith("artifact.") || command.type.startsWith("session.change"))) {
       this.#sendToDevice(deviceId, { type: "protocol.error", commandId: message.commandId, code: "unsupported_command", message: "Kimi Code 不提供文件操作" }); return;
     }
-    if (this.#providerChanging && ["user_message", "slash.execute", "permissions.update"].includes(command.type) && this.#backends.some(backend => backend.kind === this.#providerChanging && backend.ownsRuntime(message.runtimeId))) {
+    if (message.importTarget && (command.type !== "user_message" || command.messageId === undefined || command.delivery === "steer"
+      || message.commandId.length > 256)) {
+      this.#sendToDevice(deviceId, { type: "protocol.error", code: "invalid_command", commandId: message.commandId,
+        message: "导入内容只支持发送普通消息或排队" });
+      return;
+    }
+    if (this.#providerChanging && ["user_message", "slash.execute", "permissions.update", "session.close"].includes(command.type) && this.#backends.some(backend => backend.kind === this.#providerChanging && backend.ownsRuntime(message.runtimeId))) {
       this.#sendToDevice(deviceId, { type: "protocol.error", code: "provider_switching", commandId: message.commandId, message: "正在切换供应商，请稍后重新打开会话" });
       return;
     }
@@ -2251,6 +3666,16 @@ export class HostService {
       return;
     }
     if (command.type === "file.download" || command.type === "artifact.download") {
+      if ((command.maxBytes !== undefined || command.previewFormat !== undefined || command.web !== undefined) && message.runtimeId !== this.hostId) {
+        this.#sendToDeviceOn(deviceId, path, { type: "protocol.error", code: "invalid_command", commandId: message.commandId,
+          message: "预览必须请求文件所在的电脑" });
+        return;
+      }
+      if (message.runtimeId.startsWith(OPENCLAW_PREFIX)) {
+        this.#sendToDeviceOn(deviceId, path, { type: "protocol.error", code: "unsupported_command",
+          commandId: message.commandId, message: "OpenClaw 会话不支持文件传输" });
+        return;
+      }
       // 下载完全由 Host 服务（spec §9.4 的 Host→APP 模型）：文件就在这台机器的磁盘上，
       // Host 常驻，读盘发分片不需要任何 Pi 进程参与。**不再回落到 runtime**——手机发的
       // 就是对 Host 的请求，Host 服务不了就如实回报失败，而不是把它转给某个进程再报
@@ -2265,6 +3690,13 @@ export class HostService {
   async #handleGitBranchRequest(deviceId: string, request: GitBranchRequest): Promise<void> {
     const runtime = this.#runtimesSnapshot().find((entry) => entry.runtimeId === request.runtimeId);
     if (runtime === undefined) return;
+    // A Gateway-reported cwd is for display and grouping, not Host-side filesystem authority.
+    if (runtime.runtimeId.startsWith(OPENCLAW_PREFIX)) {
+      this.#sendJsonToDevice(deviceId, { type: "runtime.git", protocolVersion: PROTOCOL_VERSION, requestId: request.requestId,
+        runtimeId: runtime.runtimeId, sessionId: runtime.sessionId ?? null, cwd: runtime.cwd,
+        branch: null, commit: null }, "ctl");
+      return;
+    }
     let pending = this.#gitReads.get(runtime.cwd);
     if (pending === undefined) {
       pending = readGitBranch(runtime.cwd);
@@ -2303,6 +3735,9 @@ export class HostService {
     deviceId: string,
     message: Extract<DeviceE2ePayload, { type: "runtime.command" }>,
   ): void {
+    const importTarget = message.importTarget;
+    const importFence = importTarget === undefined ? undefined : this.#externalImportFence(deviceId, message.runtimeId, importTarget,
+      message.command.type === "user_message" && message.command.delivery === "followUp");
     if (message.command.type === "slash.execute" && message.command.optionCatalogId !== undefined) {
       const scope = this.#agentFacts.scopeOf(message.runtimeId);
       if (!scope || this.#agentStateRegistry.read(scope, "capabilities")?.availability !== "ready"
@@ -2316,15 +3751,24 @@ export class HostService {
     }
     const { runtimeId, commandId, command } = message;
     if (command.type === "user_message") {
-      const sessionId = this.#runtimesSnapshot().find(item => item.runtimeId === runtimeId)?.sessionId;
+      const rejectTarget = () => this.#sendToDevice(deviceId, { type: "protocol.error", code: "import_target_changed", commandId,
+        message: "所选会话已不可用" });
+      if (importFence && !importFence()) { rejectTarget(); return; }
+      const sessionId = importTarget?.sessionId ?? this.#runtimesSnapshot().find(item => item.runtimeId === runtimeId)?.sessionId;
       if (sessionId !== undefined) {
         // A configured launch may publish runtime.online before native settings are confirmed.
         const epoch = this.#deviceViewEpochs.get(deviceId);
-        void (isKimiId(sessionId) ? this.#kimiConfigurations : this.#sessionConfigurations).blocks(sessionId).then(blocked => {
+      const kimiKind = kimiKindFromId(sessionId);
+      void (kimiKind ? this.#kimiConfigurations[kimiKind] : sessionId.startsWith(OPENCLAW_PREFIX) ? this.#openClawLaunches
+          : runtimeId.startsWith(OPENCODE_RUNTIME_PREFIX) ? this.#openCodeConfigurations : this.#sessionConfigurations).blocks(sessionId).then(async blocked => {
+          const attachmentsVerified = !importTarget || blocked || await this.#uploads.ownsImportAttachments(deviceId, importTarget, command.attachments ?? []);
           if (epoch !== this.#deviceViewEpochs.get(deviceId) || !allowsRuntime(this.#agentView(deviceId), runtimeId)) return;
-          if (blocked) this.#sendToDevice(deviceId, this.#runtimeEventMessage(runtimeId, { type: "command.result", commandId,
+          if (importFence && !importFence()) rejectTarget();
+          else if (blocked) this.#sendToDevice(deviceId, this.#runtimeEventMessage(runtimeId, { type: "command.result", commandId,
             ok: false, status: "failure", error: "会话启动配置尚未确认，消息未发送" }));
-          else this.#dispatchRuntimeInput(deviceId, runtimeId, commandId, command);
+          else if (!attachmentsVerified) this.#sendToDevice(deviceId, { type: "protocol.error", code: "import_attachments_unverified", commandId,
+            message: "请重新上传导入附件" });
+          else this.#dispatchRuntimeInput(deviceId, runtimeId, commandId, command, importTarget);
         }).catch(() => this.#sendToDevice(deviceId, this.#runtimeEventMessage(runtimeId,
           { type: "command.result", commandId, ok: false, status: "unconfirmed", error: "启动配置记录无法核对，消息未发送" })));
         return;
@@ -2389,6 +3833,22 @@ export class HostService {
     this.#dispatchRuntimeInput(deviceId, runtimeId, commandId, command);
   }
 
+  /** IMPORT-06: the authenticated device and exact session/project must still own this route. */
+  #externalImportFence(deviceId: string, runtimeId: string, target: ExternalImportTarget, allowRunning = true): () => boolean {
+    const link = this.#links.get(deviceId);
+    const pairing = findActiveDeviceRecord(this.#store, deviceId);
+    return () => {
+      if (this.#serviceClosed || !link?.active || this.#links.get(deviceId) !== link || !pairing
+        || findActiveDeviceRecord(this.#store, deviceId) !== pairing) return false;
+      const matches = this.#runtimesSnapshot().filter(runtime => runtime.runtimeId === runtimeId || runtime.sessionId === target.sessionId);
+      const runtime = matches[0];
+      return matches.length === 1 && runtime?.runtimeId === runtimeId && runtime.sessionId === target.sessionId
+        && runtime.cwd === target.cwd && (runtime.status === "idle" || allowRunning && runtime.status === "running")
+        && this.#backends.filter(backend => backend.isReady() && backend.ownsRuntime(runtimeId)).length === 1
+        && !this.#backends.some(backend => backend.kind === this.#providerChanging && backend.ownsRuntime(runtimeId));
+    };
+  }
+
   async #readSessionEntry(deviceId: string, runtimeId: string, command: Extract<import("@orbis/protocol").RuntimeCommand, { type: "session.entry.request" }>): Promise<void> {
     const scope = this.#agentFacts.scopeOf(runtimeId), link = this.#links.get(deviceId);
     if (scope?.kind !== "agent" || scope.key.sessionId !== command.sessionId) {
@@ -2408,10 +3868,11 @@ export class HostService {
       }));
   }
 
-  #dispatchRuntimeInput(deviceId: string, runtimeId: string, commandId: string, command: import("@orbis/protocol").RuntimeCommand): void {
+  #dispatchRuntimeInput(deviceId: string, runtimeId: string, commandId: string, command: import("@orbis/protocol").RuntimeCommand,
+    importTarget?: ExternalImportTarget): void {
     const inputScope = this.#agentFacts.scopeOf(runtimeId);
     const admission = this.#commandOwners.begin(deviceId, runtimeId, commandId, command,
-      inputScope?.kind === "agent" ? agentKeyId(inputScope.key) : runtimeId);
+      inputScope?.kind === "agent" ? agentKeyId(inputScope.key) : runtimeId, importTarget);
     if (admission.kind === "reject") {
       this.#sendToDevice(deviceId, { type: "protocol.error", code: admission.error, commandId,
         message: admission.error === "host_busy" ? "Host 命令任务过多，请稍后重试" : admission.error === "message_id_conflict" ? "消息身份已由另一个命令使用，请核对原消息" : "命令身份与已有请求冲突" });
@@ -2428,9 +3889,49 @@ export class HostService {
     });
     this.refreshHostFacts();
     try {
+      let closeKind: AgentKind | undefined;
+      let nativeClose = false;
+      let viewOnly = false;
+      if (command.type === "session.close") {
+        const reject = (error: string) => this.#publishRuntimeEvent(runtimeId, { type: "command.result", commandId, ok: false, status: "failure", error });
+        if (!this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE)) { reject("unsupported_command"); return; }
+        const scope = inputScope;
+        const available = scope && this.#agentStateRegistry.read<{ runtimeId: string; connected: boolean }>(scope, "availability");
+        if (scope?.kind !== "agent" || scope.key.sessionId !== command.sessionId || available?.availability !== "ready"
+            || available.value?.runtimeId !== runtimeId || !available.value.connected) {
+          reject("会话已变化，请重新确认关闭。"); return;
+        }
+        closeKind = scope.key.agentKind;
+        viewOnly = sharedViewBackend(closeKind);
+        nativeClose = closeKind === "claude" || closeKind === AGY_KIND;
+        if (viewOnly && !this.#deviceFeatures.get(deviceId)?.has(RUNTIME_VIEW_CLOSE_FEATURE)) { reject("unsupported_command"); return; }
+        const menu = this.#agentStateRegistry.read<Record<string, AgentCapabilityItem>>(scope, "capabilities");
+        const capability = menu?.value?.[viewOnly ? RUNTIME_VIEW_CLOSE_CAPABILITY : nativeClose ? RUNTIME_CLOSE_CAPABILITY : "quit"];
+        if (menu?.availability !== "ready" || capability?.source !== "builtin" || capability.argumentRequired === true
+            || viewOnly && !command.closeGeneration
+            || capability.closeGeneration !== command.closeGeneration) {
+          reject("会话已变化，请重新确认关闭。"); return;
+        }
+        if (!command.confirmed) {
+          const fact = this.#agentStateRegistry.read<AgentExecutionState>(scope, "execution");
+          const execution = fact?.value;
+          const tasks = execution?.tasks;
+          const delivery = this.#agentStateRegistry.read<Record<string, AgentDeliveryItem>>(scope, "delivery")?.value;
+          if (fact?.availability !== "ready" || execution?.phase !== "idle" || execution.waitingFor.length > 0
+              || (execution.retry !== "unavailable" && execution.retry.phase === "running")
+              || (execution.compaction !== "unavailable" && execution.compaction.phase === "running")
+              || (tasks && (tasks.items.length > 0 || tasks.truncated) && !agentTasksAllowQuit(tasks))
+              || Object.values(delivery ?? {}).some(item => ["accepted", "not_cancelable", "unconfirmed"].includes(item.state))) {
+            reject("会话活动已变化，请重新确认关闭。"); return;
+          }
+        }
+      }
       for (const backend of this.#backends) {
         if (!backend.isReady() || !backend.ownsRuntime(runtimeId)) continue;
-        const result = backend.dispatchCommand(runtimeId, commandId, command);
+        if (closeKind !== undefined && closeKind !== backend.kind) continue;
+        // Only legacy backends use a slash command. Shared viewers validate the exact attachment again.
+        const result = backend.dispatchCommand(runtimeId, commandId, command.type === "session.close" && !nativeClose && !viewOnly
+          ? { type: "slash.execute", name: "quit", args: "" } : command);
         if (result === "handled") return;
         const error = result === "offline" ? "runtime_offline" : "unsupported_command";
         this.#commandOwners.receive(runtimeId, { type: "command.result", commandId, ok: false, status: "failure", error });
@@ -2448,12 +3949,13 @@ export class HostService {
   }
 
   /** `session.activated` 回执：激活结果统一从 `BackendActivation` 摊平成协议字段。 */
-  #sendActivated(deviceId: string, requestId: string, agentKind: AgentKind, activated: BackendActivation): void {
+  #sendActivated(deviceId: string, requestId: string, agentKind: AgentKind, activated: BackendActivation, catalogId?: string): void {
     this.#sendToDevice(deviceId, {
       type: "session.activated",
       requestId,
       agentKind,
       ...(activated.sessionId === undefined ? {} : { sessionId: activated.sessionId }),
+      ...(catalogId === undefined ? {} : { codexCatalogId: catalogId }),
       spawnMode: activated.spawnMode,
       ...(activated.pid === undefined ? {} : { pid: activated.pid }),
     });
@@ -2510,23 +4012,47 @@ export class HostService {
 
   /** 实际扫一遍所有后端（`#catalogWithCache` 的唯一慢路径）。 */
   async #collectCatalogs(epoch: number): Promise<AgentSessionSummary[]> {
-    const sessions: AgentSessionSummary[] = [];
+    // Query ready backends concurrently so one slow backend does not stall the whole catalog.
     // 逐后端记结果：拉取失败或后端没就绪，在模型里都不能退化成「它没有会话」（ADR-0032 模块 03）。
-    const backends: HostCatalogBackend[] = [];
-    for (const backend of this.#backends) {
+    const unified = [...this.#deviceFeatures.values()].some(features => features.has(CODEX_UNIFIED_HISTORY));
+    const results = await Promise.all(this.#backends.filter(backend => !this.#disabledSources.has(backend.kind)).map(async (backend): Promise<{
+      sessions: AgentSessionSummary[];
+      summary: HostCatalogBackend;
+      history?: CodexHistoryRead;
+    }> => {
       if (!backend.isReady()) {
-        backends.push({ kind: backend.kind, ready: false, sessions: 0, complete: false, elapsedMs: 0 });
-        continue;
+        return { sessions: [], summary: { kind: backend.kind, ready: false, sessions: 0, complete: false, elapsedMs: 0 } };
       }
       const started = Date.now();
       try {
+        if (unified && backend instanceof CodexRuntime) {
+          const { kind, historyStore } = backend;
+          const [active, archived] = await Promise.all([backend.catalogViews(false, true), backend.catalogViews(true, true)]);
+          const sessions = [...new Map([...active.legacy, ...archived.legacy].map(row => [row.sessionId, row])).values()];
+          return { sessions, summary: { kind, ready: true, sessions: sessions.length, complete: true, elapsedMs: Date.now() - started },
+            history: { kind, store: historyStore, active: active.unified, archived: archived.unified } };
+        }
         const load = (archived: boolean) => backend.catalogCoverage?.(archived)
-          ?? backend.catalog(archived).then(sessions => ({ sessions, complete: true }));
-        const [active, archived] = await Promise.all([load(false), load(true)]);
+          ?? (archived ? backend.catalog(true) : backend.catalog()).then(sessions => ({ sessions, complete: true }));
+        const [active, archived] = await Promise.all([
+          load(false),
+          backend.archivedCatalogSupported === false ? Promise.resolve({ sessions: [], complete: true }) : load(true),
+        ]);
         const catalog = [...new Map([...active.sessions, ...archived.sessions].map((entry) => [entry.sessionId, entry])).values()];
         this.#options.log?.(`[debug] session.list：${backend.kind} 返回 ${catalog.length} 条（${Date.now() - started}ms）`);
-        sessions.push(...catalog);
-        backends.push({ kind: backend.kind, ready: true, sessions: catalog.length, complete: active.complete && archived.complete, elapsedMs: Date.now() - started });
+        const complete = typeof backend.catalogComplete === "function" ? backend.catalogComplete() : backend.catalogComplete !== false;
+        const reasons = [
+          ...(backend.archivedCatalogSupported === false ? ["archived_catalog_unsupported"] : []),
+          ...(!complete ? ["catalog_limit_reached"] : []),
+        ];
+        return {
+          sessions: catalog,
+          summary: {
+            kind: backend.kind, ready: true, sessions: catalog.length,
+            complete: active.complete && archived.complete && reasons.length === 0,
+            elapsedMs: Date.now() - started, ...(reasons.length ? { error: reasons.join(",") } : {}),
+          },
+        };
       } catch (error) {
         const detail = describeError(error).slice(0, 500);
         this.#options.log?.(`拉取 ${backend.kind} 会话目录失败，本次跳过该后端：${detail}`);
@@ -2534,15 +4060,27 @@ export class HostService {
           scope: "host", agentKind: backend.kind, sessionId: null, category: "catalog", severity: "error",
           message: `拉取 ${backend.kind} 会话目录失败`, detail: { agentKind: backend.kind, reason: detail.slice(0, 256) },
         });
-        backends.push({ kind: backend.kind, ready: true, sessions: 0, complete: false, elapsedMs: Date.now() - started, error: detail });
+        return {
+          sessions: [],
+          summary: { kind: backend.kind, ready: true, sessions: 0, complete: false, elapsedMs: Date.now() - started, error: detail },
+        };
       }
-    }
+    }));
+    const sessions = results.flatMap(result => result.sessions);
+    const backends = results.map(result => result.summary);
     const desktopIds = this.#desktopOwnedIds;
     const visible = sessions.filter(entry => entry.agentKind !== "codex" || !desktopIds.has(entry.sessionId));
 
     if (epoch === this.#catalogEpoch && !this.#serviceClosed) {
+      const enabled = new Set(this.#launchableAgentsSnapshot().filter(isCodexKind));
+      const history = results.flatMap(result => result.history ? [result.history] : []);
+      for (const row of backends) if (isCodexKind(row.kind)) enabled.add(row.kind);
+      const unifiedCode = unified ? {
+        ...this.#codexHistory.update(history, enabled), ready: history.length > 0,
+      } : undefined;
+      const currentProviders = this.#hostStateFacts.readProviders()?.providers.flatMap(row => row.modelProvider ? [{ agentKind: row.agentKind, provider: row.modelProvider }] : []);
       this.#hostStateFacts.catalog({ totalSessions: visible.length, truncated: false, backends,
-        sessions: visible.map(entry => ({ ...entry, hostname: hostname() })), currentProviders: this.#hostStateFacts.read()?.currentProviders ?? [] });
+        sessions: visible.map(entry => ({ ...entry, hostname: hostname() })), currentProviders: currentProviders ?? this.#hostStateFacts.read()?.currentProviders ?? [] }, unifiedCode);
     }
     return visible;
   }
@@ -2580,14 +4118,25 @@ export class HostService {
     this.#catalogRefreshTimer.unref();
   }
 
-  async #configuredBackend(kind: AgentKind): Promise<AgentBackend> {
-    let backend = this.#backends.find(item => item.kind === kind);
-    if ((kind === "dsh" || kind === "dshDesktop") && !backend?.isReady()) await this.#ensureDshRuntime(false, kind);
-    if (kind === "codexDesktop" && !backend?.isReady()) {
-      const runtime = await this.#options.ensureCodexDesktop?.();
-      if (runtime) this.attachCodexDesktopRuntime(runtime);
+  async #configuredBackend(kind: AgentKind, current = this.#sourceCurrent(kind)): Promise<AgentBackend> {
+    if (!current()) throw new AgentLaunchRevoked();
+    if (kind === "hermes") {
+      const backend = await this.#hermes?.attachExisting().catch(() => undefined);
+      if (!current()) throw new AgentLaunchRevoked();
+      if (backend?.isReady()) return backend;
+      throw new SessionConfigurationError("configuration_unavailable", "Hermes Gateway 未连接");
     }
+    let backend = this.#backends.find(item => item.kind === kind);
+    if (kind === AGY_KIND && !backend?.isReady()) await this.#ensureAgyReady(current);
+    if (isKimiKind(kind) && !backend?.isReady()) await this.#ensureKimiReady(kind, current);
+    if ((kind === "dsh" || kind === "dshDesktop") && !backend?.isReady()) await this.#ensureDshRuntime(false, kind);
+    if ((kind === "codex" || kind === "codexDesktop") && !backend?.isReady()) await this.#ensureManagedCodex(kind);
+    if (!current()) throw new AgentLaunchRevoked();
     backend = this.#backends.find(item => item.kind === kind);
+    if (kind === OPENCLAW_KIND && !backend?.isReady()) {
+      const issue = this.#openClaw ? this.#openClaw.issue ?? "connect_unconfirmed" : this.#openClawSetupIssue ?? "configuration_missing";
+      throw new SessionConfigurationError("configuration_unavailable", openClawAdvice[issue]);
+    }
     if (!backend?.isReady() || !backend.sessionConfiguration) throw new SessionConfigurationError("configuration_unavailable", "当前后端尚未提供新建配置，请检查电脑端连接");
     return backend;
   }
@@ -2595,29 +4144,59 @@ export class HostService {
   async #handleSessionConfiguration(deviceId: string, message: Extract<DeviceE2ePayload, {
     type: "session.configuration.read" | "session.configuration.save" | "session.launch" | "session.launch.read"
   }>): Promise<void> {
-    const epoch = this.#deviceViewEpochs.get(deviceId);
-    const current = () => this.#links.get(deviceId)?.active !== undefined && epoch === this.#deviceViewEpochs.get(deviceId);
+    const epoch = this.#deviceViewEpochs.get(deviceId), link = this.#links.get(deviceId);
+    const kind = "agentKind" in message ? message.agentKind : undefined;
+    if (message.type === "session.launch" && message.codexLaunchMode !== undefined &&
+      (!this.#unifiedCodex(deviceId) || !isCodexKind(kind) || message.codexLaunchMode !== codexMode(kind))) {
+      this.#rejectAgentFeature(deviceId, message); return;
+    }
+    const sourceCurrent = kind === undefined ? () => true : this.#sourceCurrent(kind);
+    const current = () => sourceCurrent() && link?.active !== undefined && link === this.#links.get(deviceId) && epoch === this.#deviceViewEpochs.get(deviceId);
     if (!current() || !allowsAgentRequest(this.#agentView(deviceId), message)) { this.#rejectAgentFeature(deviceId, message); return; }
-    let ledger = message.type !== "session.launch.read" && message.agentKind === KIMI_KIND ? this.#kimiConfigurations : this.#sessionConfigurations;
+    let ledger = isKimiKind(kind) ? this.#kimiConfigurations[kind] : kind === OPENCLAW_KIND ? this.#openClawLaunches
+      : kind === "hermes" ? this.#hermesConfigurations : kind === OPENCODE_KIND ? this.#openCodeConfigurations : this.#sessionConfigurations;
     const sendLaunch = async (launchId: string) => {
-      const result = await ledger.result(deviceId, launchId, message.requestId);
+      const observed = await ledger.result(deviceId, launchId, message.requestId);
       if (!current()) return;
+      const result = observed && allowsAgentIdentity(this.#agentView(deviceId), observed) ? observed : undefined;
       this.#sendToDevice(deviceId, result ?? { type: "session.launch.result", requestId: message.requestId,
         launchId, phase: "absent" });
     };
+    let releaseProvider: (() => void) | undefined;
     try {
       if (message.type === "session.launch.read") {
-        // Serialize with creation: a read must not report absence while the original create is queued.
-        if (allowsAgent(this.#agentView(deviceId), KIMI_KIND) &&
-            !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#kimiConfigurations;
+        // The caller's launch lane orders this read after the original create. Search each
+        // negotiated Kimi ledger before choosing an empty fallback; Web and Desktop can both
+        // be enabled, so selecting the first source is not sufficient.
+        let fallbackKimiLedger: SessionConfigurationStore | undefined;
+        let matchedKimiLedger = false;
+        for (const kimiKind of KIMI_KINDS) {
+          if (!allowsAgent(this.#agentView(deviceId), kimiKind)) continue;
+          const candidate = this.#kimiConfigurations[kimiKind];
+          fallbackKimiLedger ??= candidate;
+          if (await candidate.result(deviceId, message.launchId, message.requestId)) { ledger = candidate; matchedKimiLedger = true; break; }
+        }
+        if (!matchedKimiLedger && fallbackKimiLedger) ledger = fallbackKimiLedger;
+        if (!matchedKimiLedger && !(await ledger.result(deviceId, message.launchId, message.requestId))) {
+          const legacy = await this.#legacyKimiConfigurations.result(deviceId, message.launchId, message.requestId);
+          const legacyKind = legacy?.sessionId ? kimiKindFromId(legacy.sessionId) : undefined;
+          if (legacy && legacyKind && allowsAgent(this.#agentView(deviceId), legacyKind)) ledger = this.#legacyKimiConfigurations;
+        }
+        if (allowsAgent(this.#agentView(deviceId), OPENCLAW_KIND) && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#openClawLaunches;
+        if (!current()) return;
+        if (allowsAgent(this.#agentView(deviceId), "hermes") && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#hermesConfigurations;
+        if (!current()) return;
+        if (allowsAgent(this.#agentView(deviceId), OPENCODE_KIND) && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#openCodeConfigurations;
         if (!current()) return;
         await this.#recoverSessionLaunch(ledger, deviceId, message.launchId, current);
         await sendLaunch(message.launchId); return;
       }
       if (message.type === "session.launch") {
-        if (allowsAgent(this.#agentView(deviceId), KIMI_KIND)) {
-          const other = ledger === this.#kimiConfigurations ? this.#sessionConfigurations : this.#kimiConfigurations;
-          if (await other.result(deviceId, message.launchId, message.requestId)) {
+        if (isKimiKind(kind)) {
+          const otherKinds = KIMI_KINDS.filter(otherKind => otherKind !== kind);
+          const conflict = await Promise.all([...otherKinds.map(otherKind => this.#kimiConfigurations[otherKind]), this.#sessionConfigurations, this.#legacyKimiConfigurations]
+            .map(other => other.result(deviceId, message.launchId, message.requestId)));
+          if (conflict.some(Boolean)) {
             this.#sendToDevice(deviceId, { type: "protocol.error", requestId: message.requestId,
               code: "launch_id_conflict", message: "启动身份与已有配置冲突，请先核对原启动" }); return;
           }
@@ -2630,12 +4209,44 @@ export class HostService {
           await this.#recoverSessionLaunch(ledger, deviceId, message.launchId, current);
           await sendLaunch(message.launchId); return;
         }
+        // LAUNCH-QUEUE-01: held until native creation settles, so a provider change cannot rewrite its settings mid-start.
+        releaseProvider = await this.#providerGate.enter(providerGroup(message.agentKind));
       }
-      const backend = await this.#configuredBackend(message.agentKind);
+      if (kind === OPENCLAW_KIND) {
+        // A loopback Gateway uses this computer's filesystem, even when it is
+        // already ready. A remote Gateway resolves paths on its own machine.
+        const url = this.#openClaw?.url;
+        if (url?.startsWith("ws://") && (!isAbsolute(message.cwd) || !await stat(message.cwd).then(async info => {
+              if (!info.isDirectory()) return false;
+              await access(message.cwd, constants.R_OK | constants.X_OK);
+              return true;
+            }).catch(() => false))) {
+          throw new SessionConfigurationError("configuration_unavailable", openClawAdvice.work_directory_unavailable);
+        }
+        if (message.type !== "session.configuration.save") {
+          try { await this.#ensureSharedAgent(kind, current); }
+          catch (error) { throw new SessionConfigurationError("configuration_unavailable", describeError(error)); }
+        }
+      }
+      if (isKimiKind(kind) && message.type !== "session.configuration.save" && !this.#kimi[kind]?.isReady()) {
+        // A selected draft or explicit new session may start its Kimi source; passive reads may not.
+        await kimiLocalDirectory(message.cwd);
+        try { await this.#ensureKimiReady(kind, current); }
+        catch (error) { throw new SessionConfigurationError("configuration_unavailable", describeError(error)); }
+      }
+      if ((kind === OPENCODE_KIND || kind === "hermes") && message.type !== "session.configuration.save" &&
+          !this.#backends.some(backend => backend.kind === kind && backend.isReady())) {
+        if (!isAbsolute(message.cwd) || !await stat(message.cwd).then(info => info.isDirectory(), () => false))
+          throw new SessionConfigurationError("configuration_unavailable", "请选择电脑上存在的绝对工作目录");
+        try { await this.#ensureSharedAgent(kind, current); }
+        catch (error) { throw new SessionConfigurationError("configuration_unavailable", describeError(error)); }
+      }
+      const backend = await this.#configuredBackend(message.agentKind, current);
       const catalog = await backend.sessionConfiguration!(message.cwd);
       if (!current()) return;
       if (message.type === "session.configuration.read") {
         const saved = await ledger.read(message.agentKind, message.cwd, catalog.binding);
+        if (!current()) return;
         const values = { ...catalog.defaults, ...saved.values,
           permissions: { ...catalog.defaults.permissions, ...saved.values.permissions } };
         const model = catalog.models.find(item => item.value === values.model);
@@ -2657,7 +4268,9 @@ export class HostService {
       if (catalog.binding !== message.binding) throw new SessionConfigurationError("configuration_stale", "供应商或模型清单已变化，请刷新启动配置");
       validateSessionConfiguration(catalog, message.values);
       if (message.type === "session.configuration.save") {
+        if (backend.kind === OPENCLAW_KIND) throw new SessionConfigurationError("configuration_unavailable", "请在 OpenClaw 中配置模型与权限");
         const saved = await ledger.save(message.agentKind, message.cwd, message.binding, message.revision, message.values);
+        if (!current()) return;
         this.#sendToDevice(deviceId, { type: "session.configuration.result", requestId: message.requestId,
           agentKind: message.agentKind, cwd: message.cwd, binding: message.binding, ...saved, catalog }); return;
       }
@@ -2665,9 +4278,11 @@ export class HostService {
       if (!begun.execute) { await sendLaunch(message.launchId); return; }
       await sendLaunch(message.launchId);
       try {
-        if (!current()) throw new KimiLaunchBlocked("agent_unsupported", "客户端连接已经改变，未创建会话");
+        const requireCurrent = () => { if (!current()) throw new AgentLaunchRevoked(); };
+        requireCurrent();
         const activated = await backend.activate({ type: "new", cwd: message.cwd }, {
-          deviceId, launchId: message.launchId, spawnMode: message.spawnMode ?? (backend.kind === "kimiCode" ? "auto" : "tui"), configuration: message.values,
+          deviceId, launchId: message.launchId, requireCurrent, spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND ? "headless" : message.spawnMode ?? (isKimiKind(backend.kind) ? "auto" : "tui"), configuration: message.values,
+          legacyCodexSpawn: message.spawnMode === undefined || !this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_EXPLICIT_TUI),
           ...(begun.record.nativeLaunchMarker === undefined ? {} : { nativeLaunchMarker: begun.record.nativeLaunchMarker }),
           ...(begun.record.expectedSessionId === undefined ? {} : { expectedSessionId: begun.record.expectedSessionId }),
           onCreated: async result => {
@@ -2681,55 +4296,90 @@ export class HostService {
         this.#invalidateCatalog();
       } catch (error) {
         // Native create may already have happened. Unknown is retained and never automatically re-created.
+        const failed = error instanceof ClaudeStartupBlocked || error instanceof KimiLaunchBlocked || error instanceof AgentLaunchRevoked;
         await ledger.update(deviceId, message.launchId, {
-          phase: error instanceof ClaudeStartupBlocked || error instanceof KimiLaunchBlocked ? "failed" : "unknown", error: describeError(error).slice(0, 2000) });
+          phase: failed ? "failed" : "unknown",
+          error: !failed && kind === OPENCLAW_KIND ? openClawAdvice.launch_unconfirmed : describeError(error).slice(0, 2000) });
       }
       await sendLaunch(message.launchId);
     } catch (error) {
+      if (!current()) return;
+      const detail = kind === OPENCLAW_KIND && !(error instanceof SessionConfigurationError || error instanceof ActivationError)
+        ? openClawAdvice.configuration_unconfirmed : describeError(error);
       if (message.type === "session.launch") {
         // All native effects are inside the inner try. A rejected preflight has
         // no native side effect, while a stored operation remains recoverable.
         try {
           const record = await ledger.result(deviceId, message.launchId, message.requestId);
+          if (!current()) return;
           if (record && !(error instanceof SessionConfigurationError && error.code === "launch_id_conflict")) {
             this.#sendToDevice(deviceId, record); return;
           }
           if (!record) {
-            await ledger.reject(deviceId, message, describeError(error).slice(0, 2000));
+            await ledger.reject(deviceId, message, detail.slice(0, 2000));
             await sendLaunch(message.launchId); return;
           }
         } catch { /* Storage is unreadable; never claim authoritative absence. */ }
       }
-      this.#sendToDevice(deviceId, { type: "protocol.error", requestId: message.requestId,
-        code: error instanceof SessionConfigurationError ? error.code : "session_configuration_failed", message: describeError(error) });
-    }
+      if (current()) this.#sendToDevice(deviceId, { type: "protocol.error", requestId: message.requestId,
+        code: error instanceof SessionConfigurationError ? error.code : "session_configuration_failed", message: detail });
+    } finally { releaseProvider?.(); }
   }
 
   async #recoverSessionLaunch(ledger: SessionConfigurationStore, deviceId: string, launchId: string, current: () => boolean): Promise<void> {
-    const prior = await ledger.result(deviceId, launchId, launchId);
-    if (!current() || prior && !allowsAgentIdentity(this.#agentView(deviceId), prior)) return;
-    if (prior?.phase === "unknown" && !prior.sessionId && prior.agentKind) {
-      if (prior.agentKind === "kimiCode") {
+    let prior = await ledger.result(deviceId, launchId, launchId);
+    if (prior && isKimiKind(prior.agentKind)) {
+      const launch = await ledger.launchMarker(deviceId, launchId);
+      const legacyKind = legacyKimiLaunchKind(prior, launch?.binding);
+      if (legacyKind) prior = { ...prior, agentKind: legacyKind };
+    }
+    if (!current() || !prior || !allowsAgentIdentity(this.#agentView(deviceId), prior)) return;
+    // LAUNCH-QUEUE-01: recovery may reopen the session with this provider group's settings.
+    const release = prior.agentKind === undefined ? undefined : await this.#providerGate.enter(providerGroup(prior.agentKind));
+    try { await this.#recoverAdmittedLaunch(ledger, deviceId, launchId, current, prior); } finally { release?.(); }
+  }
+
+  async #recoverAdmittedLaunch(ledger: SessionConfigurationStore, deviceId: string, launchId: string, current: () => boolean,
+    prior: SessionLaunchResult): Promise<void> {
+    if (prior.phase === "unknown" && !prior.sessionId && prior.agentKind) {
+      const sourceCurrent = this.#sourceCurrent(prior.agentKind);
+      const admitted = () => sourceCurrent() && current();
+      if (isKimiKind(prior.agentKind)) {
         try {
-          const backend = await this.#configuredBackend(prior.agentKind);
+          const backend = await this.#configuredBackend(prior.agentKind, admitted);
           const launch = await ledger.launchMarker(deviceId, launchId);
-          const sessionId = launch && await backend.recoverLaunch?.(launch.marker, launch.cwd, launch.binding);
-          if (sessionId) await ledger.update(deviceId, launchId, { sessionId, phase: "configuring", spawnMode: "headless" });
+          const sessionId = admitted() && launch && await backend.recoverLaunch?.(launch.marker, launch.cwd, launch.binding);
+          if (sessionId && admitted()) await ledger.update(deviceId, launchId, { sessionId, phase: "configuring", spawnMode: "headless" });
         } catch { /* Native absence/unavailability is not permission to repeat the create. */ }
+      } else if (prior.agentKind === OPENCLAW_KIND) {
+        const backend = await this.#configuredBackend(prior.agentKind, admitted).catch(() => undefined);
+        if (backend instanceof OpenClawBackend && prior.cwd && current()) {
+          const sessionId = await backend.recoverLaunch(deviceId, launchId, prior.cwd).catch(() => undefined);
+          if (sessionId && current()) await ledger.update(deviceId, launchId, { sessionId, phase: "configuring", spawnMode: "headless" });
+        }
       } else {
-        const backend = await this.#configuredBackend(prior.agentKind);
+        const backend = await this.#configuredBackend(prior.agentKind, admitted);
         const expectedSessionId = await ledger.expectedSessionId(deviceId, launchId);
         // Legacy unknown records without a reserved identity cannot safely adopt an arbitrary hello.
         const found = expectedSessionId === undefined ? undefined : backend.findLaunch?.(launchId, expectedSessionId);
-        if (found?.sessionId) await ledger.update(deviceId, launchId,
+        if (found?.sessionId && admitted()) await ledger.update(deviceId, launchId,
           { sessionId: found.sessionId, phase: "configuring", spawnMode: "tui" });
       }
     }
-    const record = await ledger.recover(deviceId, launchId);
+    let record = await ledger.recover(deviceId, launchId);
+    if (record && isKimiKind(record.agentKind)) {
+      const launch = await ledger.launchMarker(deviceId, launchId);
+      const legacyKind = legacyKimiLaunchKind(record, launch?.binding);
+      if (legacyKind) record = { ...record, agentKind: legacyKind };
+    }
     if (!current() || !record?.sessionId) return;
     try {
-      const backend = await this.#configuredBackend(record.agentKind);
+      const sourceCurrent = this.#sourceCurrent(record.agentKind);
+      const admitted = () => current() && sourceCurrent();
+      const requireCurrent = () => { if (!admitted()) throw new AgentLaunchRevoked(); };
+      const backend = await this.#configuredBackend(record.agentKind, admitted);
       const online = backend.directoryEntries?.().some(item => item.sessionId === record.sessionId);
+      let spawnMode = record.spawnMode;
       if (record.phase !== "ready" || !online) {
         if (record.phase !== "ready") {
           const catalog = await backend.sessionConfiguration!(record.cwd);
@@ -2737,13 +4387,16 @@ export class HostService {
           validateSessionConfiguration(catalog, record.values);
         }
         if (!current()) return;
-        const result = await backend.activate({ type: "resume", sessionId: record.sessionId }, {
-          deviceId, spawnMode: record.spawnMode ?? "tui",
+        const sessionId = record.sessionId;
+        // Same session lane as session.activate/archive: a reopen never races an archive file move.
+        const result = await this.#sessionLanes.run([sessionLane(sessionId)], () => backend.activate({ type: "resume", sessionId }, {
+          deviceId, requireCurrent, spawnMode: record.spawnMode ?? "tui", legacyCodexSpawn: true,
           ...(record.phase === "ready" ? {} : { configuration: record.values }),
-        });
+        }));
         if (result.sessionId !== record.sessionId) throw new Error("恢复返回了不同会话身份，已停止发送");
+        spawnMode = result.spawnMode;
       }
-      await ledger.update(deviceId, launchId, { phase: "ready", error: undefined });
+      await ledger.update(deviceId, launchId, { phase: "ready", spawnMode, error: undefined });
       this.#invalidateCatalog();
     } catch (error) {
       // A failed process reattach does not invalidate historically confirmed
@@ -2752,14 +4405,65 @@ export class HostService {
     }
   }
 
+  async #codexHistoryRoute(sessionId: string) {
+    await this.#catalogWithCache();
+    const route = this.#codexHistory.route(sessionId);
+    if (!route) throw new ActivationError("session_not_found", "找不到这个 Codex 历史会话，请刷新目录");
+    return route;
+  }
+
+  async #resumeCodexHistory(deviceId: string, requestId: string, id: string, mode: CodexLaunchMode | undefined,
+    context: AgentActivateContext, requireLaunch: (kind: AgentKind) => () => void): Promise<void> {
+    const route = await this.#codexHistoryRoute(id);
+    if (route.archived) throw new ActivationError("session_not_found", "请先恢复这个已归档会话");
+    const candidates = this.#codexRuntimes(route.store);
+    const live = candidates.filter(runtime => runtime.servingActivation(route.threadId));
+    if (live.length > 1) throw new SessionArchiveError("session_busy", "无法确认 Codex 当前运行连接");
+    const selected = mode ? candidates.find(runtime => codexMode(runtime.kind) === mode)
+      : live[0] ?? (candidates.length === 1 ? candidates[0] : undefined);
+    if (!selected) throw new ActivationError("agent_unsupported", candidates.length > 1 && mode === undefined
+      ? "请选择 Codex 启动方式" : "所选 Codex 启动方式无法读取该会话");
+    const current = requireLaunch(selected.kind);
+    const requireCurrent = () => {
+      current();
+      if (!this.#unifiedCodex(deviceId) || !this.#codexRuntimes(route.store).includes(selected)) throw new AgentLaunchRevoked();
+    };
+    requireCurrent();
+    if (live[0] === selected) {
+      this.#sendActivated(deviceId, requestId, selected.kind, selected.servingActivation(route.threadId)!, id);
+      return;
+    }
+    // Never end another connection to satisfy a mode choice. A loaded peer may
+    // still be holding the writer even when its UI/turn looks idle.
+    if (live.length || !(await Promise.all(candidates.filter(peer => peer !== selected)
+      .map(peer => peer.confirmsNotLoaded(route.threadId)))).every(Boolean)) {
+      throw new SessionArchiveError("session_busy", "Codex 会话仍在另一种启动方式中打开");
+    }
+    await selected.assertResumableHistory(route.threadId);
+    requireCurrent();
+    // The native writer lock remains the final authority if a writer arrived
+    // between the observation and resume (including clients outside Orbis).
+    const activated = await selected.activateNative({ type: "resume", sessionId: route.threadId }, { ...context, requireCurrent });
+    this.#invalidateCatalog();
+    this.#sendActivated(deviceId, requestId, selected.kind, activated, id);
+  }
+
   /** §8 的四个请求。所有失败都走 `protocol.error` 并带回 `requestId`，不静默吞。 */
   async #handleSessionRequest(
     deviceId: string,
     message: Extract<DeviceE2ePayload, { type: "session.list" | "session.browse" | "session.activate" | "session.archive" }>,
   ): Promise<void> {
     const requestId = message.requestId;
+    if (!this.#allowsDeviceRequest(deviceId, message)) { this.#rejectAgentFeature(deviceId, message); return; }
+    const isOpenClaw = message.type === "session.activate"
+      ? (message.target.type === "resume" ? resumeAgentKind(message.target) : message.target.agentKind) === OPENCLAW_KIND
+      : message.type === "session.archive" && message.agentKind === OPENCLAW_KIND;
+    const sourceCurrent = isOpenClaw ? this.#sourceCurrent(OPENCLAW_KIND) : () => true;
+    const requestLink = this.#links.get(deviceId), requestEpoch = this.#deviceViewEpochs.get(deviceId);
+    const openClawCurrent = () => sourceCurrent() && !!requestLink?.active && requestLink === this.#links.get(deviceId) &&
+      requestEpoch === this.#deviceViewEpochs.get(deviceId) && this.#allowsDeviceRequest(deviceId, message);
     const sharedOperationId = message.type === "session.activate" ? this.#beginSharedOperation("session.activate",
-      message.target.type === "new" ? message.target.agentKind : null, message.target.type === "resume" ? message.target.sessionId : null)
+      message.target.agentKind ?? null, message.target.type === "resume" ? message.target.sessionId : null)
       : message.type === "session.archive" ? this.#beginSharedOperation("session.archive", message.agentKind, message.sessionId) : undefined;
     this.#settleSharedOperation(sharedOperationId, "running");
     let sharedOperationFailed = false;
@@ -2769,14 +4473,37 @@ export class HostService {
     const receipted = message.type === "session.archive" || message.type === "session.activate";
     const operationRuntimeId = message.type === "session.archive" ? message.sessionId : message.type === "session.activate"
       ? message.target.type === "resume" ? message.target.sessionId : message.target.agentKind === DSH_DESKTOP_KIND ? "dsh-desktop:launch"
-        : message.target.agentKind === KIMI_KIND ? "kimi-code:launch" : this.#identity.hostId
+        : isKimiKind(message.target.agentKind) ? `kimi-code:${message.target.agentKind}:launch` : message.target.agentKind === OPENCLAW_KIND ? "openclaw:launch" : message.target.agentKind === "hermes" ? "hermes:launch"
+        : message.target.agentKind === OPENCODE_KIND ? `${OPENCODE_RUNTIME_PREFIX}launch` : this.#identity.hostId
       : this.#identity.hostId;
     // Scope receipts for gated runtimes before a device reconnects with an older build.
-    const receiptRuntimeId = allowsRuntime(3, operationRuntimeId) ? this.#identity.hostId : operationRuntimeId;
+    const receiptRuntimeId = allowsRuntime(deviceAgentView(), operationRuntimeId) ? this.#identity.hostId : operationRuntimeId;
     if (receipted) this.#deviceViewFacts.accepted(deviceId, { operationId: requestId, runtimeId: receiptRuntimeId, requestId });
     if (message.type === "session.activate") { this.#activationsPending++; this.refreshHostFacts(); }
     this.#options.log?.(`[debug] 收到 ${message.type}（requestId=${requestId}）`);
     try {
+      if (message.type === "session.archive" && isCodexHistoryId(message.sessionId)) {
+        const link = this.#links.get(deviceId), epoch = this.#deviceViewEpochs.get(deviceId);
+        const route = await this.#codexHistoryRoute(message.sessionId);
+        const candidates = this.#codexRuntimes(route.store);
+        const live = candidates.filter(runtime => runtime.servingActivation(route.threadId));
+        const selected = live[0] ?? candidates[0];
+        if (!selected) throw new ActivationError("agent_unsupported", "没有可读取该历史的 Codex 连接");
+        if (live.length > 1 || !(await Promise.all(candidates.filter(peer => peer !== selected)
+          .map(peer => peer.confirmsNotLoaded(route.threadId)))).every(Boolean)) {
+          throw new SessionArchiveError("session_busy", "无法确认 Codex 会话可以归档");
+        }
+        const current = this.#sourceCurrent(selected.kind);
+        const requireCurrent = () => {
+          if (!current() || this.#links.get(deviceId) !== link || !link?.active || this.#deviceViewEpochs.get(deviceId) !== epoch
+            || !this.#unifiedCodex(deviceId) || !this.#codexRuntimes(route.store).includes(selected)) throw new AgentLaunchRevoked();
+        };
+        requireCurrent();
+        try { await selected.setNativeArchived(route.threadId, message.archived, requireCurrent); }
+        finally { this.#invalidateCatalog(); }
+        this.#publishCodexArchive(selected, route.threadId, message.archived, { deviceId, requestId });
+        return;
+      }
       if (message.type === "session.archive") {
         const backend = this.#backends.find((candidate) => candidate.kind === message.agentKind && candidate.isReady());
         if (backend === undefined) throw new ActivationError("agent_unsupported", "对应的 agent 后端未就绪");
@@ -2786,7 +4513,8 @@ export class HostService {
           // Even a failed native call can unload a thread or leave a completed file move.
           this.#invalidateCatalog();
         }
-        this.#broadcastDeviceMessage({
+        if (backend instanceof CodexRuntime) this.#publishCodexArchive(backend, backend.nativeHistoryId(message.sessionId), message.archived, { deviceId, requestId });
+        else this.#broadcastDeviceMessage({
           type: "session.archive.changed", requestId,
           agentKind: message.agentKind, sessionId: message.sessionId, archived: message.archived,
         });
@@ -2803,7 +4531,7 @@ export class HostService {
         // 这里按 TTL 缓存 + 合并并发请求：同一时刻的多个 `session.list` 共享同一次扫描。
         const [{ sessions, cached }, providers, projectPages, projectlessRoots] = await Promise.all([
           this.#catalogWithCache(),
-          Promise.all(this.#backends.filter((backend) => backend.isReady()).map(async (backend) => {
+          Promise.all(this.#backends.filter((backend) => backend.isReady() && allowsAgent(this.#agentView(deviceId), backend.kind)).map(async (backend) => {
             try {
               const provider = await backend.currentProvider?.();
               return provider === undefined ? [] : [{ agentKind: backend.kind, provider }];
@@ -2844,15 +4572,18 @@ export class HostService {
           `${project.projectId ?? project.name}\u0000${process.platform === "win32" ? project.cwd.toLowerCase() : project.cwd}`, project,
         ] as const)).values()].slice(0, 120);
         const projectlessWorkspaceRoot = projectlessRoots.find((root): root is string => typeof root === "string" && root.length > 0);
+        const currentProviders = providers.flat();
+        this.#hostStateFacts.catalogProviders(currentProviders);
+        const view = this.#unifiedCodex(deviceId) ? this.#hostStateFacts.catalogView(hiddenKinds(this.#agentView(deviceId)), true) : { sessions, currentProviders };
         const payload = {
           type: "session.list.result" as const,
           ...(nativeProjects.length === 0 ? {} : { nativeProjects }),
           ...(projectlessWorkspaceRoot === undefined ? {} : { projectlessWorkspaceRoot }),
           requestId,
-          sessions: sessions.filter(row => allowsAgentIdentity(this.#agentView(deviceId), row)).slice(0, 2_000).map(entry => ({ ...entry, hostname: localHostname })),
-          currentProviders: providers.flat(),
+          sessions: (view.sessions ?? []).filter(row => this.#unifiedCodex(deviceId) || allowsAgentIdentity(this.#agentView(deviceId), row))
+            .slice(0, 2_000).map(entry => ({ ...entry, hostname: localHostname })),
+          currentProviders: (view.currentProviders ?? []).slice(0, 2),
         };
-        this.#hostStateFacts.catalogProviders(payload.currentProviders);
         this.refreshHostFacts();
         this.#options.log?.(
           `[debug] 回 session.list.result：${payload.sessions.length} 条，${JSON.stringify(payload).length} 字节${cached ? "（命中缓存）" : ""}`,
@@ -2862,8 +4593,10 @@ export class HostService {
       }
       if (message.type === "session.browse") {
         // hasSessions 需要 cwd 集合：跳过逐文件读取，只扫每目录最新一个。
-        const { cwds } = await listPiSessions({ summaries: false, ...(this.#options.sessionsRoot === undefined ? {} : { root: this.#options.sessionsRoot }) });
-        const result = await browseDirectory(message.path, cwds);
+        const piCurrent = this.#sourceCurrent("pi");
+        const pi = piCurrent() ? await listPiSessions({ summaries: false, ...(this.#options.sessionsRoot === undefined ? {} : { root: this.#options.sessionsRoot }) }) : undefined;
+        let result = await browseDirectory(message.path, piCurrent() ? pi?.cwds ?? new Set() : new Set());
+        if (pi && !piCurrent()) result = { ...result, entries: result.entries.map(entry => ({ ...entry, hasSessions: false })) };
         this.#sendToDevice(deviceId, {
           type: "session.browse.result",
           requestId,
@@ -2877,24 +4610,50 @@ export class HostService {
       // - new 按 agentKind 点名后端，没这个后端就是 agent_unsupported；
       // - resume 按装配顺序（Pi → Codex）逐个问，session_not_found = 不归它管。
       const target = message.target;
-      if (target.type === "new" && target.agentKind === KIMI_KIND) throw new ActivationError("agent_unsupported", "请使用可恢复的 Kimi Code 启动请求");
-      if (target.type === "resume" && isKimiId(target.sessionId) && target.agentKind !== undefined && target.agentKind !== KIMI_KIND)
+      const link = this.#links.get(deviceId), epoch = this.#deviceViewEpochs.get(deviceId);
+      const requireLaunch = (kind: AgentKind) => {
+        const source = this.#sourceCurrent(kind);
+        return () => {
+          if (kind === OPENCLAW_KIND ? !openClawCurrent() : !source() || !link?.active || link !== this.#links.get(deviceId) || epoch !== this.#deviceViewEpochs.get(deviceId))
+            throw new AgentLaunchRevoked();
+        };
+      };
+      if (target.type === "new" && isKimiKind(target.agentKind)) throw new ActivationError("agent_unsupported", "请使用可恢复的 Kimi Code 启动请求");
+      const legacyDesktopId = target.type === "resume" && target.sessionId.startsWith("kimi-code:desktop-");
+      if (target.type === "resume" && target.agentKind !== undefined && isAgyId(target.sessionId) !== (target.agentKind === AGY_KIND))
+        throw new ActivationError("session_not_found", "Antigravity 会话身份不匹配");
+      if (target.type === "resume" && isKimiId(target.sessionId) && target.agentKind !== undefined && target.agentKind !== kimiKindFromId(target.sessionId)
+        && !(legacyDesktopId && target.agentKind === KIMI_KIND))
         throw new ActivationError("session_not_found", "会话与 Agent 类型不一致");
       const context = {
         deviceId,
+        legacyCodexSpawn: message.spawnMode === undefined || !this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_EXPLICIT_TUI),
         ...(message.spawnMode !== undefined ? { spawnMode: message.spawnMode }
           : target.type === "resume" && isKimiId(target.sessionId) ? { spawnMode: "headless" as const } : {}),
       };
+      if (target.type === "resume" && isCodexHistoryId(target.sessionId)) {
+        await this.#resumeCodexHistory(deviceId, requestId, target.sessionId, message.codexLaunchMode, context, requireLaunch);
+        return;
+      }
       if (target.type === "new") {
+        const requireCurrent = requireLaunch(target.agentKind);
+        requireCurrent();
+        if (target.agentKind === AGY_KIND) throw new ActivationError("agent_unsupported", "请使用支持可恢复启动的 App 创建 Antigravity 会话");
+        if (target.agentKind === OPENCLAW_KIND) throw new ActivationError("agent_unsupported", "请使用支持可恢复启动的 App 创建 OpenClaw 会话");
+        if ((target.agentKind === "hermes" || target.agentKind === OPENCODE_KIND) && !this.#backends.some(backend => backend.kind === target.agentKind && backend.isReady())) {
+          if (!isAbsolute(target.cwd) || !await stat(target.cwd).then(info => info.isDirectory(), () => false)) throw new ActivationError("cwd_missing", "请选择电脑上存在的绝对工作目录");
+          const current = this.#sourceCurrent(target.agentKind);
+          await this.#ensureSharedAgent(target.agentKind, () => current() && !!link?.active && link === this.#links.get(deviceId) && epoch === this.#deviceViewEpochs.get(deviceId));
+        }
         let backend = this.#backends.find((candidate) => candidate.kind === target.agentKind);
+        if ((backend === undefined || !backend.isReady()) && target.agentKind === "codex") backend = await this.#ensureManagedCodex("codex");
         if ((backend === undefined || !backend.isReady()) && target.agentKind === "codexDesktop") {
           try {
-            const runtime = await this.#options.ensureCodexDesktop?.();
+            const runtime = await this.#ensureManagedCodex("codexDesktop");
             if (runtime !== undefined) {
-              this.attachCodexDesktopRuntime(runtime);
               backend = this.#backends.find((candidate) => candidate.kind === target.agentKind);
             }
-          } catch (error) { throw new ActivationError("agent_unsupported", `Codex 桌面版启动或接入失败：${describeError(error)}`); }
+          } catch (error) { throw new ActivationError("agent_unsupported", `Codex Desktop 启动或接入失败：${describeError(error)}`); }
         }
         if ((backend === undefined || !backend.isReady()) && (target.agentKind === "dsh" || target.agentKind === "dshDesktop")) {
           const kind = target.agentKind;
@@ -2912,34 +4671,49 @@ export class HostService {
             target.agentKind === "codex"
               ? "Codex 后端未启用：请用 `orbis host --codex` 启动"
               : target.agentKind === "codexDesktop"
-                ? "Codex 桌面版未安装，或 Host 无法启动并接入它"
+                ? "Codex Desktop 未安装，或 Host 无法启动并接入它"
               : target.agentKind === "dsh" ? "DeepSeek Harness 未安装，或 Host 无法启动并接入它"
-              : target.agentKind === "dshDesktop" ? this.#options.dshDesktopStatus?.()?.reason ?? "DeepSeek 桌面版不可用" : "未知的 agent 类型",
+              : target.agentKind === "dshDesktop" ? this.#options.dshDesktopStatus?.()?.reason ?? "DeepSeek Desktop 不可用"
+              : "未知的 agent 类型",
           );
         }
         if (!backend.isReady()) {
           throw new ActivationError("agent_unsupported", `${backend.kind} 后端未就绪`);
         }
-        const activated = await backend.activate({ type: "new", cwd: target.cwd }, context);
+        requireCurrent();
+        const activated = await backend.activate({ type: "new", cwd: target.cwd }, { ...context, requireCurrent });
         // 新建会话会改变目录（Codex 多一条活跃 thread、Pi 多一个会话文件）：
         // 让缓存立刻失效，否则手机在这 5s 内重新拉目录还是旧列表。
         this.#invalidateCatalog();
         this.#sendActivated(deviceId, requestId, backend.kind, activated);
         return;
       }
-      const resumeKind = target.agentKind ?? (isKimiId(target.sessionId) ? KIMI_KIND : target.sessionId.startsWith("codex-desktop:") ? "codexDesktop"
-        : target.sessionId.startsWith("dsh-desktop:") ? "dshDesktop" : target.sessionId.startsWith("dsh:") ? "dsh" : undefined);
-      if (resumeKind === KIMI_KIND && !this.#options.kimiCodeRuntime?.isReady())
-        throw new ActivationError("agent_unsupported", this.#options.kimiCodeRuntime?.reason ?? "Kimi Code Web 未连接");
+      const resumeKind = resumeAgentKind(target);
+      if (resumeKind === AGY_KIND && !this.#agy?.isReady()) {
+        const current = requireLaunch(AGY_KIND);
+        await this.#ensureAgyReady(() => { try { current(); return true; } catch { return false; } });
+      }
+      if (isKimiKind(resumeKind) && !this.#kimi[resumeKind]?.isReady()) {
+        const current = this.#sourceCurrent(resumeKind);
+        await this.#ensureKimiReady(resumeKind, () => current() && link?.active !== undefined && link === this.#links.get(deviceId) && epoch === this.#deviceViewEpochs.get(deviceId), target.sessionId);
+      }
+      if ((resumeKind === "hermes" || resumeKind === OPENCODE_KIND || resumeKind === OPENCLAW_KIND) &&
+          !this.#backends.some(backend => backend.kind === resumeKind && backend.isReady())) {
+        if (resumeKind === OPENCLAW_KIND && this.#openClaw && !this.#openClaw.matchesSessionSource(target.sessionId))
+          throw new ActivationError("session_not_found", openClawAdvice.no_session);
+        const current = this.#sourceCurrent(resumeKind);
+        await this.#ensureSharedAgent(resumeKind, resumeKind === OPENCLAW_KIND ? openClawCurrent
+          : () => current() && !!link?.active && link === this.#links.get(deviceId) && epoch === this.#deviceViewEpochs.get(deviceId));
+      }
+      if (resumeKind === "codex" && this.#backends.every(backend => backend.kind !== "codex" || !backend.isReady())) await this.#ensureManagedCodex("codex");
       if (resumeKind === "codexDesktop" && this.#backends.every(backend => backend.kind !== "codexDesktop" || !backend.isReady())) {
         try {
-          const runtime = await this.#options.ensureCodexDesktop?.();
-          if (runtime !== undefined) this.attachCodexDesktopRuntime(runtime);
-          if (!runtime?.isReady()) throw new Error("Codex 桌面版没有完成 app-server 握手");
-        } catch (error) { throw new ActivationError("agent_unsupported", `Codex 桌面版启动或接入失败：${describeError(error)}`); }
+          const runtime = await this.#ensureManagedCodex("codexDesktop");
+          if (!runtime?.isReady()) throw new Error("Codex Desktop 没有完成 app-server 握手");
+        } catch (error) { throw new ActivationError("agent_unsupported", `Codex Desktop 启动或接入失败：${describeError(error)}`); }
       }
       if ((resumeKind === "dsh" || resumeKind === "dshDesktop") && this.#backends.every(backend => backend.kind !== resumeKind || !backend.isReady())) {
-        const product = resumeKind === "dsh" ? "DeepSeek Harness" : "DeepSeek 桌面版";
+        const product = resumeKind === "dsh" ? "DeepSeek Harness" : "DeepSeek Desktop";
         try {
           const runtime = await this.#ensureDshRuntime(false, resumeKind);
           if (!runtime?.isReady()) throw new Error(`${product} 没有完成握手`);
@@ -2949,11 +4723,14 @@ export class HostService {
         }
       }
       for (const backend of this.#backends) {
-        if (!backend.isReady()) continue;
+        if (!backend.isReady() || !allowsAgent(this.#agentView(deviceId), backend.kind)) continue;
         if (resumeKind !== undefined && backend.kind !== resumeKind) continue;
-        if (resumeKind === undefined && (backend.kind === "codexDesktop" || backend.kind === "dshDesktop" || backend.kind === KIMI_KIND)) continue;
+        if (resumeKind === undefined && (backend.kind === "codexDesktop" || backend.kind === "dshDesktop" || isKimiKind(backend.kind) || backend.kind === OPENCLAW_KIND || backend.kind === "hermes" || backend.kind === OPENCODE_KIND || backend.kind === AGY_KIND)) continue;
         try {
-          const activated = await backend.activate({ type: "resume", sessionId: target.sessionId }, context);
+          const requireCurrent = requireLaunch(backend.kind);
+          requireCurrent();
+          const activated = await backend.activate({ type: "resume", sessionId: target.sessionId }, { ...context, requireCurrent });
+          if (backend.kind === OPENCLAW_KIND) requireCurrent();
           // 恢复会话会把它带进活跃 thread 目录（Codex），同样要失效缓存。
           this.#invalidateCatalog();
           this.#sendActivated(deviceId, requestId, backend.kind, activated);
@@ -2963,18 +4740,15 @@ export class HostService {
           throw error;
         }
       }
-      throw new ActivationError("session_not_found", `找不到会话 ${target.sessionId}（可能已被删除）`);
+      throw new ActivationError("session_not_found", isOpenClaw ? openClawAdvice.no_session : `找不到会话 ${target.sessionId}（可能已被删除）`);
     } catch (error) {
       sharedOperationFailed = true;
       const code = error instanceof ActivationError || error instanceof SessionArchiveError ? error.code : "session_request_failed";
       failureCode = code;
-      this.#sendToDevice(deviceId, {
-        type: "protocol.error",
-        code,
-        message: describeError(error),
-        requestId,
-      });
-      this.#options.log?.(`设备 ${deviceId} 的会话请求失败（${message.type}）：${describeError(error)}`);
+      const detail = isOpenClaw && message.type === "session.activate" && !(error instanceof ActivationError)
+        ? openClawAdvice.resume_unconfirmed : describeError(error);
+      if (!isOpenClaw || openClawCurrent()) this.#sendToDevice(deviceId, { type: "protocol.error", code, message: detail, requestId });
+      this.#options.log?.(`设备 ${deviceId} 的会话请求失败（${message.type}）：${detail}`);
     } finally {
       this.#settleSharedOperation(sharedOperationId, sharedOperationFailed ? "failed" : "succeeded");
       if (receipted) this.#deviceViewFacts.settled(deviceId, {
@@ -2998,8 +4772,9 @@ export class HostService {
   #handleSessionReady(deviceId: string, kind: PathKind, active: PathKind, change: PathChange): void {
     // Features belong to the App process on the other end; a new handshake may be a different (older) build.
     const previousView = this.#agentView(deviceId);
+    const previousUnifiedCodex = this.#unifiedCodex(deviceId);
     this.#deviceFeatures.delete(deviceId);
-    if (previousView !== this.#agentView(deviceId)) this.#deviceViewEpochs.set(deviceId, randomUUID());
+    if (previousUnifiedCodex || previousView !== this.#agentView(deviceId)) this.#deviceViewEpochs.set(deviceId, randomUUID());
     this.#fieldTraffic.release(deviceId);
     this.#toolContentService.releaseDevice(deviceId); this.#toolInventory.closeOwner(deviceId);
     this.#fileChanges.releaseDevice(deviceId); this.#changeSubscribers.delete(deviceId);
@@ -3079,23 +4854,38 @@ export class HostService {
   }
 
   #encodeForDevice(deviceId: string, message: object): Buffer {
-    const { runtimeId } = message as { runtimeId?: string };
+    const outgoing = message as Partial<Extract<RelayToDeviceMessage, { type: "runtime.event" }>>;
+    const { runtimeId } = outgoing;
+    if (outgoing.type === "runtime.event" && outgoing.event?.type === "runtime.capabilities") {
+      const { event } = outgoing;
+      message = { ...message, event: { ...event, capabilities: { commands: event.capabilities.commands.filter(command => this.#allowsCloseCapability(deviceId, command.name)) } } };
+    }
     const scope = runtimeId === undefined ? undefined : this.#agentFacts.scopeOf(runtimeId);
     const codex = runtimeId !== undefined && this.#isCodexRuntime(runtimeId);
     const rich = this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_MESSAGE_RENDER) === true;
     const identity = scope?.kind === "agent" ? this.#agentStateRegistry.read(scope, "identity")?.value as { cwd?: string } | undefined : undefined;
-    const cwd = codex ? identity?.cwd : undefined;
+    // A remote Gateway's cwd is a label, not permission to open the same path on this Host.
+    const cwd = runtimeId?.startsWith(OPENCLAW_PREFIX) || runtimeId?.startsWith("hermes:") ? undefined : identity?.cwd;
     const backend = codex && rich && scope?.kind === "agent" ? this.#backends.find(candidate => candidate.kind === scope.key.agentKind) as CodexRuntime | undefined : undefined;
     const rendered = this.#deviceMessageRendering.project(deviceId, message, { rich, codex, ...(cwd === undefined ? {} : { cwd }),
       ...(backend && runtimeId ? { generatedImagePath: (id: string) => backend.generatedImagePath?.(runtimeId, id) } : {}) });
+    const claudeSendNow = this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) === true;
     return this.#encodeMeasured(this.#compactStateSubscriptions.supportsSharedContent(deviceId)
-      ? (rich ? this.#richSessionWireContent : this.#sessionWireContent).project(projectCompactDeviceMessage(rendered), rich ? deviceId : undefined) : rendered);
+      ? (rich ? this.#richSessionWireContent : this.#sessionWireContent).project(projectCompactDeviceMessage(rendered), rich ? deviceId : undefined)
+      : rendered, { claudeSendNow });
+  }
+
+  #allowsCloseCapability(deviceId: string, name: string): boolean {
+    const features = this.#deviceFeatures.get(deviceId);
+    if (name === RUNTIME_VIEW_CLOSE_CAPABILITY) return features?.has(RUNTIME_CLOSE_FEATURE) === true && features.has(RUNTIME_VIEW_CLOSE_FEATURE);
+    if (name === RUNTIME_CLOSE_CAPABILITY) return features?.has(RUNTIME_CLOSE_FEATURE) === true;
+    return true;
   }
 
   readTransportFields(): ReturnType<FieldTrafficMeter["snapshot"]> { return this.#fieldTraffic.snapshot(); }
 
-  #encodeMeasured(message: object): Buffer {
-    const payload = encodeDeviceMessage(message);
+  #encodeMeasured(message: object, options?: DeviceMessageProjectionOptions): Buffer {
+    const payload = encodeDeviceMessage(message, options);
     this.#measurePayload(payload, message); return payload;
   }
 
@@ -3108,7 +4898,7 @@ export class HostService {
       type.includes(".page") || event?.range === "history" || event?.range === "catchup" ? "range" :
         event?.selection === "snapshot" ? "recovery" : Array.isArray(object.unchanged) && object.unchanged.length ? "reconcile" :
           type.includes("snapshot") || type.includes("result") ? "read" : "producer";
-    this.#fieldTraffic.record(payload, { backend: runtime?.kind === "agent" ? runtime.key.agentKind : isKimiId(object.runtimeId) ? KIMI_KIND : "host", messageType: type, reason });
+    this.#fieldTraffic.record(payload, { backend: runtime?.kind === "agent" ? runtime.key.agentKind : kimiKindFromId(object.runtimeId) ?? "host", messageType: type, reason });
   }
 
   #sendToDevice(deviceId: string, message: RelayToDeviceMessage): void {
@@ -3176,9 +4966,16 @@ export class HostService {
       sequence: this.#nextEventSequence(runtimeId, channelForDeviceMessage({ type: "runtime.event", event })), event };
   }
 
-  #publishRuntimeEvent(runtimeId: string, event: RuntimeEvent): void {
+  #isCurrentCodexSource(runtimeId: string, event: Extract<RuntimeEvent, { type: "session.patch" | "session.snapshot" }>,
+    producer?: CodexRuntime): boolean {
+    if (!producer || !event.source || this.#backends.find(backend => backend.isReady() && backend.ownsRuntime(runtimeId)) !== producer) return false;
+    const current = producer.conversationSource(runtimeId, event.sessionId);
+    return current?.epoch === event.source.epoch && current.seq === event.source.seq && current.ready === event.source.ready;
+  }
+
+  #publishRuntimeEvent(runtimeId: string, event: RuntimeEvent, codex?: CodexRuntime): void {
     if (this.#isCodexRuntime(runtimeId)) this.#deviceMessageRendering.observe(runtimeId, event);
-    if (!isKimiId(runtimeId)) this.#fileChangeTurns.observe(runtimeId, event);
+    if (!isKimiId(runtimeId) && !isAgyId(runtimeId) && !runtimeId.startsWith(OPENCLAW_PREFIX)) this.#fileChangeTurns.observe(runtimeId, event);
     if (event.type === "tool.activity") return;
     if (event.type === "session.tools.produced") {
       this.#countToolTraffic(runtimeId, "summaryJsonBytes", Buffer.byteLength(JSON.stringify(event.page), "utf8"));
@@ -3193,11 +4990,23 @@ export class HostService {
       const displaced = this.#agentFacts.displacedRuntime(runtimeId, event.metadata);
       if (displaced) this.#markRuntimeOffline(displaced.runtimeId, "replaced_by_new_runtime");
     }
-    if (event.type === "session.snapshot") { this.#sessionSync.handleEvent(runtimeId, event); return; }
+    if (event.type === "session.snapshot") {
+      this.#sessionSync.handleEvent(runtimeId, event, event.range === "preview" && this.#isCurrentCodexSource(runtimeId, event, codex));
+      return;
+    }
     if (event.type === "session.patch") {
       this.#countToolTraffic(runtimeId, "bodyJsonBytes", Buffer.byteLength(JSON.stringify(event.live?.messages ?? []), "utf8"));
       let rejectionReason: string | undefined;
       if (!this.#acceptConversation(runtimeId, event, reason => { rejectionReason = reason; })) {
+        if (rejectionReason?.startsWith("registry_source_epoch_limit:") &&
+          this.#isCurrentCodexSource(runtimeId, event, codex)) {
+          // Don't serve the old cached preview after a confirmed native boundary.
+          // Forward only the existing unknown boundary, never a rejected ready patch.
+          const scope = this.#agentFacts.scopeOf(runtimeId);
+          if (scope && this.#conversationState.hasBaseline(scope)) this.#invalidateConversationBaseline(runtimeId, event, rejectionReason);
+          if (!event.source.ready) this.#broadcastDeviceMessage(this.#runtimeEventMessage(runtimeId, event));
+          return;
+        }
         if (["patch_baseline_mismatch", "handshake_base_mismatch", "unknown_patch_base_mismatch", "unknown_epoch_base_mismatch"]
             .includes(rejectionReason ?? "")) this.#invalidateConversationBaseline(runtimeId, event, rejectionReason!);
         if (rejectionReason !== "inactive_conversation_source") this.#loopback?.sendResync(runtimeId, "model_baseline_required");
@@ -3231,24 +5040,34 @@ export class HostService {
     if (event.type === "interaction.resolved" || event.type === "interaction.cancelled") {
       this.#recordAgentDiagnostic(runtimeId, "interaction", event.type === "interaction.resolved" ? "Interaction resolved" : "Interaction cancelled");
       const wasPending = this.#interactionIds.get(runtimeId)?.delete(event.requestId);
+      this.#notifications.interactionTerminated(runtimeId, event.requestId);
       // App responses already have an in-place ledger summary (ADR-0049 §6.5).
       // Consume the terminal identity even when no additional banner is needed.
       if (wasPending && !(event.type === "interaction.resolved" && event.source === "remote")) {
-        const failed = event.type === "interaction.cancelled" && event.reason === "timeout";
+        const reason = event.type === "interaction.cancelled" ? event.reason : undefined;
         this.#notifications.outcome(runtimeId, { code: "interaction.result", occurrenceId: event.requestId,
-          scope: { requestId: event.requestId }, lifecycle: "outcome", severity: failed ? "warning" : "info",
-          message: event.type === "interaction.resolved" ? "交互已在电脑端完成"
-            : event.reason === "timeout" ? "交互已超时" : "交互已取消" });
+          scope: { requestId: event.requestId }, lifecycle: "outcome",
+          severity: reason === undefined || reason === "cancelled" ? "info" : "warning",
+          message: reason === undefined ? "交互已在电脑端完成" : {
+            cancelled: "交互请求已取消",
+            timeout: "交互请求已超时",
+            disconnected: "交互请求因连接断开而取消",
+            owner_closed: "电脑端已结束此交互",
+          }[reason],
+          // Disconnect and owner close keep the legacy cancellation lifetime.
+          displayMs: reason === "timeout" ? 30_000 : 8_000,
+        });
       }
     }
     if (event.type === "command.result" || (event.type === "runtime.error" && event.commandId !== undefined)) {
       const owner = this.#commandOwners.receive(runtimeId, event);
       if (owner !== undefined) {
-        // Retain the bounded receipt for duplicate terminal replies and device ownership.
+        // Keep the device-scoped fallback for legacy clients and absent request cards; details stay in the receipt.
         if (owner.requestId !== undefined && (event.type === "runtime.error" || !event.ok && event.status !== "pending")) {
-          this.#notifications.outcome(runtimeId, { code: "interaction.submit", occurrenceId: event.commandId!,
-            scope: { requestId: owner.requestId, commandId: event.commandId! }, lifecycle: "outcome", severity: "error",
-            message: event.type === "runtime.error" ? event.message : event.error ?? "回答未送达，请重新提交。" }, owner.deviceId);
+          const uncertain = event.type === "command.result" && (event.status === "unconfirmed" || event.status === "cancelled");
+          this.#notifications.outcome(runtimeId, { code: uncertain ? "interaction.submit" : "interaction.submit.rejected",
+            occurrenceId: event.commandId!, scope: { requestId: owner.requestId, commandId: event.commandId! }, lifecycle: "outcome",
+            severity: uncertain ? "warning" : "error", message: uncertain ? "回答结果未确认" : "提交失败" }, owner.deviceId);
         }
         this.#deviceViewFacts.settled(owner.deviceId, {
           operationId: event.commandId!,
@@ -3270,17 +5089,17 @@ export class HostService {
 
   readonly #pushWakeReceipts = new PushWakeReceipts();
   #wakeDevices(category: "task-completed" | "approval-requested", eventId: string, runtimeId: string, sessionId?: string): void {
-    if (!this.#pushWakeReceipts.observe(category, eventId)) return;
+    if ((runtimeId.startsWith(OPENCLAW_PREFIX) || runtimeId.startsWith("hermes:")) || !this.#pushWakeReceipts.observe(category, eventId)) return;
     // APNS-L19: capture each phone's interest at the semantic edge. Defer the
     // reachability probe until the event has been queued for its E2E recipients.
-    const recipients = this.#store.devices.filter(device => !device.revoked && allowsRuntime(this.#agentView(device.deviceId), runtimeId)).map(device => ({ device,
+    const recipients = this.#store.devices.filter(device => !device.revoked && this.#allowsDeviceRuntime(device.deviceId, runtimeId)).map(device => ({ device,
       link: this.#links.get(device.deviceId), interest: this.#historyInterests.get(device.deviceId) }));
     queueMicrotask(() => {
       void Promise.all(recipients.map(async ({ device, link, interest }) => {
         const watching = interest === undefined || interest !== null && interest.runtimeId === runtimeId && interest.sessionId === sessionId;
         if (watching && await link?.confirmNotificationReachability()) return undefined;
         // Unpair/replacement may race the probe. Never revive an old recipient.
-        return allowsRuntime(this.#agentView(device.deviceId), runtimeId) && this.#store.devices.some(current => current.deviceId === device.deviceId && !current.revoked && current.pskRoot === device.pskRoot)
+        return this.#allowsDeviceRuntime(device.deviceId, runtimeId) && this.#store.devices.some(current => current.deviceId === device.deviceId && !current.revoked && current.pskRoot === device.pskRoot)
           ? device.deviceId : undefined;
       })).then(ids => this.#sendPushWake(category, eventId, ids.filter((id): id is string => id !== undefined)))
         .catch(error => this.#options.log?.(`APNs routing failed: ${describeError(error)}`));
@@ -3307,7 +5126,13 @@ export class HostService {
   #broadcastDeviceMessage(message: RelayToDeviceMessage): void {
     if (message.type === "runtime.offline") this.#deviceMessageRendering.releaseRuntime(message.runtimeId);
     if (message.type === "runtime.online" || message.type === "runtime.offline") this.refreshHostFacts();
-    const visible = (id: string) => projectAgentMessage(this.#agentView(id), message) !== undefined;
+    // Negotiated devices receive catalog identity alongside the unchanged wire
+    // identity, not instead of it. A broadcast cannot share those bytes.
+    if (message.type === "runtime.online" || message.type === "runtime.event" && message.event.type === "runtime.metadata") {
+      for (const id of this.#links.keys()) this.#sendToDevice(id, message);
+      return;
+    }
+    const visible = (id: string) => this.#visibleTo(id, message) !== undefined;
     const chatEvent = message.type === "runtime.event" && ["session.patch", "session.snapshot", "message.started", "message.delta",
       "message.finished", "turn.started", "turn.finished", "tool.started", "tool.updated", "tool.finished"].includes(message.event.type);
     if (message.type === "runtime.event" && chatEvent) {
@@ -3323,16 +5148,14 @@ export class HostService {
       }
       return;
     }
-    const payload = encodeDeviceMessage(message);
     if (message.type === "runtime.event" && message.event.type === "runtime.capabilities") {
-      for (const [deviceId, link] of this.#links) {
+      for (const deviceId of this.#links.keys()) {
         if (this.#compactStateSubscriptions.owns(deviceId, message.runtimeId, "capabilities")) continue;
-        if (!visible(deviceId)) continue;
-        try { this.#measurePayload(payload, message); link.send(payload, channelForDeviceMessage(message), outboundQueueSource(message, payload.byteLength)); }
-        catch (error) { this.#options.onDeviceError?.(deviceId, error); }
+        this.#sendToDevice(deviceId, message);
       }
       return;
     }
+    const payload = encodeDeviceMessage(message);
     this.#broadcastPayload(payload, channelForDeviceMessage(message), outboundQueueSource(message, payload.byteLength),
       visible);
   }
@@ -3352,8 +5175,9 @@ export class HostService {
   }
 
   /** 同上，但封成 `bin` 帧（裸字节载荷，例如 artifact 分片）。 */
-  #broadcastBinary(payload: Uint8Array): void {
+  #broadcastBinary(payload: Uint8Array, runtimeId: string): void {
     for (const [deviceId, link] of this.#links) {
+      if (!this.#allowsDeviceRuntime(deviceId, runtimeId)) continue;
       try {
         if (!link.sendBinary(payload)) continue;
       } catch (error) {
@@ -3494,7 +5318,7 @@ function isAddressInUse(error: unknown): boolean {
     (error as { code?: unknown }).code === "EADDRINUSE";
 }
 
-function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryRequest | GitBranchRequest | ProviderRequest | undefined {
+function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryRequest | GitBranchRequest | ProviderRequest | VoiceCleanupRequest | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(payload.toString("utf8")) as unknown;
@@ -3503,5 +5327,5 @@ function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryReq
   }
   const result = DeviceE2ePayloadSchema.safeParse(parsed);
   if (result.success) return result.data;
-  return parseLanDiscoveryRequest(parsed) ?? parseGitBranchRequest(parsed) ?? parseProviderRequest(parsed);
+  return parseLanDiscoveryRequest(parsed) ?? parseGitBranchRequest(parsed) ?? parseProviderRequest(parsed) ?? parseVoiceCleanupRequest(parsed);
 }

@@ -10,6 +10,7 @@ const appId = '6829381852';
 const bundleId = 'com.orbising.orbis.ios';
 const groupId = 'fe9fb1a0-8fbe-4818-86af-f8897c2ac1b4';
 const origin = 'https://api.appstoreconnect.apple.com';
+const buildUploadsPath = `/v1/apps/${appId}/buildUploads`;
 const groupPath = `/v1/betaGroups/${groupId}/relationships/builds`;
 const ready = new Set(['BETA_APPROVED', 'READY_FOR_BETA_TESTING']);
 const reviewing = new Set(['WAITING_FOR_BETA_REVIEW', 'IN_BETA_REVIEW']);
@@ -23,6 +24,16 @@ export function makeToken(keyId, issuerId, key, now = Math.floor(Date.now() / 10
   const encode = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
   const body = `${encode({ alg: 'ES256', kid: keyId, typ: 'JWT' })}.${encode({ iss: issuerId, iat: now, exp: now + 600, aud: 'appstoreconnect-v1', ...(scope ? { scope: [scope] } : {}) })}`;
   return `${body}.${sign('sha256', Buffer.from(body), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`;
+}
+
+export function makeRequestToken(keyId, issuerId, key) {
+  // Apple rejects scoped JWTs for this build-upload listing even with its exact
+  // request path and documented filters. Use role-based auth for this one read,
+  // as for writes; all other reads retain their request-specific scopes.
+  return (method, path) => {
+    const scoped = method === 'GET' && path.split('?', 1)[0] !== buildUploadsPath;
+    return makeToken(keyId, issuerId, key, undefined, scoped ? `${method} ${path}` : undefined);
+  };
 }
 
 export function makeRequest(token, transport = fetch) {
@@ -92,7 +103,7 @@ async function findBuild(request, version, build) {
 }
 
 async function findUploads(request, version, build) {
-  const result = await request('GET', query(`/v1/apps/${appId}/buildUploads`, {
+  const result = await request('GET', query(buildUploadsPath, {
     'filter[cfBundleShortVersionString]': version, 'filter[cfBundleVersion]': build, 'filter[platform]': 'IOS', limit: '1',
   }));
   requireCondition(Array.isArray(result.data), 'App Store Connect returned an invalid upload collection.');
@@ -219,7 +230,7 @@ export async function runExternal(request, options, pause = delay) {
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     version: { type: 'string' }, build: { type: 'string' }, 'notes-file': { type: 'string' }, locale: { type: 'string', default: 'zh-Hans' },
-    wait: { type: 'string', default: '0' }, 'notify-approved': { type: 'boolean' }, help: { type: 'boolean' },
+    wait: { type: 'string', default: '0' }, 'notify-approved': { type: 'boolean' }, 'upload-only': { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help || positionals.length !== 1) {
     console.log('Usage: node scripts/ios-testflight-external.mjs preflight|status|distribute --version 0.1.3 --build 11\nDistribute: --notes-file <file> or ASC_TESTFLIGHT_NOTES, [--locale zh-Hans] [--wait 720] [--notify-approved]; preflight [--upload-only]\nAuth: ASC_KEY_ID, ASC_ISSUER_ID, and ASC_KEY_PATH or ASC_KEY_P8_BASE64 (team key).');
@@ -236,7 +247,7 @@ async function main() {
     throw new Error('Cannot read the ASC team signing key (requires a P-256 .p8 key).');
   }
   const action = positionals[0];
-  const result = await runExternal(makeRequest((method, path) => makeToken(ASC_KEY_ID, ASC_ISSUER_ID, key, undefined, `${method} ${path}`)), {
+  const result = await runExternal(makeRequest(makeRequestToken(ASC_KEY_ID, ASC_ISSUER_ID, key)), {
     action, version: values.version, build: values.build, locale: values.locale, wait: Number(values.wait),
     notifyApproved: values['notify-approved'], uploadOnly: values['upload-only'], notes: action === 'status' ? undefined : values['notes-file'] ? readFileSync(values['notes-file'], 'utf8') : ASC_TESTFLIGHT_NOTES || undefined,
   });

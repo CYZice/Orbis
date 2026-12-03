@@ -2,6 +2,9 @@
 #include <QImage>
 #include <QQuickPaintedItem>
 #include <QtQml/qqmlregistration.h>
+#include <atomic>
+#include <memory>
+#include <optional>
 
 /** Software-renderable Gaussian outer and clipped inner shadows. */
 class NeuSurface : public QQuickPaintedItem {
@@ -20,6 +23,7 @@ class NeuSurface : public QQuickPaintedItem {
     Q_PROPERTY(qreal relief READ relief WRITE setRelief NOTIFY reliefChanged)
     Q_PROPERTY(bool flat READ flat WRITE setFlat NOTIFY appearanceChanged)
     Q_PROPERTY(bool outerShadowEnabled READ outerShadowEnabled WRITE setOuterShadowEnabled NOTIFY appearanceChanged)
+    Q_PROPERTY(bool outerHighlightEnabled READ outerHighlightEnabled WRITE setOuterHighlightEnabled NOTIFY appearanceChanged)
     Q_PROPERTY(bool outlined READ outlined WRITE setOutlined NOTIFY appearanceChanged)
     Q_PROPERTY(QColor highlightColor READ highlightColor WRITE setHighlightColor NOTIFY appearanceChanged)
     Q_PROPERTY(QColor shadeColor READ shadeColor WRITE setShadeColor NOTIFY appearanceChanged)
@@ -28,7 +32,8 @@ class NeuSurface : public QQuickPaintedItem {
     Q_PROPERTY(qreal highlightOpacity READ highlightOpacity WRITE setHighlightOpacity NOTIFY appearanceChanged)
     Q_PROPERTY(qreal shadeOpacity READ shadeOpacity WRITE setShadeOpacity NOTIFY appearanceChanged)
 public:
-    explicit NeuSurface(QQuickItem *parent = nullptr) : QQuickPaintedItem(parent) { setAntialiasing(true); }
+    explicit NeuSurface(QQuickItem *parent = nullptr);
+    ~NeuSurface() override;
     bool inset() const { return m_inset; }
     qreal cornerRadius() const { return m_radius; }
     qreal margin() const { return m_margin; }
@@ -40,6 +45,7 @@ public:
     qreal relief() const { return m_relief; }
     bool flat() const { return m_flat; }
     bool outerShadowEnabled() const { return m_outerShadowEnabled; }
+    bool outerHighlightEnabled() const { return m_outerHighlightEnabled; }
     bool outlined() const { return m_outlined; }
     QColor highlightColor() const { return m_highlightColor; }
     QColor shadeColor() const { return m_shadeColor; }
@@ -58,6 +64,7 @@ public:
     void setRelief(qreal value) { if (m_relief != value) { m_relief = value; refresh(); emit reliefChanged(); } }
     void setFlat(bool value) { if (m_flat != value) { m_flat = value; refresh(); } }
     void setOuterShadowEnabled(bool value) { if (m_outerShadowEnabled != value) { m_outerShadowEnabled = value; refresh(); } }
+    void setOuterHighlightEnabled(bool value) { if (m_outerHighlightEnabled != value) { m_outerHighlightEnabled = value; refresh(); } }
     void setOutlined(bool value) { if (m_outlined != value) { m_outlined = value; refresh(); } }
     void setHighlightColor(QColor value) { if (m_highlightColor != value) { m_highlightColor = value; refresh(); } }
     void setShadeColor(QColor value) { if (m_shadeColor != value) { m_shadeColor = value; refresh(); } }
@@ -71,22 +78,46 @@ signals:
     void insetChanged();
     void surfaceChanged();
     void reliefChanged();
+protected:
+    void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
 private:
-    void refresh() { update(); emit appearanceChanged(); }
+    friend class NeuSurfaceTest;
+    struct ShadowStyle {
+        qreal radius, margin, depth, blur, scale;
+        QColor highlight, shade;
+        qreal highlightOpacity, shadeOpacity;
+        bool operator==(const ShadowStyle &) const = default;
+    };
+    struct ShadowKey {
+        QSizeF size;
+        ShadowStyle style;
+        bool operator==(const ShadowKey &) const = default;
+    };
+    struct ShadowImages { QImage highlight, shade; };
+    struct ShadowEntry { ShadowKey key; ShadowImages images; };
+
+    void refresh() { update(); requestShadows(); emit appearanceChanged(); }
+    qreal effectiveRelief() const;
+    ShadowKey shadowKey() const;
+    std::optional<bool> shadowInset() const;
+    bool canPrepareShadows() const;
+    bool hasCurrentShadows() const;
+    void requestShadows();
+    void startShadows();
+    static ShadowImages generateShadows(const ShadowKey &key, bool inset, const std::atomic_bool &cancelled);
     bool m_inset = false, m_focused = false;
     qreal m_radius = 6, m_margin = 12, m_depth = 1, m_blur = 1;
     // NaN keeps direct C++ users on the inset API; QML supplies continuous relief.
     qreal m_relief = qQNaN(), m_shadowScale = 1;
     bool m_flat = false, m_outlined = false, m_outerShadowEnabled = true;
+    bool m_outerHighlightEnabled = true;
     QColor m_surface{"#E6EBF4"};
     QColor m_highlightColor{"#ffffff"}, m_shadeColor{"#a6b2c6"};
     QColor m_focusColor{"#2f5287"}, m_outlineColor{"#c9d1de"};
     qreal m_highlightOpacity = 0.9, m_shadeOpacity = 0.55;
-    QSizeF m_shadowSize;
-    qreal m_shadowRadius = -1, m_shadowMargin = -1, m_shadowDepth = -1, m_shadowBlur = -1;
-    bool m_shadowInset = false;
-    qreal m_cachedScale = -1, m_cachedHighlightOpacity = -1, m_cachedShadeOpacity = -1;
-    QColor m_cachedHighlight, m_cachedShade;
-    QImage m_lightShadow, m_darkShadow;
-    QImage m_innerLightShadow, m_innerDarkShadow;
+    std::optional<ShadowEntry> m_outerShadow, m_innerShadow;
+    std::optional<ShadowKey> m_preparingKey;
+    std::shared_ptr<std::atomic_bool> m_cancelShadows;
+    QMetaObject::Connection m_windowVisibility;
+    bool m_shadowQueued = false;
 };

@@ -2,11 +2,11 @@ import SwiftUI
 
 private enum RootTab: String, CaseIterable {
     case chat, providers, settings
-    var title: String { switch self { case .chat: L10n.tr("聊天"); case .providers: L10n.tr("供应商"); case .settings: L10n.tr("设置") } }
+    var title: String { switch self { case .chat: L10n.tr("聊天"); case .providers: "Agent"; case .settings: L10n.tr("设置") } }
     var symbol: String { switch self { case .chat: "bubble.left"; case .providers: "slider.horizontal.3"; case .settings: "gearshape" } }
 }
 
-private enum AppPage: Hashable { case chat, pairing, status, providers, history, downloads }
+private enum AppPage: Hashable { case chat, pairing, status, providers, resources, history, downloads, filePreview(UUID), downloadedFile(String) }
 
 /// The legacy Hub may still publish for other pages; this wrapper does no page construction.
 struct ContentView: View {
@@ -23,6 +23,7 @@ private struct NavigationRoot: View, Equatable {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @Environment(\.orbisReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @StateObject private var navigation = OrbisPageStack<AppPage>()
     @State private var homeSelecting = false
     @State private var rootTab: RootTab = .chat
@@ -37,10 +38,9 @@ private struct NavigationRoot: View, Equatable {
     @State private var directoryState = SessionDirectoryState()
     @State private var newSessionOpen = false
     @State private var draftCloseRequest = 0
-    @State private var draftNotice = false
-    @State private var draftNoticeToken = 0
     @State private var newSessionCwd: String?
     @StateObject private var overlay = OrbisOverlay()
+    @StateObject private var externalImports = ExternalImportInboxModel()
     #if DEBUG
     @State private var previewListOperationCount = 0
     #endif
@@ -62,6 +62,19 @@ private struct NavigationRoot: View, Equatable {
         #endif
     }
 
+    private var visibleBanner: FeedbackNotice? {
+        navigation.pages.last == .pairing ? nil : facts.feedback.banner
+    }
+
+    private var activeToastAnchorScope: FeedbackAnchorScope? {
+        switch navigation.pages.last {
+        case .chat: return .chat
+        case .history: return .history
+        case nil: return .root
+        case .downloads, .pairing, .status, .providers, .resources, .filePreview, .downloadedFile: return nil
+        }
+    }
+
     // Separate type-checking boundaries keep this modifier chain within older
     // CI compilers' limits while preserving the view tree and modifier order.
     private var rootSurface: some View {
@@ -77,23 +90,59 @@ private struct NavigationRoot: View, Equatable {
                 // Store changes wait while a page moves, so no whole-page update lands between the
                 // transition's frames (PERF-10). Each phase re-arms the safety limit; a finger drag
                 // always ends in a release or cancel, so it may hold longer.
-                OrbisPageHost(stack: navigation, rootCovered: drawerOpen && !persistentDirectory,
-                              shiftsRoot: !usesSystemVerticalBar,
-                              rootScrimIgnoresSafeArea: !hasVerticalEdge,
-                              onFlight: { [store] phase in
-                                  if phase == .dragging { LiveActivityCoordinator.shared.cancelQueuedOpen() }
-                                  store.holdScreenPublications(phase != nil, limit: phase == .dragging ? .seconds(5) : .seconds(1))
-                              }) {
-                    rootPages
-                } page: { page in
-                    pageView(page)
-                        .frame(maxWidth: 720).frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .foregroundStyle(OrbisPalette(scheme).text)
-                        .background(OrbisPalette(scheme).base.ignoresSafeArea())
+                VStack(spacing: 0) {
+                    if let notice = visibleBanner {
+                        feedbackNotice(notice, error: true)
+                            .padding(.horizontal, 16).padding(.vertical, 6)
+                            .frame(maxWidth: 720)
+                            .frame(maxWidth: .infinity)
+                            .background(OrbisPalette(scheme).base.ignoresSafeArea(edges: .top))
+                            .transition(reduceMotion ? .identity : InteractionMotion.banner)
+                            .task(id: notice.id) { announceFeedback(notice.text) }
+                            .zIndex(1)
+                    }
+                    OrbisPageHost(stack: navigation, rootCovered: drawerOpen && !persistentDirectory,
+                                  shiftsRoot: !usesSystemVerticalBar,
+                                  rootScrimIgnoresSafeArea: !hasVerticalEdge,
+                                  onFlight: { [store] phase in
+                                      if phase == .dragging { LiveActivityCoordinator.shared.cancelQueuedOpen() }
+                                      store.holdScreenPublications(phase != nil, limit: phase == .dragging ? .seconds(5) : .seconds(1))
+                                  }) {
+                        rootPages
+                    } page: { page in
+                        pageView(page)
+                            .frame(maxWidth: 720).frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .foregroundStyle(OrbisPalette(scheme).text)
+                            .background(OrbisPalette(scheme).base.ignoresSafeArea())
+                    }
                 }
+                .overlayPreferenceValue(FeedbackBottomAnchorKey.self) { anchors in
+                    GeometryReader { geometry in
+                        if let notice = facts.feedback.toast {
+                            let scope = activeToastAnchorScope
+                            let topmostMinY = anchors.compactMap { entry -> CGFloat? in
+                                guard entry.scope == scope else { return nil }
+                                let rect = geometry[entry.bounds]
+                                return rect.height > 0.5 ? rect.minY : nil
+                            }.min()
+                            let rawBottom = topmostMinY.map { max(12, geometry.size.height - $0 + 8) } ?? 12
+                            let clampedBottom = min(rawBottom, max(12, geometry.size.height - 96))
+                            feedbackNotice(notice, error: false)
+                                .padding(.horizontal, 16)
+                                .frame(maxWidth: 720)
+                                .padding(.bottom, clampedBottom)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                                .transition(reduceMotion ? .identity : InteractionMotion.notice)
+                                .task(id: notice.id) { announceFeedback(notice.text) }
+                        }
+                    }
+                }
+                .animation(reduceMotion ? nil : InteractionMotion.panel, value: visibleBanner?.id)
+                .animation(reduceMotion ? nil : InteractionMotion.panel, value: facts.feedback.toast?.id)
             }
         }
         .background(OrbisPalette(scheme).base.ignoresSafeArea())
+        .environment(\.orbisImportInbox, externalImports)
         .environmentObject(facts.source.transfers)
         .environment(\.orbisFileActions, facts.source.transfers)
         .environmentObject(facts.source.toolInventories)
@@ -124,27 +173,6 @@ private struct NavigationRoot: View, Equatable {
 
     private var rootWithNotices: some View {
         rootSurface
-        .overlay(alignment: .top) {
-            if let notice = facts.feedback.banner {
-                feedbackNotice(notice, error: true).padding(16)
-                    .transition(reduceMotion ? .identity : InteractionMotion.banner)
-                    .task(id: notice.id) { announceFeedback(notice.text) }
-            }
-        }
-        .overlayPreferenceValue(FeedbackComposerAnchorKey.self) { anchor in
-            GeometryReader { geometry in
-                if let notice = facts.feedback.toast {
-                    feedbackNotice(notice, error: false)
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, navigation.pages.last == .chat ? anchor.map { max(12, geometry.size.height - geometry[$0].minY + 12) } ?? 88 : 88)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                        .transition(reduceMotion ? .identity : InteractionMotion.notice)
-                        .task(id: notice.id) { announceFeedback(notice.text) }
-                }
-            }
-        }
-        .animation(reduceMotion ? nil : InteractionMotion.panel, value: facts.feedback.banner?.id)
-        .animation(reduceMotion ? nil : InteractionMotion.panel, value: facts.feedback.toast?.id)
         #if DEBUG
         .overlay(alignment: .topTrailing) {
             if ProcessInfo.processInfo.arguments.contains("--preview-viewport-controls") {
@@ -170,25 +198,27 @@ private struct NavigationRoot: View, Equatable {
     }
 
     private func feedbackNotice(_ notice: FeedbackNotice, error: Bool) -> some View {
-        OrbisNotice(text: notice.text, error: error, trailing: AnyView(HStack(alignment: .top, spacing: 8) {
+        OrbisNotice(text: notice.text, error: error, trailing: AnyView(HStack(alignment: .center, spacing: 8) {
             if let action = notice.action {
-                OrbisActionButton(title: feedbackActionTitle(action)) {
+                OrbisTextButton(title: feedbackActionTitle(action), tint: error ? OrbisPalette(scheme).error : nil) {
                     if !error { store.dismissFeedbackToast() }
                     switch action {
                     case .pair: push(.pairing)
                     case .reconnect: store.reconnectSelectedHost()
                     case .settings: selectRoot(.settings); navigation.replace(with: [])
-                    case .update: if let url = URL(string: "https://orbising.com/#download") { openURL(url) }
+                    case .update: AppUpdateCoordinator.shared.performOneClickUpdate { openURL($0) }
                     case .restoreDraft:
                         LiveActivityCoordinator.shared.cancelQueuedOpen()
+                        store.stopFollowingLaunch()
                         withAnimation(reduceMotion ? nil : .orbisCollapse) { newSessionOpen = true }
                     }
-                }
+                }.orbisNested()
             }
-            OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭提示")) {
+            OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭提示"), size: 28) {
                 if error { store.dismissFeedbackBanner() } else { store.dismissFeedbackToast() }
-            }
+            }.orbisNested()
         })).accessibilityElement(children: .contain)
+            .accessibilityIdentifier(error ? "feedback-f4" : "feedback-f3")
     }
     private func feedbackActionTitle(_ action: FeedbackAction) -> String {
         switch action {
@@ -250,7 +280,10 @@ private struct NavigationRoot: View, Equatable {
 
     private var rootWithSceneUpdates: some View {
         rootWithNavigationUpdates
-        .onOpenURL { url in LiveActivityCoordinator.shared.receive(url) }
+        .onOpenURL { url in
+            if url.isFileURL { externalImports.openDocument(url) }
+            else { LiveActivityCoordinator.shared.receive(url) }
+        }
         .onReceive(LiveActivityCoordinator.shared.navigation) { target in
             guard let target else { return }
             LiveActivityCoordinator.shared.navigation.send(nil)
@@ -283,6 +316,7 @@ private struct NavigationRoot: View, Equatable {
             store.hostState.setCatalogVisible((drawerOpen || persistentDirectory) && scenePhase == .active)
             store.setHistoryWindowVisible(scenePhase == .active && navigation.pages.last == .chat)
             guard scenePhase == .active else { return }
+            externalImports.refresh()
             while !Task.isCancelled {
                 store.reconcileCatalog()
                 store.reconcileHistoryWindow()
@@ -290,6 +324,8 @@ private struct NavigationRoot: View, Equatable {
             }
         }
         .onChange(of: scenePhase) { old, new in
+            // OI-08: the Share Extension can only offer Sessions Orbis saw as it left the foreground.
+            if old == .active && new != .active { externalImports.saveTargets(store.hosts.flatMap { $0.connection.externalImportChoices() }) }
             if new == .background { LiveActivityCoordinator.shared.cancelQueuedOpen() }
             if new != .active { store.toolContent.close() }
             if old == .background && new == .active { store.resumeForeground() }
@@ -308,10 +344,14 @@ private struct NavigationRoot: View, Equatable {
                     VStack(spacing: 14) {
                         ProgressView()
                         Text(L10n.tr("正在安全配对…")).font(.orbisBody(.medium))
-                    }.neuSurface(radius: OrbisRadius.dialog, padding: 30)
+                    }.orbisModalSurface(radius: OrbisRadius.dialog, padding: 30)
                 }.accessibilityAddTraits(.updatesFrequently)
             }
         }
+        .orbisBottomSheet(isPresented: $externalImports.isOpen) {
+            ExternalImportInboxView(model: externalImports, store: store, onOpenSession: openImportedSession).orbisSheet([.large])
+        }
+        .background { AppUpdateOverlayBridge(overlay: overlay, suppress: facts.pairing) }
         .orbisOverlayHost(overlay)
         .modifier(OrbisInputModality())
         #if DEBUG
@@ -331,7 +371,8 @@ private struct NavigationRoot: View, Equatable {
     }
 
     private var rootPages: some View {
-        VStack(spacing: 0) {
+        let compactHeight = verticalSizeClass == .compact
+        return VStack(spacing: 0) {
             // FOLD-06: system containers own the shared vertical sidebar on Duo;
             // keep TabView unboxed so UIKit and SwiftUI backgrounds bleed through safe areas.
             TabView(selection: Binding(get: { displayedRoot }, set: { tab in
@@ -341,11 +382,11 @@ private struct NavigationRoot: View, Equatable {
             })) {
                 rootContent(.chat) { home }
                 rootContent(.providers) { AgentProvidersView(root: true, onBack: { selectRoot(.chat) }) }
-                rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(.chat) }) }
+                rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(.chat) }, onOpenAgent: { selectRoot(.providers) }, onOpenResources: { push(.resources) }) }
             }
             .orbisConfigureVerticalTabBar()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !homeSelecting && !usesSystemVerticalBar { HStack(spacing: 12) {
+            if !homeSelecting && !(newSessionOpen && displayedRoot == .chat) && !usesSystemVerticalBar { HStack(spacing: 12) {
                 ForEach(RootTab.allCases, id: \.self) { tab in
                     OrbisMotionButton {
                         guard tab != rootTab else { return }
@@ -353,17 +394,22 @@ private struct NavigationRoot: View, Equatable {
                     } label: {
                         VStack(spacing: 2) {
                             Image(systemName: tab == .chat && rootTab == tab ? "bubble.left.fill" : tab == .settings && rootTab == tab ? "gearshape.fill" : tab.symbol)
-                                .font(.system(size: 22))
+                                .font(.system(size: compactHeight ? 20 : 22))
+                                .overlay(alignment: .topTrailing) {
+                                    if tab == .settings { SettingsTabUpdateBadge() }
+                                }
                             Text(tab.title).font(.orbisLabel(rootTab == tab ? .semibold : .regular))
                         }.foregroundStyle(rootTab == tab ? OrbisPalette(scheme).accent : OrbisPalette(scheme).secondary)
-                            .frame(maxWidth: .infinity, minHeight: 56)
+                            .frame(maxWidth: .infinity, minHeight: compactHeight ? 48 : 56)
                     }.buttonStyle(NeuButtonStyle(selected: rootTab == tab, radius: 16))
                         .accessibilityIdentifier("root-tab-" + tab.rawValue)
                         .accessibilityAddTraits(rootTab == tab ? .isSelected : [])
                 }
-            }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 12)
+            }.padding(.horizontal, 20).padding(.top, compactHeight ? 4 : 8).padding(.bottom, compactHeight ? 4 : 12)
                 .frame(maxWidth: 720).frame(maxWidth: .infinity)
-                .accessibilityIdentifier("root-bottom-navigation") }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("root-bottom-navigation")
+                .anchorPreference(key: FeedbackBottomAnchorKey.self, value: .bounds) { [.init(scope: .root, bounds: $0)] } }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(OrbisPalette(scheme).base.ignoresSafeArea())
     }
@@ -371,16 +417,25 @@ private struct NavigationRoot: View, Equatable {
     @ViewBuilder private func pageView(_ page: AppPage) -> some View {
         switch page {
         case .chat:
+            let entry = navigation.entries.last(where: { $0.page == .chat })?.id
             if facts.runtime != nil,
-               let chat = ChatView(model: store.chatScreens, onBack: back, onHistory: { push(.history) }, onDownloads: { push(.downloads) }) {
+               let chat = ChatView(model: store.chatScreens, onBack: back, onHistory: { push(.history) },
+                   onDownloads: { push(.downloads) }, onReturnToNewSession: { openRecoveredSessionDraft(from: entry) }) {
                 chat
+                    .environment(\.openChatFilePreview, { id in push(.filePreview(id)) })
                     .id(facts.target.pageIdentity)
             } else { OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("会话已离线")) }
         case .pairing: PairingEntryView(onCancel: back, onCode: store.pair)
-        case .status: ConnectionStatusView(onBack: back)
+        case .status: ConnectionStatusView(onBack: back, onOpenAgent: { push(.providers) }, onOpenResources: { push(.resources) })
+        case .resources: ResourceManagerView(onBack: back, onOpenSession: { rid in store.selectRuntime(rid); selectRoot(.chat); navigation.replace(with: [.chat]) })
         case .providers: AgentProvidersView(onBack: back)
         case .history: HistoryBranchView(onBack: back)
-        case .downloads: DownloadsView(onBack: back)
+        case .downloads: DownloadsView(onBack: back, onOpen: { push(.downloadedFile($0)) })
+        case .downloadedFile(let id): DownloadedFilePage(task: facts.source.transfers.completedLocalDownload(id), back: back)
+        case .filePreview(let id):
+            ChatFilePreviewPage(preview: facts.source.transfers.browserPreview, id: id) {
+                if navigation.pages.last == .filePreview(id) { back() }
+            }
         }
     }
 
@@ -411,7 +466,7 @@ private struct NavigationRoot: View, Equatable {
     }
 
     private func switchRoot(_ next: RootTab) {
-        overlay.dismissMenu(); setDrawer(false); draftNotice = false
+        overlay.dismissMenu(); setDrawer(false)
         rootTransition += 1
         let token = rootTransition
         if reduceMotion || usesSystemVerticalBar { displayedRoot = next; rootOpacity = 1; rootOffset = 0; return }
@@ -435,12 +490,13 @@ private struct NavigationRoot: View, Equatable {
             if !navigation.pages.isEmpty {
                 navigation.replace(with: [])
                 selectRoot(.chat)
-                draftNotice = false
+                store.stopFollowingLaunch()
                 withAnimation(reduceMotion ? nil : .orbisCollapse) { newSessionOpen = true }
             } else if newSessionOpen {
                 draftCloseRequest += 1
             } else {
-                draftNotice = false; withAnimation(reduceMotion ? nil : .orbisCollapse) { newSessionOpen = true }
+                store.stopFollowingLaunch()
+                withAnimation(reduceMotion ? nil : .orbisCollapse) { newSessionOpen = true }
             }
         }, onDraftCancelled: { retained in
             withAnimation(reduceMotion ? nil : .orbisCollapse) { newSessionOpen = false }
@@ -470,7 +526,17 @@ private struct NavigationRoot: View, Equatable {
     private var drawer: some View {
         SessionDrawerView(store: store, updates: store.directoryUpdates, renderedState: directoryState, state: $directoryState, onClose: { setDrawer(false) },
                           onOpenSession: { session in
-                              if session.archived != true, let runtime = store.runtimes.first(where: { $0.sessionId == session.sessionId }) { openRuntime(runtime) }
+                              if session.archived != true, let runtime = store.runtimes.first(where: { $0.directorySessionId == session.sessionId }) { openRuntime(runtime) }
+                              else if store.connection == .secured, session.sessionId.hasPrefix("codex-history:"),
+                                      !store.activeConnection.cachedSessionIds.contains(session.sessionId), session.archived != true {
+                                  let modes = store.activeConnection.codexResumeModes(session)
+                                  if modes.count == 1 { store.activate(session, codexLaunchMode: modes[0]); setDrawer(false) }
+                                  else if !modes.isEmpty {
+                                      overlay.showDialog(L10n.tr("启动方式"), actions: modes.map { mode in
+                                          OrbisDialogAction(title: mode.title) { store.activate(session, codexLaunchMode: mode); setDrawer(false) }
+                                      } + [OrbisDialogAction(title: L10n.tr("返回"), role: .cancel)])
+                                  } else if openCachedSession(session) { setDrawer(false); navigation.replace(with: [.chat]) }
+                              }
                               else if openCachedSession(session) { setDrawer(false); navigation.replace(with: [.chat]) }
                               else {
                                   overlay.showDialog(L10n.tr("本机尚无缓存"), actions: [OrbisDialogAction(title: L10n.tr("返回"), role: .cancel)] + (store.connection == .secured ? [OrbisDialogAction(title: L10n.tr("在电脑继续会话")) { store.activate(session) }] : []))
@@ -482,12 +548,22 @@ private struct NavigationRoot: View, Equatable {
                           onNewSession: { cwd in
                               navigation.replace(with: [])
                               newSessionCwd = cwd; setDrawer(false); selectRoot(.chat)
+                              store.stopFollowingLaunch()
                               withAnimation(reduceMotion ? nil : .orbisCollapse) { newSessionOpen = true }
                           }, onAddHost: { setDrawer(false); push(.pairing) },
                           onProviders: { selectRoot(.providers); navigation.replace(with: []); setDrawer(false) },
                           onUnpair: { confirmUnpair($0) }).equatable()
     }
 
+    private func openRecoveredSessionDraft(from entry: UUID?) {
+        guard let entry, navigation.entries.last?.id == entry, navigation.motion.phase == .idle else { return }
+        LiveActivityCoordinator.shared.cancelQueuedOpen()
+        navigation.replace(with: [])
+        selectRoot(.chat)
+        newSessionCwd = nil
+        store.stopFollowingLaunch()
+        withAnimation(reduceMotion ? nil : .orbisCollapse) { newSessionOpen = true }
+    }
     /// A page's own back control runs the same slide as a released swipe and reveals the same source.
     private func back() { LiveActivityCoordinator.shared.cancelQueuedOpen(); navigation.requestBack() }
     private func push(_ page: AppPage) { LiveActivityCoordinator.shared.cancelQueuedOpen(); navigation.push(page) }
@@ -510,6 +586,14 @@ private struct NavigationRoot: View, Equatable {
         ChatSchedulingTrace.pageOpenRequested(target: runtime.runtimeId)
         #endif
         store.selectRuntime(runtime.runtimeId); setDrawer(false); navigation.replace(with: [.chat])
+    }
+    /// OI-08: after a confirmed import the user can continue in that exact Session; nothing else is selected for them.
+    private func openImportedSession(_ target: ExternalImportTarget) {
+        guard let runtime = store.connection(for: target.hostId)?.runtimes.first(where: { $0.sessionId == target.sessionId }) else { return }
+        LiveActivityCoordinator.shared.cancelQueuedOpen()
+        rootTab = .chat; displayedRoot = .chat
+        store.selectRuntime(hostId: target.hostId, runtimeId: runtime.runtimeId)
+        setDrawer(false); navigation.replace(with: [.chat])
     }
     private func openCachedSession(_ session: SessionSummary) -> Bool {
         LiveActivityCoordinator.shared.cancelQueuedOpen()
@@ -664,7 +748,7 @@ private struct SessionDrawerModifier<Drawer: View>: ViewModifier {
                         // The panel owns the material; its contents use flat tonal layers.
                         // Extend only the shell into safe areas, keeping controls in place.
                         Color.clear
-                            .neuSurface(radius: OrbisRadius.card, intensity: 1, concentric: false)
+                            .orbisModalSurface(radius: OrbisRadius.card)
                             .ignoresSafeArea()
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
@@ -813,12 +897,14 @@ struct HomeView: View, Equatable {
             lhs.draftCloseRequest == rhs.draftCloseRequest && lhs.pageCovered == rhs.pageCovered
     }
 
+    @EnvironmentObject private var overlay: OrbisOverlay
     @Environment(\.orbisReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
     @Environment(\.orbisSystemVerticalBar) private var systemVerticalBar
     @Environment(\.orbisSystemRootActions) private var systemRootActions
     @Environment(\.orbisPersistentDirectory) private var persistentDirectory
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var selectedRuntimeIds: Set<String> = []
     @State private var swipeTranslations: [String: CGFloat] = [:]
     private struct ExitingCard {
@@ -831,7 +917,11 @@ struct HomeView: View, Equatable {
     @State private var swipingRuntimeIds: Set<String> = []
     @State private var runtimeCardFrames: [String: CGRect] = [:]
     @State private var homeListGeometry = HomeListGeometry()
-    @State private var closeSwipeRuntimeId: String?
+    private struct CloseSwipeTarget {
+        let hostId: String
+        let card: HomeRuntimeCard
+    }
+    @State private var closeSwipeTarget: CloseSwipeTarget?
     @State private var closeSwipeDirectionDecided = false
     @GestureState private var closeSwipeActive = false
     var draftOpen = false
@@ -867,7 +957,7 @@ struct HomeView: View, Equatable {
                     Text("Orbis").font(.orbisTitle())
                         .foregroundStyle(palette.secondary)
                         .shadow(color: palette.light, radius: 0, x: 1, y: 1)
-                    Text("Easy Agents Everywhere").font(.orbisCaption()).tracking(0.4)
+                    Text("Nothing But the Remote").font(.orbisCaption()).tracking(0.4)
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
@@ -875,6 +965,7 @@ struct HomeView: View, Equatable {
         } trailing: {
             OrbisSelectionToolbar(selecting: selecting) { progress in
                 HStack(spacing: 8) {
+                    ExternalImportInboxButton()
                     OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("下载"), action: onDownloads)
                         .offset(x: 24 * progress).accessibilityIdentifier("home-downloads")
                     OrbisIconButton(symbol: draftOpen ? "xmark" : "plus", label: draftOpen ? L10n.tr("收起新会话") : L10n.tr("新建会话"), morphFrom: "plus", action: onDraft)
@@ -895,20 +986,22 @@ struct HomeView: View, Equatable {
             if !systemVerticalBar {
                 homeHeader
             }
-            // One fixed row: which computer this page shows, how it is connected and, once the
-            // list is published, whether it is still syncing. Retry joins the row without moving the cards.
-            // The capsule only reports state; settings open from the gear (ADR-0046 §5).
-            HStack(spacing: 10) {
-                hostSwitcher
-                Spacer(minLength: 8)
-                ConnectionPill(connection: store.connection, path: store.activePath, sync: backgroundSync)
-                    .accessibilityIdentifier("home-connection-pill")
-                if case .failed(let error) = backgroundSync {
-                    OrbisIconButton(symbol: "arrow.clockwise", label: retryLabel, tint: palette.error,
-                                    compact: true, action: store.refresh)
-                        .accessibilityHint(error)
-                }
-            }.frame(height: 48).padding(.horizontal, 20).padding(.bottom, 2)
+            if !(draftOpen && verticalSizeClass == .compact) {
+                // One fixed row: which computer this page shows, how it is connected and, once the
+                // list is published, whether it is still syncing. Retry joins the row without moving the cards.
+                // The capsule only reports state; settings open from the gear (ADR-0046 §5).
+                HStack(spacing: 10) {
+                    hostSwitcher
+                    Spacer(minLength: 8)
+                    ConnectionPill(connection: store.connection, path: store.activePath, sync: backgroundSync)
+                        .accessibilityIdentifier("home-connection-pill")
+                    if case .failed(let error) = backgroundSync {
+                        OrbisIconButton(symbol: "arrow.clockwise", label: retryLabel, tint: palette.error,
+                                        compact: true, action: store.refresh)
+                            .accessibilityHint(error)
+                    }
+                }.frame(height: 48).padding(.horizontal, 20).padding(.bottom, 2)
+            }
             homeSessionList
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.base.ignoresSafeArea())
@@ -943,7 +1036,7 @@ struct HomeView: View, Equatable {
             }
             .onChange(of: selectableRuntimeIds) { _, ids in
                 selectedRuntimeIds.formIntersection(ids)
-                if let active = closeSwipeRuntimeId, !ids.contains(active) { resetCloseSwipes() }
+                if let active = closeSwipeTarget, !ids.contains(active.card.id) { resetCloseSwipes() }
             }
             .onChange(of: closableRuntimeIds) { _, ids in
                 armedCloseRuntimeIds.formIntersection(ids)
@@ -1064,7 +1157,7 @@ struct HomeView: View, Equatable {
         swipeTranslations = swipeTranslations.filter { exitingCards[$0.key] != nil }
         armedCloseRuntimeIds = []
         swipingRuntimeIds = []
-        closeSwipeRuntimeId = nil
+        closeSwipeTarget = nil
         closeSwipeDirectionDecided = false
     }
 
@@ -1083,11 +1176,11 @@ struct HomeView: View, Equatable {
                           let card = host.homeCards.first(where: {
                               runtimeCardFrames[$0.id]?.contains(start) == true
                           }), host.connection.homeCardIsCurrent(card) else { return }
-                    closeSwipeRuntimeId = card.id
+                    closeSwipeTarget = CloseSwipeTarget(hostId: host.hostId, card: card)
                 }
-                guard let id = closeSwipeRuntimeId,
-                      let card = host.homeCards.first(where: { $0.id == id }),
-                      host.connection.homeCardIsCurrent(card) else { return }
+                guard let target = closeSwipeTarget, target.hostId == host.hostId,
+                      host.connection.homeCardIsCurrent(target.card) else { return }
+                let id = target.card.id
                 let width = runtimeCardFrames[id]?.width ?? 0
                 let threshold = width * 0.4
                 let horizontal = value.translation.width
@@ -1102,17 +1195,17 @@ struct HomeView: View, Equatable {
                 else { armedCloseRuntimeIds.remove(id) }
             }
             .onEnded { value in
-                let id = closeSwipeRuntimeId
-                closeSwipeRuntimeId = nil
+                let target = closeSwipeTarget
+                closeSwipeTarget = nil
                 closeSwipeDirectionDecided = false
-                guard !selecting, let id else { return }
+                guard !selecting, let target else { return }
+                let id = target.card.id
                 // Let this release's button action finish before accepting taps again.
                 DispatchQueue.main.async { swipingRuntimeIds.remove(id) }
                 let threshold = (runtimeCardFrames[id]?.width ?? 0) * 0.4
                 var closing = false
-                if let host = currentHost,
-                   let card = host.homeCards.first(where: { $0.id == id }),
-                   host.connection.homeCardIsCurrent(card), threshold > 0 {
+                if let host = currentHost, host.hostId == target.hostId,
+                   host.connection.homeCardIsCurrent(target.card), threshold > 0 {
                     let canClose = host.connection.canCloseRuntime(id)
                     let committed = armedCloseRuntimeIds.contains(id) && value.translation.width <= -(threshold * 0.96)
                     // A deliberate blocked swipe reaches the same threshold, explains why,
@@ -1152,8 +1245,23 @@ struct HomeView: View, Equatable {
     }
 
     @discardableResult private func beginClose(_ ids: Set<String>, host: HostSnapshot) -> Set<String> {
+        let targets = ids.intersection(selectableRuntimeIds)
+        let plan = host.connection.closePlan(targets)
+        if plan.requiresConfirmation {
+            overlay.confirmRuntimeClose(plan) {
+                guard let current = currentHost, current.hostId == host.hostId, current.connection === host.connection else { return }
+                // A changed selection must never broaden the dialog's original targets.
+                let presented = Set(plan.entries.map(\.target.runtimeId))
+                selectedRuntimeIds.subtract(submitClose(presented, host: current, plan: plan, confirmed: true))
+            }
+            return []
+        }
+        return submitClose(targets, host: host, plan: plan, confirmed: false)
+    }
+
+    private func submitClose(_ ids: Set<String>, host: HostSnapshot, plan: RuntimeClosePlan, confirmed: Bool) -> Set<String> {
         let cards = host.homeCards
-        let submitted = store.closeRuntimes(hostId: host.hostId, runtimeIds: ids.intersection(selectableRuntimeIds))
+        let submitted = store.closeRuntimes(hostId: host.hostId, runtimeIds: ids, plan: plan, confirmed: confirmed)
         for (index, card) in cards.enumerated() where submitted.contains(card.id) {
             let exit = ExitingCard(card: card, index: index)
             exitingCards[card.id] = exit
@@ -1209,58 +1317,77 @@ struct HomeView: View, Equatable {
         let reveal = min(cardWidth, max(0, -translation))
         let canClose = host.connection.canCloseRuntime(runtime.runtimeId)
         let armed = (canClose && armedCloseRuntimeIds.contains(runtime.runtimeId)) || exitingCards[runtime.runtimeId] != nil
-        return HStack(spacing: 0) {
-            ZStack(alignment: .trailing) {
-                if !selecting {
-                    HStack(spacing: 12) {
-                        OrbisMotionText(armed ? L10n.tr("松手关闭") : canClose ? L10n.tr("关闭") : L10n.tr("暂不可关闭"))
-                            .font(.orbisLabel(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-                            .frame(width: 100, alignment: .trailing)
-                        ZStack {
-                            Image(systemName: canClose || armed ? "xmark" : "lock").font(.system(size: 16, weight: .semibold))
-                                .frame(width: 28, height: 28)
-                                .neuSurface(inset: !armed, radius: 14, intensity: 0.4, concentric: false)
-                            Circle().stroke(OrbisPalette(scheme).secondary.opacity(0.2), lineWidth: 2)
-                                .frame(width: 34, height: 34)
-                                .opacity(canClose || armed ? 1 : 0)
-                            Circle().trim(from: 0, to: min(1, reveal / max(1, cardWidth * 0.4)))
-                                .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                                .frame(width: 34, height: 34).rotationEffect(.degrees(-90))
-                                .opacity(canClose || armed ? 1 : 0)
-                        }.scaleEffect(armed ? 1.12 : 1)
-                            .animation(reduceMotion ? nil : .orbisPop, value: armed)
-                    }.foregroundStyle(armed ? OrbisPalette(scheme).error : OrbisPalette(scheme).secondary)
-                        .frame(width: 164, alignment: .trailing).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                        .padding(.trailing, 12)
-                        .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65)
-                        .opacity(reveal > 0 ? 1 : 0)
-                        .accessibilityHidden(true)
+        let viewOnly = runtime.viewOnlyClose
+        let closeLabel = canClose ? (viewOnly ? L10n.tr("退出视图") : L10n.tr("关闭")) : L10n.tr("暂不可关闭")
+        let review = armed && exitingCards[runtime.runtimeId] == nil && host.connection.closeImpact(runtime.runtimeId)?.needsConfirmation == true
+        let releaseLabel = review ? L10n.tr("松手确认") : viewOnly ? L10n.tr("松手退出") : L10n.tr("松手关闭")
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 0) {
+                ZStack(alignment: .trailing) {
+                    if !selecting {
+                        HStack(spacing: 12) {
+                            OrbisMotionText(armed ? releaseLabel : closeLabel)
+                                .font(.orbisLabel(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                                .frame(width: 100, alignment: .trailing)
+                            ZStack {
+                                Image(systemName: canClose || armed ? "xmark" : "lock").font(.system(size: 16, weight: .semibold))
+                                    .frame(width: 28, height: 28)
+                                    .neuSurface(inset: !armed, radius: 14, intensity: 0.4, concentric: false)
+                                Circle().stroke(OrbisPalette(scheme).secondary.opacity(0.2), lineWidth: 2)
+                                    .frame(width: 34, height: 34)
+                                    .opacity(canClose || armed ? 1 : 0)
+                                Circle().trim(from: 0, to: min(1, reveal / max(1, cardWidth * 0.4)))
+                                    .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                    .frame(width: 34, height: 34).rotationEffect(.degrees(-90))
+                                    .opacity(canClose || armed ? 1 : 0)
+                            }.scaleEffect(armed ? 1.12 : 1)
+                                .animation(reduceMotion ? nil : .orbisPop, value: armed)
+                        }.foregroundStyle(armed ? OrbisPalette(scheme).error : OrbisPalette(scheme).secondary)
+                            .frame(width: 164, alignment: .trailing).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                            .padding(.trailing, 12)
+                            .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65)
+                            .opacity(reveal > 0 ? 1 : 0)
+                            .accessibilityHidden(true)
+                    }
+                    Button {
+                        guard !swipingRuntimeIds.contains(runtime.runtimeId) else { return }
+                        if selecting { toggleSelection(runtime.runtimeId) }
+                        else {
+                            #if DEBUG
+                            ChatEntryProbe.shared.begin()
+                            #endif
+                            onOpenRuntime(host.hostId, runtime)
+                            #if DEBUG
+                            ChatEntryProbe.shared.selected()
+                            #endif
+                        }
+                    } label: {
+                        HomeCardContent(card: card, selected: selected, selecting: selecting).equatable()
+                    }.buttonStyle(OrbisSelectionButtonStyle(selected: selected, selecting: selecting, padding: OrbisRadius.cardPadding + 4))
+                        .offset(x: translation)
+                        .highPriorityGesture(LongPressGesture().onEnded { _ in beginSelection(runtime.runtimeId) })
+                        .accessibilityIdentifier("home-runtime-\(runtime.runtimeId)")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityActions {
+                            Button(L10n.tr("选择会话")) { beginSelection(runtime.runtimeId) }
+                        }
                 }
-                Button {
-                    guard !swipingRuntimeIds.contains(runtime.runtimeId) else { return }
-                    if selecting { toggleSelection(runtime.runtimeId) }
-                    else {
-                        #if DEBUG
-                        ChatEntryProbe.shared.begin()
-                        #endif
-                        onOpenRuntime(host.hostId, runtime)
-                        #if DEBUG
-                        ChatEntryProbe.shared.selected()
-                        #endif
-                    }
-                } label: {
-                    HomeCardContent(card: card, selected: selected, selecting: selecting).equatable()
-                }.buttonStyle(OrbisSelectionButtonStyle(selected: selected, selecting: selecting, padding: OrbisRadius.cardPadding + 4))
-                    .offset(x: translation)
-                    .highPriorityGesture(LongPressGesture().onEnded { _ in beginSelection(runtime.runtimeId) })
-                    .accessibilityIdentifier("home-runtime-\(runtime.runtimeId)")
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .accessibilityActions {
-                        Button(L10n.tr("选择会话")) { beginSelection(runtime.runtimeId) }
-                    }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("home-session-content")) } action: {
+                    runtimeCardFrames[runtime.runtimeId] = $0
+                }
             }
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("home-session-content")) } action: {
-                runtimeCardFrames[runtime.runtimeId] = $0
+            if let error = card.error {
+                HStack(alignment: .center, spacing: 8) {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).error)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭错误提示"), size: 28) {
+                        host.connection.clearObjectError(runtime.runtimeId)
+                    }.orbisNested()
+                }
+                .padding(.horizontal, 12).padding(.vertical, 4)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("home-card-error-\(runtime.runtimeId)")
             }
         }.accessibilityElement(children: .contain)
             .disabled(!host.connection.homeCardIsCurrent(card))
@@ -1289,9 +1416,7 @@ private struct HomeCardContent: View, Equatable {
                 HStack(spacing: 10) {
                     Text(agentTitle(kind)).font(.orbisCaption(.medium)).foregroundStyle(OrbisPalette(scheme).agent(kind))
                     // A pending interaction takes the status slot instead of adding a line to the card.
-                    if let error = card.error {
-                        Label(error, systemImage: "exclamationmark.circle").font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).error)
-                    } else if pending {
+                    if pending {
                         Label(L10n.tr("待确认"), systemImage: "exclamationmark.circle").font(.orbisCaption(.semibold))
                             .foregroundStyle(OrbisPalette(scheme).error)
                     } else { RuntimeStatusLabel(status: runtime.presentationStatus, title: runtime.presentationTitle) }
@@ -1413,10 +1538,20 @@ func connectionTitle(_ state: ConnectionState) -> String {
     }
 }
 
-/// The mounted input owns this anchor, including attachment rows, keyboard and multiline text.
-struct FeedbackComposerAnchorKey: PreferenceKey {
-    static var defaultValue: Anchor<CGRect>? { nil }
-    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) { value = nextValue() ?? value }
+enum FeedbackAnchorScope: Equatable { case root, chat, history }
+
+struct FeedbackBottomAnchor {
+    let scope: FeedbackAnchorScope
+    let bounds: Anchor<CGRect>
+}
+
+/// Active bottom chrome (root tab bar, chat composer + bottom overlays, history preview) reports its
+/// bounds so F3 toasts sit cleanly above the topmost visible bottom element.
+struct FeedbackBottomAnchorKey: PreferenceKey {
+    static var defaultValue: [FeedbackBottomAnchor] { [] }
+    static func reduce(value: inout [FeedbackBottomAnchor], nextValue: () -> [FeedbackBottomAnchor]) {
+        value.append(contentsOf: nextValue())
+    }
 }
 
 private struct HomeSystemToolbarModifier: ViewModifier {
@@ -1454,6 +1589,8 @@ private struct HomeSystemToolbarModifier: ViewModifier {
                                     ToolbarItem(placement: .topBarLeading) { directoryButton }
                                         .axisBehavior(.verticalPreferred)
                                 }
+                                ToolbarItem(placement: .topBarTrailing) { ExternalImportInboxButton(native: true) }
+                                    .axisBehavior(.verticalPreferred)
                                 ToolbarItem(placement: .topBarTrailing) { downloadsButton }
                                     .axisBehavior(.verticalPreferred)
                                     .visibilityPriority(.high)
@@ -1487,6 +1624,7 @@ private struct HomeSystemToolbarModifier: ViewModifier {
                         if !persistentDirectory {
                             ToolbarItem(placement: .topBarLeading) { directoryButton }
                         }
+                        ToolbarItem(placement: .topBarTrailing) { ExternalImportInboxButton(native: true) }
                         ToolbarItem(placement: .topBarTrailing) { downloadsButton }
                         ToolbarItem(placement: .topBarTrailing) { newSessionButton }
                     }
@@ -1503,7 +1641,7 @@ private struct HomeSystemToolbarModifier: ViewModifier {
             VStack(spacing: 0) {
                 Text("Orbis").font(.orbisBody(.semibold))
                     .foregroundStyle(palette.secondary)
-                Text("Easy Agents Everywhere").font(.system(size: 10, weight: .medium))
+                Text("Nothing But the Remote").font(.system(size: 10, weight: .medium))
                     .tracking(0.3)
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
@@ -1547,5 +1685,66 @@ private struct HomeSystemToolbarModifier: ViewModifier {
             .tint(palette.error)
             .disabled(!canCloseSelected)
             .accessibilityLabel(L10n.tr("关闭选中会话"))
+    }
+}
+
+private struct SettingsTabUpdateBadge: View {
+    @ObservedObject private var updates = AppUpdateCoordinator.shared
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if updates.availableUpdate != nil {
+            Circle()
+                .fill(OrbisPalette(scheme).warning)
+                .frame(width: 8, height: 8)
+                .offset(x: 3, y: -2)
+                .accessibilityIdentifier("root-tab-settings-update-dot")
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+private struct AppUpdateOverlayBridge: View {
+    @ObservedObject private var updates = AppUpdateCoordinator.shared
+    @ObservedObject var overlay: OrbisOverlay
+    let suppress: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                await updates.checkAutoIfNeeded()
+            }
+            .onAppear { presentIfNeeded() }
+            .onChange(of: updates.promptVisible) { _, _ in presentIfNeeded() }
+            .onChange(of: suppress) { _, _ in presentIfNeeded() }
+            .onChange(of: overlay.isPresenting) { _, _ in presentIfNeeded() }
+    }
+
+    private func presentIfNeeded() {
+        guard updates.promptVisible,
+              !suppress,
+              !overlay.isPresenting,
+              let candidate = updates.availableUpdate else {
+            return
+        }
+        updates.markPromptPresented()
+        overlay.showDialog(
+            L10n.tr("发现新版本 {0}", candidate.versionTag),
+            message: L10n.tr("当前版本 {0}，可升级至 {1}", "v\(updates.currentVersion)", candidate.versionTag),
+            actions: [
+                OrbisDialogAction(title: L10n.tr("稍后提醒"), role: .cancel) {
+                    updates.snoozePrompt()
+                },
+                OrbisDialogAction(title: L10n.tr("立即更新"), role: .normal) {
+                    updates.performOneClickUpdate { openURL($0) }
+                },
+            ]
+        )
     }
 }

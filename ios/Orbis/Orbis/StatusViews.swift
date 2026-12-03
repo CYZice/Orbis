@@ -12,10 +12,17 @@ struct ConnectionStatusView: View {
     @EnvironmentObject private var overlay: OrbisOverlay
     @State private var connectionOpen = false
     @State private var languageOpen = false
-    @State private var protocolOpen = false
-    @State private var proposedProtocol: RelayTransportMode = .auto
+    @State private var voiceCleanupOpen = false
+    @State private var voiceCleanupUsesAPI = false
+    @State private var extensionsOpen = false
+    @State private var relayTelemetryEnabled = false
+    @State private var relayTelemetryAvailable = false
+    @State private var relayTelemetryBusy = false
+    @State private var relayTelemetryStatus = L10n.tr("正在读取设置…")
     var root = false
     let onBack: () -> Void
+    var onOpenAgent: () -> Void = {}
+    var onOpenResources: () -> Void = {}
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let useSystemBar = root && systemVerticalBar
@@ -39,16 +46,70 @@ struct ConnectionStatusView: View {
                                 ConnectionPill(connection: store.connection, path: store.activePath, stateLabel: true)
                             }.frame(minHeight: 56).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityIdentifier("settings-connection")
-                        OrbisMotionButton {
-                            proposedProtocol = store.relayTransportMode; protocolOpen = true
-                        } label: {
+                        OrbisMotionButton(action: onOpenResources) {
                             HStack(spacing: 8) {
-                                Text(L10n.tr("连接协议")).font(.orbisBody(.semibold))
+                                Text(L10n.tr("资源管理")).font(.orbisBody(.semibold))
                                 Spacer()
-                                Text(protocolTitle(store.relayTransportMode)).font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary)
+                                if let tracked = store.resourceSnapshot?.summary.trackedBytes {
+                                    Text(formatResourceBytes(tracked)).font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary)
+                                }
                                 Image(systemName: "chevron.right").font(.orbisLabel())
                             }.frame(minHeight: 56).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityIdentifier("settings-protocol")
+                        }.buttonStyle(.plain).accessibilityIdentifier("settings-resources")
+                    }
+                    StatusSection(title: "Agent") {
+                        Button(action: onOpenAgent) {
+                            HStack {
+                                Label("Agent", systemImage: "slider.horizontal.3").font(.orbisBody(.semibold))
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.orbisLabel()).foregroundStyle(palette.secondary)
+                            }.frame(minHeight: 56).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityIdentifier("settings-open-agent")
+                        OrbisMotionButton { extensionsOpen = true } label: {
+                            HStack {
+                                Label(L10n.tr("Skill 与 MCP"), systemImage: "wrench.and.screwdriver").font(.orbisBody(.semibold))
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.orbisLabel()).foregroundStyle(palette.secondary)
+                            }.frame(minHeight: 56).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityIdentifier("settings-open-extensions")
+                    }
+                    StatusSection(title: L10n.tr("语音")) {
+                        OrbisMotionButton { voiceCleanupOpen = true } label: {
+                            HStack(spacing: 8) {
+                                Text(L10n.tr("语音清理")).font(.orbisBody(.semibold))
+                                Spacer()
+                                Text(L10n.tr(voiceCleanupUsesAPI ? "自定义模型 API" : "手机本地规则"))
+                                    .font(.orbisLabel()).foregroundStyle(palette.secondary)
+                                Image(systemName: "chevron.right").font(.orbisLabel()).foregroundStyle(palette.secondary)
+                            }.frame(minHeight: 56).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityIdentifier("settings-voice-cleanup")
+                    }
+                    StatusSection(title: L10n.tr("隐私")) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            let telemetryTitle = L10n.tr("设备使用统计")
+                            HStack(spacing: 12) {
+                                Text(telemetryTitle)
+                                    .font(.orbisBody(.semibold))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .accessibilityHidden(true)
+                                OrbisInfoButton(
+                                    title: telemetryTitle,
+                                    message: L10n.tr("Relay 会汇总活跃设备数量，以了解有多少人在使用并规划服务器开支。开启后，Relay 还会统计此设备的收发流量、连接次数和时长。遥测不会收集聊天内容、文件内容或密码。"),
+                                    identifier: "settings-device-telemetry-info"
+                                )
+                                Toggle(telemetryTitle, isOn: Binding(
+                                    get: { relayTelemetryEnabled },
+                                    set: { requested in Task { await updateRelayTelemetryConsent(requested) } }
+                                ))
+                                .labelsHidden()
+                                .disabled(!relayTelemetryAvailable || relayTelemetryBusy || store.selectedHost == nil)
+                                .accessibilityIdentifier("settings-device-telemetry")
+                            }
+                            if relayTelemetryBusy || !relayTelemetryStatus.isEmpty {
+                                Text(relayTelemetryBusy ? L10n.tr("正在保存设置…") : relayTelemetryStatus)
+                                    .font(.orbisLabel()).foregroundStyle(palette.secondary)
+                            }
+                        }.padding(.vertical, 8)
                     }
                     StatusSection(title: L10n.tr("外观")) { appearancePicker.padding(.vertical, 12) }
                     StatusSection(title: L10n.tr("语言")) {
@@ -62,6 +123,7 @@ struct ConnectionStatusView: View {
                             }.frame(minHeight: 56).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityIdentifier("settings-language")
                     }
+                    SettingsVersionSection()
                 }.padding(.horizontal, 20).padding(.vertical, 16)
             }.accessibilityIdentifier("settings-page")
         }.background(palette.base.ignoresSafeArea())
@@ -74,8 +136,74 @@ struct ConnectionStatusView: View {
                     Spacer(minLength: 0)
                 }.padding(16).orbisSheet([.medium])
             }
-            .orbisBottomSheet(isPresented: $protocolOpen) { protocolSheet.orbisSheet([.medium, .large]) }
+            .task(id: "\(store.selectedHost?.hostId ?? "")|\(store.connection.rawValue)") { await loadRelayTelemetryConsent() }
+            .task { voiceCleanupUsesAPI = (try? SecureStore.shared.voiceCleanupAPIConfig()) != nil }
+            .orbisBottomSheet(isPresented: $voiceCleanupOpen) {
+                VoiceCleanupSettings(onClose: { voiceCleanupOpen = false }, onSaved: { enabled in
+                    voiceCleanupUsesAPI = enabled
+                    voiceCleanupOpen = false
+                }).orbisSheet([.large])
+            }
+            .orbisBottomSheet(isPresented: $extensionsOpen) { AgentExtensionsSheetView(onClose: { extensionsOpen = false }).orbisSheet([.large]) }
     }
+
+    @MainActor
+    private func loadRelayTelemetryConsent() async {
+        guard let host = store.selectedHost else {
+            relayTelemetryEnabled = false
+            relayTelemetryAvailable = false
+            relayTelemetryStatus = L10n.tr("配对 Relay 后可设置")
+            return
+        }
+        let hostId = host.hostId
+        let relay = host.relay
+        relayTelemetryBusy = true
+        relayTelemetryStatus = L10n.tr("正在读取设置…")
+        defer { relayTelemetryBusy = false }
+        do {
+            let result = try await RelayTelemetryConsent.read(relay)
+            guard !Task.isCancelled, store.selectedHost?.hostId == hostId else { return }
+            if let enabled = result {
+                relayTelemetryEnabled = enabled
+                relayTelemetryAvailable = true
+                relayTelemetryStatus = ""
+            } else {
+                relayTelemetryEnabled = false
+                relayTelemetryAvailable = false
+                relayTelemetryStatus = L10n.tr("此 Relay 不支持遥测设置")
+            }
+        } catch is CancellationError { return }
+        catch {
+            guard !Task.isCancelled, store.selectedHost?.hostId == hostId else { return }
+            relayTelemetryAvailable = false
+            relayTelemetryStatus = L10n.tr("无法读取遥测设置")
+        }
+    }
+
+    @MainActor
+    private func updateRelayTelemetryConsent(_ enabled: Bool) async {
+        guard let host = store.selectedHost, relayTelemetryAvailable, !relayTelemetryBusy else { return }
+        let hostId = host.hostId
+        let relay = host.relay
+        relayTelemetryBusy = true
+        relayTelemetryStatus = ""
+        defer { relayTelemetryBusy = false }
+        do {
+            let result = try await RelayTelemetryConsent.write(relay, enabled: enabled)
+            guard store.selectedHost?.hostId == hostId else { return }
+            if let saved = result {
+                relayTelemetryEnabled = saved
+                relayTelemetryStatus = ""
+            } else {
+                relayTelemetryAvailable = false
+                relayTelemetryStatus = L10n.tr("此 Relay 不支持遥测设置")
+            }
+        } catch {
+            guard store.selectedHost?.hostId == hostId else { return }
+            relayTelemetryStatus = L10n.tr("无法保存遥测设置")
+        }
+    }
+
     private var connectionSheet: some View {
         VStack(spacing: 16) {
             OrbisPageHeader(title: L10n.tr("当前连接"), closes: true, back: { connectionOpen = false }) { EmptyView() }
@@ -157,26 +285,7 @@ struct ConnectionStatusView: View {
         }.buttonStyle(.plain).accessibilityIdentifier(dark ? "appearance-dark" : "appearance-light")
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
-    private var protocolSheet: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            OrbisPageHeader(title: L10n.tr("连接协议"), closes: true, back: { protocolOpen = false }) { EmptyView() }
-            ForEach([RelayTransportMode.auto, .ws, .quic], id: \.rawValue) { mode in
-                HStack(spacing: 0) {
-                    OrbisChoiceRow(title: protocolTitle(mode), subtitle: "", selected: proposedProtocol == mode) { proposedProtocol = mode }
-                        .accessibilityIdentifier("relay-mode-" + mode.rawValue)
-                    if mode == .quic { OrbisInfoButton(title: "QUIC", message: L10n.tr("当前网络不支持 QUIC 时无法连接")) }
-                }
-            }
-            OrbisActionButton(title: proposedProtocol == store.relayTransportMode ? L10n.tr("正在使用") : L10n.tr("改用 {0} 并重新连接", protocolTitle(proposedProtocol))) {
-                store.setRelayTransportMode(proposedProtocol); protocolOpen = false
-            }.disabled(proposedProtocol == store.relayTransportMode || store.selectedHost == nil)
-                .accessibilityIdentifier("relay-mode-apply")
-            Spacer(minLength: 0)
-        }.padding(16).background(OrbisPalette(scheme).base)
-    }
-    private func protocolTitle(_ mode: RelayTransportMode) -> String {
-        switch mode { case .auto: L10n.tr("自动"); case .ws: "WebSocket"; case .quic: "QUIC" }
-    }
+
     private func languageChoice(_ choice: AppLanguage) -> some View {
         let selected = AppLocalization.shared.preference == choice
         let title = choice == .system ? L10n.tr("跟随系统") : choice == .chinese ? "简体中文" : "English"
@@ -265,124 +374,315 @@ struct AgentProvidersView: View {
     @Environment(\.orbisAppearance) private var appearance
     @Environment(\.orbisSystemVerticalBar) private var systemVerticalBar
     @Environment(\.orbisSystemRootActions) private var systemRootActions
+    @Environment(\.orbisVisible) private var visible
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var selectedId: String?
+    @State private var chosenKind = "codex"
     @State private var moving = false
+    @State private var displayedNotice: HostConnection.AgentDialNotice?
+    @State private var previousProfiles: [AgentProvider] = []
+    @State private var reviewDialogID: UUID?
+    @State private var extensionsOpen = false
     var root = false
     let onBack: () -> Void
-    private let kinds = ["codex", "claude", "dsh", "pi"]
-    private var selectedIndex: Int { host.providers.firstIndex { $0.id == selectedId } ?? host.providers.firstIndex(where: \.enabled) ?? 0 }
-    private var provider: AgentProvider? { host.providers.indices.contains(selectedIndex) ? host.providers[selectedIndex] : nil }
+    private var owner: HostConnection { store.activeConnection }
+    private var online: Bool { owner.connection == .secured }
+    private let groups = ["codex", "claude", "dsh", "pi", "agy"]
+    private var rows: [HostConnection.AgentEnablementRow] { owner.agentDialCached ?? owner.agentEnablementRows }
+    private var managed: Bool { owner.agentEnablementAvailable || owner.agentDialCached != nil }
+    private var legacyKinds: [String]? { legacyAgentDialKinds(supported: owner.supportedAgents, launchable: owner.launchableAgents) }
+    private var kinds: [String] {
+        managed ? rows.map(\.id) : legacyKinds ?? groups
+    }
+    private var kind: String { kinds.contains(chosenKind) ? chosenKind : (kinds.first ?? "") }
+    // DeepSeek Desktop has a separate, read-only native catalog (ADR-0076).
+    private var group: String? { kind == "codexDesktop" ? "codex" : groups.contains(kind) ? kind : nil }
+    private var row: HostConnection.AgentEnablementRow? { rows.first { $0.id == kind } }
+    private var label: String { (row?.label).map { L10n.tr($0) } ?? (kind.isEmpty ? "" : agentTitle(kind)) }
+    private var powered: Bool { !managed || row?.enabled == true }
+    private var visualOn: Bool { owner.agentDialVisualEnabled(kind, committed: powered) }
+    private var write: HostConnection.AgentDialChoice? { owner.agentDialChoice(kind) }
+    private var queued: Bool { owner.agentDialQueued(kind) }
+    private var editable: Bool { visible && owner.agentDialCanEdit && row != nil && owner.agentDialReview == nil && (write == nil || queued) }
+    private var profiles: [AgentProvider] { powered ? group.map { host.providers(for: $0) } ?? [] : [] }
+    private var selectedIndex: Int { profiles.firstIndex { $0.id == selectedId } ?? profiles.firstIndex(where: \.enabled) ?? 0 }
+    private var provider: AgentProvider? { profiles.indices.contains(selectedIndex) ? profiles[selectedIndex] : nil }
     private var palette: OrbisPalette { OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist) }
+    private func statusForKind(_ k: String) -> (String, Color) {
+        let kWrite = owner.agentDialChoice(k)
+        let kQueued = owner.agentDialQueued(k)
+        let kRow = rows.first { $0.id == k }
+        if kWrite != nil { return (kQueued ? "已排队" : "待确认", palette.accent) }
+        if kRow?.enabled == false { return ("未启用", palette.faint) }
+        if !online { return ("已断开", palette.faint) }
+        if kRow == nil { return ("正在读取 Agent", palette.secondary) }
+        if k == "codexDesktop", let facts = owner.codexDesktop {
+            if facts.state == "attached" { return ("已连接", palette.success) }
+            if ["notInstalled", "not_installed"].contains(facts.state) { return ("未安装", palette.warning) }
+            if ["failed", "error", "incompatible"].contains(facts.state) { return ("接入失败", palette.error) }
+        }
+        if (owner.supportedAgents ?? []).contains(k) { return ("已连接", palette.success) }
+        if (owner.launchableAgents ?? []).contains(k) { return ("可启动", palette.secondary) }
+        return ("等待接入", palette.secondary)
+    }
+    private var sourceStatus: (String, Color) { statusForKind(kind) }
+    private func refresh() {
+        if managed && !owner.agentDialSynchronized { owner.refreshAgentEnablement() }
+        else if powered, let group, online { host.loadProviders(group) }
+    }
+    private func toggle(_ target: Bool) { if editable { owner.setAgentEnabled(kind, enabled: target) } }
+    private func choose(_ kind: String) { if kind != self.kind { selectedId = nil; chosenKind = kind } }
     var body: some View {
         let useSystemBar = root && systemVerticalBar
-        let refreshDisabled = host.providersLoading || host.changingProvider || !host.connected
+        let refreshDisabled = !online || host.changingProvider || host.providersLoading || managed && !powered && owner.agentDialSynchronized
         VStack(spacing: 0) {
             if !useSystemBar {
                 OrbisHeader {
                     if !root { OrbisIconButton(symbol: "arrow.left", label: L10n.tr("返回"), action: onBack) }
-                } title: { Text(L10n.tr("供应商")).font(.orbisTitle()) } trailing: {
-                    OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("刷新供应商")) { host.loadProviders(host.providerKind) }
-                        .disabled(refreshDisabled)
+                } title: { Text("Agent").font(.orbisTitle()) } trailing: {
+                    HStack(spacing: 8) {
+                        if online && owner.agentExtensionsAvailable {
+                            OrbisIconButton(symbol: "wrench.and.screwdriver", label: L10n.tr("Skill 与 MCP")) { extensionsOpen = true }
+                                .accessibilityIdentifier("provider-open-extensions")
+                        }
+                        OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("刷新"), action: refresh).disabled(refreshDisabled)
+                    }
                 }
             }
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Label(store.selectedHost?.hostName ?? L10n.tr("电脑"), systemImage: "laptopcomputer").font(.orbisBody(.semibold))
+            HStack(spacing: 12) {
+                if store.pairings.count > 1 {
+                    Menu {
+                        ForEach(store.pairings, id: \.hostId) { pairing in
+                            Button(pairing.hostName) { store.connect(hostId: pairing.hostId) }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Label(store.selectedHost?.hostName ?? L10n.tr("电脑"), systemImage: "laptopcomputer")
+                            Image(systemName: "chevron.down").font(.orbisCaption())
+                        }.lineLimit(1)
+                    }.font(.orbisBody(.semibold)).tint(palette.text)
+                } else { Label(store.selectedHost?.hostName ?? L10n.tr("电脑"), systemImage: "laptopcomputer").font(.orbisBody(.semibold)) }
                 Spacer(minLength: 8)
-                Text(L10n.tr("{0} 个配置", host.providers.count))
+                Text(managed ? (rows.isEmpty ? L10n.tr("正在读取 Agent") : L10n.tr("{0} / {1} 已启用", rows.filter(\.enabled).count, rows.count)) : L10n.tr("{0} 个配置", profiles.count))
                     .font(.orbisCaption()).foregroundStyle(palette.secondary).lineLimit(1).minimumScaleFactor(0.8)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 12)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, verticalSizeClass == .compact ? 4 : 12)
             GeometryReader { geometry in
-                // FOLD-03: a closed phone in landscape has room beside the dial, but not below it.
                 if geometry.size.width >= 560 && geometry.size.height < 500 {
                     HStack(spacing: 0) {
                         providerDial.frame(maxWidth: .infinity, maxHeight: .infinity)
-                        ScrollView {
-                            providerControls
-                        }
-                        .frame(width: min(340, geometry.size.width * 0.44))
-                        .accessibilityIdentifier("provider-controls-scroll")
+                        ScrollView { providerControls(compact: true) }.scrollBounceBehavior(.basedOnSize)
+                            .frame(width: min(340, geometry.size.width * 0.44))
+                            .accessibilityIdentifier("provider-controls-scroll")
                     }
                 } else {
+                    // AGENT-DIAL-04: the facts below scroll inside their own share; they never resize the dial.
                     VStack(spacing: 0) {
-                        providerDial.frame(minHeight: 300, maxHeight: .infinity)
-                        providerControls
+                        providerDial.frame(height: ProviderDialGeometry.stackedHeight(width: geometry.size.width, height: geometry.size.height))
+                        ScrollView { providerControls(compact: false) }.scrollBounceBehavior(.basedOnSize).frame(maxHeight: .infinity)
                     }
                 }
             }
         }.background(palette.base.ignoresSafeArea())
-            .orbisRootSystemToolbar(
-                enabled: useSystemBar,
-                showActions: systemRootActions,
-                title: L10n.tr("供应商"),
-                titleColor: palette.text,
-                trailingLabel: L10n.tr("刷新供应商"),
-                trailingSymbol: "arrow.clockwise",
-                trailingDisabled: refreshDisabled,
-                trailingAction: { host.loadProviders(host.providerKind) }
-            )
-            .onAppear { host.loadProviders(host.providerKind) }
-            .onChange(of: host.providerKind) { _, _ in selectedId = nil }
-            .onChange(of: host.hostKey) { _, _ in selectedId = nil; moving = false; overlay.dismissDialog() }
-            .onChange(of: host.connected) { _, connected in if !connected { moving = false; overlay.dismissDialog() } }
+            .orbisRootSystemToolbar(enabled: useSystemBar, showActions: systemRootActions, title: "Agent", titleColor: palette.text,
+                trailingLabel: L10n.tr("刷新"), trailingSymbol: "arrow.clockwise", trailingDisabled: refreshDisabled, trailingAction: refresh)
+            .task(id: DialLoadKey(host: store.selectedHostId, group: group, powered: powered, online: online, visible: visible)) {
+                if visible, online, powered, let group { host.loadProviders(group) }
+            }
+            .onChange(of: profiles, initial: true) { _, current in if powered { previousProfiles = current } }
+            .task(id: DialNoticeKey(host: store.selectedHostId, id: owner.agentDialNotice?.id)) {
+                displayedNotice = owner.agentDialNotice
+                guard displayedNotice?.status != "readFailed" else { return }
+                try? await Task.sleep(for: .seconds(4))
+                if !Task.isCancelled { displayedNotice = nil }
+            }
+            .onChange(of: host.hostKey) { _, _ in previousProfiles = []; chosenKind = "codex"; selectedId = nil; moving = false; displayedNotice = nil; dismissReviewDialog() }
+            .onChange(of: online) { _, value in if !value { moving = false; dismissReviewDialog() } }
+            .onChange(of: owner.agentDialReview) { _, review in showReview(review) }
+            .onChange(of: visible) { _, value in if value { showReview(owner.agentDialReview) } else { dismissReviewDialog(); moving = false } }
+            .onAppear { showReview(owner.agentDialReview) }
+            .onDisappear { dismissReviewDialog() }
+            .orbisBottomSheet(isPresented: $extensionsOpen) { AgentExtensionsSheetView(onClose: { extensionsOpen = false }).orbisSheet([.large]) }
+    }
+    private struct DialNoticeKey: Hashable { let host: String?; let id: String? }
+    private struct DialLoadKey: Hashable { let host: String?; let group: String?; let powered: Bool; let online: Bool; let visible: Bool }
+    private func dismissReviewDialog() {
+        if let id = reviewDialogID, overlay.dialog?.id == id { overlay.dismissDialog() }
+        reviewDialogID = nil
+    }
+    private func showReview(_ review: HostConnection.AgentDialReview?) {
+        dismissReviewDialog()
+        guard visible, online, let review else { return }
+        let expected = owner
+        let name = (rows.first { $0.id == review.kind }?.label).map { L10n.tr($0) } ?? agentTitle(review.kind)
+        var text = L10n.tr("Orbis 将断开此 Agent 的接入，不会退出原生应用。")
+        if !review.sessions.isEmpty { text += "\n\n" + review.sessions.map { "• " + $0 }.joined(separator: "\n") }
+        let extra = (review.total ?? 0) - review.sessions.count
+        if extra > 0 { text += "\n" + L10n.tr("另外 {0} 个", extra) }
+        overlay.showDialog(L10n.tr("停用 {0}？", name), message: text, actions: [
+            OrbisDialogAction(title: L10n.tr("取消"), role: .cancel) { expected.dismissAgentDialReview(review) },
+            OrbisDialogAction(title: L10n.tr("停用"), role: .destructive) {
+                guard store.activeConnection === expected else { return }
+                expected.setAgentEnabled(review.kind, enabled: false, review: review)
+            },
+        ])
+        reviewDialogID = overlay.dialog?.id
     }
     private var providerDial: some View {
-        ProviderDialView(kinds: kinds, kind: host.providerKind, providers: host.providers, selected: selectedIndex,
-            onKind: { kind in selectedId = nil; overlay.dismissDialog(); host.loadProviders(kind) },
-            onSelect: { index in if host.providers.indices.contains(index) { selectedId = host.providers[index].id } }, onMoving: { moving = $0 })
-            .overlay {
-                if host.providersLoading { ProgressView().accessibilityLabel(L10n.tr("正在读取供应商")) }
-                else if let problem = host.providerCatalogProblem { OrbisNotice(text: problem, error: host.connected).padding(20) }
-                else if host.providers.isEmpty { Text(L10n.tr("还没有供应商")).font(.orbisBody()).foregroundStyle(palette.secondary).padding(20) }
-            }
-            .accessibilityIdentifier("provider-dial-area")
+        let statuses = Dictionary(uniqueKeysWithValues: kinds.map { ($0, statusForKind($0)) })
+        let activeSessionCount = online && powered ? owner.runtimes.filter { $0.agentKind == kind }.count : 0
+        let externalSubtitle: String? = if displayedNotice?.kind == kind, let s = displayedNotice?.status, s == "externalOn" || s == "externalOff" {
+            s == "externalOn" ? "其他设备已启用" : "其他设备已停用"
+        } else { nil }
+        let errorReason: String? = kind == "codexDesktop" && powered && online && sourceStatus.1 == palette.error ? owner.codexDesktop?.reason : nil
+        let pinRests = Dictionary(uniqueKeysWithValues: kinds.map { k in
+            (k, ProviderDialGeometry.pinRest(pendingTarget: owner.agentDialChoice(k)?.target, enabled: rows.first { $0.id == k }?.enabled == true))
+        })
+        return ProviderDialView(kinds: kinds, kind: kind, providers: visualOn && !powered ? previousProfiles : profiles, selected: selectedIndex,
+            onKind: choose, onSelect: { if profiles.indices.contains($0) { selectedId = profiles[$0].id } }, onMoving: { moving = $0 },
+            rows: rows, statuses: statuses, pinRests: pinRests, label: label, status: sourceStatus.0, statusColor: sourceStatus.1, managed: managed, powered: visualOn,
+            offline: !online, editable: editable, pending: write, queued: queued,
+            activeSessionCount: activeSessionCount, externalSubtitle: externalSubtitle, errorReason: errorReason,
+            autoNudge: editable && !rows.isEmpty && rows.allSatisfy { !$0.enabled },
+            conflictID: displayedNotice?.kind == kind && displayedNotice?.status == "conflict" ? displayedNotice?.id : nil,
+            onToggle: toggle)
+            .id(store.selectedHostId)
+            .overlay(alignment: .trailing) {
+                if !managed && profiles.isEmpty && group != nil {
+                    if host.providersLoading { ProgressView().accessibilityLabel(L10n.tr("正在读取供应商")).padding(.trailing, 24) }
+                    else if host.providerCatalogProblem == nil { Text(L10n.tr("还没有供应商")).font(.orbisBody()).foregroundStyle(palette.secondary).padding(.trailing, 24) }
+                }
+            }.accessibilityIdentifier("provider-dial-area")
     }
-    private var providerControls: some View {
-        VStack(spacing: 16) {
-            quotaPanel.frame(height: 124)
-            if let provider {
+    private func providerControls(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+            let activeSessions = online && powered ? owner.runtimes.filter { $0.agentKind == kind } : []
+            let quotaReady = provider?.subscriptionSupported == true && provider?.enabled == true
+            // AGENT-DIAL-05: the facts slot, the action and the position line hold the same place for every Agent;
+            // the slot shows one fact at a time and prompts only follow, so switching never moves the action.
+            ZStack(alignment: .topLeading) {
+                if !activeSessions.isEmpty && !quotaReady {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(activeSessions.prefix(2)), id: \.runtimeId) { runtime in
+                            let title = (runtime.sessionName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                                ?? (runtime.name.isEmpty ? runtime.runtimeId : runtime.name)
+                            HStack(spacing: 8) {
+                                Circle().fill(palette.success).frame(width: 8, height: 8)
+                                Text(title).font(.orbisCaption()).foregroundStyle(palette.text).lineLimit(1)
+                            }
+                        }
+                        let remaining = activeSessions.count - 2
+                        Text(remaining > 0 ? L10n.tr("另外 {0} 个", remaining) : L10n.tr("{0} 个会话", activeSessions.count))
+                            .font(.orbisCaption()).foregroundStyle(palette.success)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                        .neuSurface(inset: true, radius: 12, intensity: 0.35, concentric: false)
+                        .accessibilityIdentifier("provider-running-sessions")
+                } else if powered && group != nil && (provider != nil || !managed) { quotaPanel(compact: compact) }
+            }.frame(maxWidth: .infinity, minHeight: compact ? 96 : 112, alignment: .topLeading)
+            if let write {
+                OrbisActionButton(title: L10n.tr(write.target ? "正在启用" : "正在停用"), symbol: "clock") {}.disabled(true)
+            } else if managed && row == nil {
+                OrbisActionButton(title: L10n.tr("正在读取 Agent")) {}.disabled(true)
+            } else if managed && !powered {
+                OrbisActionButton(title: L10n.tr("启用 {0}", label), symbol: "power", tint: palette.agent(kind)) { toggle(true) }
+                    .disabled(!editable || moving).accessibilityIdentifier("agent-enable-action")
+            } else if let provider {
                 let active = provider.enabled && !provider.additive
-                OrbisActionButton(title: actionTitle(provider), symbol: active ? "checkmark" : provider.additive ? (provider.enabled ? "xmark" : "plus") : "arrow.left.arrow.right", tint: palette.agent(provider.kind)) {
-                    apply(provider)
-                }.disabled(active || moving || host.providersLoading || !host.canChangeProvider)
+                OrbisActionButton(title: provider.kind == "agy" && !provider.enabled ? L10n.tr("请在电脑上登录") : actionTitle(provider),
+                    symbol: active ? "checkmark" : provider.kind == "agy" ? "lock" : provider.additive ? (provider.enabled ? "xmark" : "plus") : "arrow.left.arrow.right",
+                    tint: palette.agent(provider.kind)) { if provider.kind != "agy" { apply(provider) } }
+                    .disabled(provider.kind == "agy" || active || moving || !online || !host.canChangeProvider(for: provider.kind))
                     .accessibilityIdentifier("provider-action-" + provider.id)
-            } else { OrbisActionButton(title: L10n.tr("正在使用")) {}.disabled(true) }
-            HStack {
-                Spacer()
-                Text("\(host.providers.isEmpty ? 0 : selectedIndex + 1) / \(host.providers.count)")
-                    .accessibilityLabel(L10n.tr("配置 {0} / {1}", host.providers.isEmpty ? 0 : selectedIndex + 1, host.providers.count))
-                    .accessibilityIdentifier("provider-position")
-            }.font(.orbisCaption()).foregroundStyle(palette.secondary)
-            if let notice = host.providerNotice { OrbisNotice(text: notice) }
-        }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 16)
+            } else {
+                OrbisActionButton(title: L10n.tr(managed && group == nil ? "已启用" : host.providersLoading ? "正在读取供应商" : "当前没有可用供应商"), symbol: managed && group == nil ? "checkmark" : nil) {}.disabled(true)
+            }
+            // Prompts share the line under the action with the position, so the first one stays in view
+            // and any more only grow downward; nothing above the action ever moves for them.
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if powered, let group, let problem = host.providerCatalogProblem(for: group) {
+                        Label(problem, systemImage: "exclamationmark.circle").font(.orbisCaption())
+                            .foregroundStyle(online ? palette.error : palette.secondary).accessibilityIdentifier("provider-catalog-problem")
+                    }
+                    if powered && group != nil, let provider, provider.enabled && provider.subscriptionSupported, let error = host.subscriptionQuota(for: provider)?.error {
+                        Label(error, systemImage: "exclamationmark.circle")
+                            .font(.orbisCaption()).foregroundStyle(palette.error)
+                            .accessibilityIdentifier("provider-quota-error")
+                    }
+                    if kind == "codexDesktop", powered, online, let reason = owner.codexDesktop?.reason, sourceStatus.1 == palette.error {
+                        Text(reason).font(.orbisCaption()).foregroundStyle(palette.error)
+                    }
+                    if !online {
+                        Text(owner.agentDialLastSync.map { L10n.tr("等待电脑连接 · 上次同步 {0}", $0.formatted(date: .omitted, time: .shortened)) } ?? L10n.tr("等待电脑连接"))
+                            .font(.orbisCaption()).foregroundStyle(palette.warning)
+                    }
+                    if powered, group == host.providerKind, let notice = host.providerNotice { OrbisNotice(text: notice).accessibilityIdentifier("provider-notice") }
+                    if let feedback = displayedNotice { feedbackRow(feedback) }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                if !profiles.isEmpty || !managed {
+                    Text("\(profiles.isEmpty ? 0 : selectedIndex + 1) / \(profiles.count)")
+                        .accessibilityLabel(L10n.tr("配置 {0} / {1}", profiles.isEmpty ? 0 : selectedIndex + 1, profiles.count))
+                        .accessibilityIdentifier("provider-position")
+                        .font(.orbisCaption()).foregroundStyle(palette.secondary)
+                }
+            }.frame(minHeight: 20, alignment: .top)
+        }.padding(.horizontal, compact ? 16 : 20).padding(.top, compact ? 6 : 12).padding(.bottom, compact ? 12 : 16)
     }
-    private var quotaPanel: some View {
-        Group {
+    private func feedbackRow(_ feedback: HostConnection.AgentDialNotice) -> some View {
+        let name = (rows.first { $0.id == feedback.kind }?.label).map { L10n.tr($0) } ?? label
+        let text: String = switch feedback.status {
+        case "disabled": L10n.tr("已停用 {0}", name)
+        case "externalOn": L10n.tr("{0} 已在其他设备启用", name)
+        case "externalOff": L10n.tr("{0} 已在其他设备停用", name)
+        case "conflict": L10n.tr("Agent 设置已在其他设备更新，请确认后重试")
+        case "interrupted": L10n.tr(owner.agentDialSynchronized ? "已按电脑同步" : "未确认，等待电脑同步")
+        default: L10n.tr("无法读取或保存 Agent 设置")
+        }
+        return HStack {
+            Text(text).font(.orbisCaption()).foregroundStyle(palette.secondary)
+            Spacer(minLength: 0)
+            if feedback.status == "disabled", let kind = feedback.kind, owner.agentDialCanEdit, feedback.revision == owner.agentEnablementRevision {
+                Button(L10n.tr("撤销")) { owner.setAgentEnabled(kind, enabled: true, expectedRevision: feedback.revision); displayedNotice = nil }
+            } else if feedback.status == "readFailed", online { Button(L10n.tr("刷新"), action: owner.refreshAgentEnablement) }
+        }
+    }
+    private func quotaPanel(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
             if let provider, provider.enabled && provider.subscriptionSupported {
+                let snapshot = host.subscriptionQuota(for: provider)
+                let loading = host.isQueryingQuota(for: provider)
                 HStack(alignment: .top, spacing: 20) {
                     ForEach(["five_hour", "seven_day"], id: \.self) { name in
-                        let own = host.quotaProviderId == provider.id
-                        ProviderQuotaCell(name: name, window: own ? host.quota?.windows.first { $0.name == name } : nil,
-                            loading: own && host.queryingQuota, tint: palette.agent(provider.kind))
+                        ProviderQuotaCell(name: name, window: snapshot?.quota?.windows.first { $0.name == name },
+                            loading: loading, failed: snapshot?.error != nil, tint: palette.agent(provider.kind))
                     }
                     OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("刷新配额"), compact: true) {
                         if let key = host.hostKey { host.querySubscription(provider, expectedHostKey: key) }
                     // Same precondition as querySubscription: an enabled refresh always sends a fresh read.
                     }.disabled(!host.canChangeProvider(for: provider.kind)).accessibilityIdentifier("provider-quota-refresh")
                 }
-                .overlay(alignment: .bottomLeading) {
-                    if host.quotaProviderId == provider.id, let error = host.quotaError { Text(error).font(.orbisCaption()).foregroundStyle(palette.error) }
+                if let pools = snapshot?.quota?.pools {
+                    ForEach(Array(pools.prefix(8))) { pool in
+                        let fiveHour = pool.windows.first { $0.name == "five_hour" }?.remainingPercent.map { L10n.tr("{0}%", Int($0.rounded())) } ?? "—"
+                        let weekly = pool.windows.first { $0.name == "seven_day" }?.remainingPercent.map { L10n.tr("{0}%", Int($0.rounded())) } ?? "—"
+                        HStack(spacing: 8) {
+                            Text(pool.label).lineLimit(1)
+                            Spacer(minLength: 0)
+                            Text(L10n.tr("5 小时 {0} · 周 {1}", fiveHour, weekly)).lineLimit(1)
+                        }.font(.orbisCaption()).foregroundStyle(palette.secondary)
+                    }
                 }
             } else {
                 OrbisStatusWithInfo(title: L10n.tr("配额不可用"), message: L10n.tr("这个配置不提供配额查询"))
             }
-        }
+        }.frame(minHeight: compact ? 96 : 112, alignment: .top)
     }
     private func actionTitle(_ provider: AgentProvider) -> String {
         if provider.additive { return provider.enabled ? L10n.tr("移出 {0}", provider.name) : L10n.tr("启用 {0}", provider.name) }
         return provider.enabled ? L10n.tr("正在使用 {0}", provider.name) : L10n.tr("切换到 {0}", provider.name)
     }
     private func apply(_ provider: AgentProvider) {
-        guard !moving, let key = host.hostKey, host.canChangeProvider else { return }
+        guard !moving, powered, online, let key = host.hostKey, host.canChangeProvider(for: provider.kind) else { return }
         let removing = provider.additive && provider.enabled
         overlay.showDialog(removing ? L10n.tr("移出 {0}？", provider.name) : L10n.tr("切换 {0} 到 {1}？", agentTitle(provider.kind), provider.name), message: provider.confirmation, actions: [
             OrbisDialogAction(title: L10n.tr("取消"), role: .cancel),
@@ -400,6 +700,7 @@ private struct ProviderQuotaCell: View {
     let name: String
     let window: SubscriptionQuota.Window?
     let loading: Bool
+    let failed: Bool
     let tint: Color
     var body: some View {
         let p = OrbisPalette(scheme)
@@ -413,7 +714,7 @@ private struct ProviderQuotaCell: View {
             }.foregroundStyle(p.secondary)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(remaining.map { String(format: "%.0f", $0) } ?? "—").font(.orbisDisplay()).foregroundStyle(low ? p.error : p.text)
-                Text("%").font(.orbisLabel()).foregroundStyle(p.secondary)
+                if remaining != nil { Text("%").font(.orbisLabel()).foregroundStyle(p.secondary) }
             }
             GeometryReader { proxy in
                 Capsule().fill(.clear).neuSurface(inset: true, radius: 3, intensity: 0.4, concentric: false)
@@ -421,8 +722,10 @@ private struct ProviderQuotaCell: View {
             }.frame(height: 6)
             if loading { Text(L10n.tr("正在查询")).font(.orbisCaption()).foregroundStyle(p.secondary) }
             else if let reset = window?.resetsAt {
-                Text(Date(timeIntervalSince1970: Double(reset) / 1000), style: .relative).font(.orbisCaption()).foregroundStyle(p.secondary).lineLimit(1)
-            } else { Text(L10n.tr("待查询")).font(.orbisCaption()).foregroundStyle(p.secondary) }
+                Text(subscriptionQuotaResetCountdown(resetsAt: reset, now: Date()))
+                    .font(.orbisCaption()).foregroundStyle(p.secondary)
+                    .accessibilityIdentifier("provider-quota-reset-" + name)
+            } else { Text(L10n.tr(failed || window != nil ? "暂不可用" : "待查询")).font(.orbisCaption()).foregroundStyle(p.secondary) }
         }.frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("provider-quota-" + name)
@@ -443,6 +746,42 @@ private struct ProviderDialView: View {
     let onKind: (String) -> Void
     let onSelect: (Int) -> Void
     let onMoving: (Bool) -> Void
+    let rows: [HostConnection.AgentEnablementRow]
+    let statuses: [String: (String, Color)]
+    let pinRests: [String: Double]
+    let label: String
+    let status: String
+    let statusColor: Color
+    let managed: Bool
+    let powered: Bool
+    let offline: Bool
+    let editable: Bool
+    let pending: HostConnection.AgentDialChoice?
+    let queued: Bool
+    let activeSessionCount: Int
+    let externalSubtitle: String?
+    let errorReason: String?
+    let autoNudge: Bool
+    let conflictID: String?
+    let onToggle: (Bool) -> Void
+    @State private var nudged = false
+    @State private var recoil = 0.0
+    @State private var sweep = 1.0
+    @State private var dimSweep = 0.0
+    @State private var showStatusInfo = false
+    @State private var pinDrag: Double?
+    @State private var pinOwner: String?
+    @State private var pinStartEnabled = false
+    @State private var pinStartChoice: HostConnection.AgentDialChoice?
+    @State private var pinArmed = false
+    @State private var pinTouched = false
+    @State private var axisLocked = false
+    @State private var hint: String?
+    @State private var nudge = 0.0
+    @State private var hintTask: Task<Void, Never>?
+    @State private var ringLit = false
+    /// The Agent whose power state the ring last showed; a different Agent snaps instead of animating.
+    @State private var poweredKind: String?
     @State private var groupPosition = 0.0
     @State private var profilePosition = 0.0
     @State private var handle: ProviderDialGeometry.Handle?
@@ -451,13 +790,21 @@ private struct ProviderDialView: View {
     @State private var moved = false
     @State private var agentPulse = 0
     @State private var profilePulse = 0
-    private var groupIndex: Int { kinds.firstIndex(of: kind) ?? 1 }
+    /// The selected Agent's resting pin travel, animated only while the same Agent stays selected.
+    @State private var restTravel = 0.0
+    private var groupIndex: Int { kinds.firstIndex(of: kind) ?? 0 }
+    private var actualPower: Bool { !managed || ringLit }
+    private var pinRest: Double { ProviderDialGeometry.pinRest(pendingTarget: pending?.target, enabled: powered) }
+    private var selectedTravel: Double { pinDrag ?? (restTravel + nudge) }
+    private struct PinRestKey: Equatable { let kind: String; let rest: Double }
+    private struct PowerKey: Equatable { let kind: String; let powered: Bool }
+    private var pinColor: Color { conflictID != nil ? palette.error : offline || !powered && pending == nil ? palette.faint : palette.agent(kind) }
     private var palette: OrbisPalette { OrbisPalette(scheme) }
     var body: some View {
         GeometryReader { proxy in
             let g = ProviderDialGeometry.Layout(width: proxy.size.width, height: proxy.size.height)
             ZStack(alignment: .topLeading) {
-                disc(radius: g.radius, intensity: 1)
+                disc(radius: g.radius, inset: managed && !actualPower, intensity: actualPower ? 1 : 0.45)
                     .overlay { if keyboardHandle == .profile { Circle().stroke(palette.agent(kind), lineWidth: 2).padding(4) } }
                     .focusEffectDisabled()
                     .onKeyPress(keys: [.upArrow, .downArrow, .home, .end]) { key in keyboardBrowse(.profile, key: key.key) }
@@ -475,7 +822,7 @@ private struct ProviderDialView: View {
                 disc(radius: g.hubRadius, intensity: hubIntensity)
                     .overlay { if keyboardHandle == .agent { Circle().stroke(palette.agent(kind), lineWidth: 2).padding(4) } }
                     .focusEffectDisabled()
-                    .onKeyPress(keys: [.upArrow, .downArrow, .home, .end]) { key in keyboardBrowse(.agent, key: key.key) }
+                    .onKeyPress(keys: [.upArrow, .downArrow, .home, .end, .leftArrow, .rightArrow, .space]) { key in keyboardBrowse(.agent, key: key.key) }
                     .onKeyPress(.tab, phases: .down) { key in
                         if key.modifiers.contains(.shift) { keyboardHandle = .profile; return .handled }
                         return .ignored
@@ -488,15 +835,43 @@ private struct ProviderDialView: View {
                     Circle().fill(palette.faint.opacity(0.5)).frame(width: 3, height: 3)
                         .position(x: g.centerX + (g.hubRadius - 8) * cos(angle), y: g.centerY + (g.hubRadius - 8) * sin(angle))
                 }
-                agentScale(g).opacity(handle == .profile ? 0.4 : 1)
+                // AGENT-DIAL-04: the groove is fixed hardware at the gate and never leaves; each Agent is
+                // drawn once and its pin retracts or extends along the groove as the ring docks it.
+                if managed && !kind.isEmpty { pinGroove(g) }
+                if !managed {
+                    Color.clear.frame(width: 36, height: 36).neuSurface(inset: true, radius: 18, intensity: 0.4, concentric: false)
+                        .modifier(OrbisDialPulse(trigger: agentPulse, peak: 1.08))
+                        .position(x: g.centerX + g.agentRadius, y: g.centerY)
+                }
+                DialAgentRing(position: groupPosition, travel: selectedTravel, g: g, kinds: kinds, kind: kind, managed: managed,
+                    dimmed: handle == .profile, rests: pinRests, palette: palette, conflict: conflictID != nil, recoil: recoil,
+                    offline: offline, enabled: agentEnabled, onTap: settleAgent) { agent, gate in agentBead(agent, gate: gate) }
                 disc(radius: g.holeRadius, inset: true, intensity: 0.65).position(x: g.centerX, y: g.centerY)
-                Circle().fill(palette.agent(kind)).frame(width: 8, height: 8)
-                    .modifier(OrbisDialPulse(trigger: profilePulse, peak: 1.5))
-                    .position(x: g.centerX + g.radius + 12, y: g.centerY)
+                Circle().fill(!managed ? palette.agent(kind) : actualPower && !offline && status == "已连接" ? statusColor : .clear)
+                    .overlay { if managed && (!actualPower || offline || status != "已连接") { Circle().strokeBorder(actualPower && !offline ? statusColor : palette.faint, lineWidth: 1.1) } }
+                    .frame(width: 7, height: 7).modifier(OrbisDialPulse(trigger: profilePulse, peak: 1.5))
+                    .position(x: g.centerX + g.radius + 8, y: g.centerY)
+                OrbisDialSweep(progress: sweep, tint: palette.agent(kind), geometry: g)
+                    .opacity(managed && !offline && !reduced ? 1 : 0).allowsHitTesting(false)
+                if dimSweep > 0.01 {
+                    OrbisDialSweep(progress: dimSweep, tint: palette.faint, geometry: g)
+                        .opacity(managed && !offline && !reduced ? 0.8 : 0).allowsHitTesting(false)
+                }
+                if managed && powered && !offline && !reduced && (status.hasPrefix("准备") || status.hasPrefix("正在") || status.hasPrefix("安装")) {
+                    TimelineView(.animation) { timeline in
+                        let angle = (timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4) * 360
+                        Path { path in
+                            path.addArc(center: CGPoint(x: g.centerX, y: g.centerY), radius: g.radius - 12,
+                                        startAngle: .degrees(angle - 36), endAngle: .degrees(angle + 36), clockwise: false)
+                        }.stroke(palette.agent(kind).opacity(0.55), lineWidth: 2)
+                    }.allowsHitTesting(false)
+                }
+                if managed && !kind.isEmpty { pinAccessibility(g) }
+                if managed && profilesHidden && !kind.isEmpty { nameplate(g) }
             }.frame(width: proxy.size.width, height: proxy.size.height).clipped()
                 .contentShape(Rectangle()).gesture(gesture(g))
                 .background {
-                    OrbisDialKeyboardBridge(active: visible && scenePhase == .active,
+                    OrbisDialKeyboardBridge(active: visible && scenePhase == .active, pinEditable: managed && editable,
                         focus: Binding(get: { keyboardHandle }, set: { keyboardHandle = $0 }),
                         browse: { owner, key in _ = keyboardBrowse(owner, key: key) })
                 }
@@ -506,52 +881,126 @@ private struct ProviderDialView: View {
                         .accessibilityElement().accessibilityLabel("Agent").accessibilityValue(agentTitle(kind))
                         .accessibilityAdjustableAction { direction in adjustAgent(direction) }
                 }
-                .accessibilityLabel(L10n.tr("供应商圆盘"))
-                .accessibilityValue(providers.indices.contains(selected) ? providers[selected].name : L10n.tr("还没有供应商"))
+                .accessibilityLabel(L10n.tr(managed ? "Agent 转盘" : "供应商圆盘"))
+                .accessibilityValue(providers.indices.contains(selected) ? providers[selected].name : L10n.tr(status))
                 .accessibilityAdjustableAction { direction in
                     let next = max(0, min(providers.count - 1, selected + (direction == .increment ? 1 : -1)))
                     settleProfile(next)
                 }
         }.onAppear {
-            groupPosition = Double(groupIndex); profilePosition = Double(selected)
+            groupPosition = Double(groupIndex); profilePosition = Double(selected); ringLit = powered; restTravel = pinRest
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--preview-provider-keyboard") {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { keyboardHandle = .profile }
+                keyboardHandle = .profile
             }
             #endif
         }
             .onChange(of: dragging) { old, active in if old && !active { resetGesture() } }
             .onChange(of: visible) { _, active in if !active { keyboardHandle = nil; resetGesture() } }
             .onChange(of: scenePhase) { _, phase in if phase != .active { keyboardHandle = nil; resetGesture() } }
-            .onDisappear { keyboardHandle = nil; resetGesture() }
+            .onDisappear { keyboardHandle = nil; resetGesture(); hintTask?.cancel() }
+            .onChange(of: kinds) { _, _ in resetGesture(); groupPosition = Double(groupIndex) }
+            .task(id: autoNudge && visible) {
+                guard visible, autoNudge, !nudged else { return }
+                try? await Task.sleep(for: .milliseconds(900))
+                guard !Task.isCancelled else { return }
+                nudged = true; nudgePin()
+                try? await Task.sleep(for: .milliseconds(540))
+                if !Task.isCancelled { nudgePin() }
+            }
+            .task(id: conflictID) {
+                recoil = 0
+                guard conflictID != nil, !reduced else { return }
+                for offset in [-4.0, 3.0, 0.0] {
+                    withAnimation(.easeOut(duration: 0.055)) { recoil = offset }
+                    try? await Task.sleep(for: .milliseconds(55)); if Task.isCancelled { return }
+                }
+            }
+            // AGENT-DIAL-07: power effects play only when the same Agent's enablement changes. Turning the ring to
+            // another Agent shows that Agent's state at once; the effect is slow enough to read.
+            .task(id: PowerKey(kind: kind, powered: powered)) {
+                if poweredKind != kind { poweredKind = kind; ringLit = powered; sweep = 1; dimSweep = 0; return }
+                if managed && powered && !ringLit && !offline {
+                    dimSweep = 0
+                    if !reduced { try? await Task.sleep(for: .milliseconds(170)) }
+                    guard !Task.isCancelled else { return }
+                    withAnimation(reduced ? nil : .easeOut(duration: 0.5)) { ringLit = true }
+                    if !reduced {
+                        sweep = 0
+                        withAnimation(.easeOut(duration: 0.9)) { sweep = 1 }
+                    }
+                    OrbisHaptics.commit()
+                } else if managed && !powered && ringLit && !offline {
+                    withAnimation(reduced ? nil : .easeOut(duration: 0.5)) { ringLit = false }
+                    if !reduced {
+                        dimSweep = 1
+                        withAnimation(.easeOut(duration: 0.75)) { dimSweep = 0 }
+                    }
+                } else { ringLit = powered; dimSweep = 0 }
+            }
             .onChange(of: kind) { _, _ in
+                showStatusInfo = false
                 agentPulse += 1
                 if handle == nil { groupPosition = Double(groupIndex) }
                 withAnimation(reduced ? nil : InteractionMotion.state) { profilePosition = Double(selected) }
             }
             .onChange(of: selected) { _, index in if handle == nil { profilePosition = Double(index) } }
+            // A newly selected Agent starts from its own rest, never mid-way from the previous Agent's pin.
+            .onChange(of: PinRestKey(kind: kind, rest: pinRest)) { old, new in
+                if old.kind == new.kind && !reduced { withAnimation(.easeOut(duration: 0.17)) { restTravel = new.rest } }
+                else { restTravel = new.rest }
+            }
     }
     private func disc(radius: Double, inset: Bool = false, intensity: CGFloat) -> some View {
         Circle().fill(.clear).frame(width: radius * 2, height: radius * 2)
             .neuSurface(inset: inset, radius: radius, intensity: intensity, concentric: false)
             .environment(\.orbisSurface, nil)
     }
-    private func agentScale(_ g: ProviderDialGeometry.Layout) -> some View {
-        ZStack {
-            Color.clear.frame(width: 36, height: 36).neuSurface(inset: true, radius: 18, intensity: 0.4, concentric: false)
-                .modifier(OrbisDialPulse(trigger: agentPulse, peak: 1.08))
-                .position(x: g.centerX + g.agentRadius, y: g.centerY)
-            ForEach(Array(kinds.enumerated()), id: \.offset) { index, agent in
-                let angle = (Double(index) - groupPosition) * g.agentStep * .pi / 180
-                let x = g.centerX + g.agentRadius * cos(angle)
-                if x >= 30 {
-                    AgentEmblem(kind: agent, size: 20, recessed: false)
-                        .saturation(index == groupIndex ? 1 : 0).opacity(index == groupIndex ? 1 : 0.4)
-                        .position(x: x, y: g.centerY + g.agentRadius * sin(angle))
-                        .onTapGesture { settleAgent(index) }
+    private func agentEnabled(_ agent: String) -> Bool { agent == kind ? powered : rows.first { $0.id == agent }?.enabled == true }
+    /// One Agent's face on the ring; the selected Agent shows its pending write in place of its mark.
+    @ViewBuilder private func agentBead(_ agent: String, gate: Double) -> some View {
+        if managed && agent == kind && pending != nil {
+            if queued { Circle().strokeBorder(pinColor, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])).padding(7) }
+            else if reduced { Circle().trim(from: 0, to: 0.72).stroke(pinColor, style: StrokeStyle(lineWidth: 1.5, lineCap: .round)).padding(7) }
+            else { ProgressView().tint(pinColor) }
+        } else {
+            let enabled = agentEnabled(agent)
+            let agentStatus = statuses[agent] ?? (status, statusColor)
+            dialMark(agent, muted: offline || !enabled, emphasis: gate)
+                .frame(width: 44, height: 44)
+                .overlay {
+                    if managed { dialBadges(agent, showStatusDot: enabled && !offline, statusLabel: agentStatus.0, statusTone: agentStatus.1) }
                 }
+        }
+    }
+    @ViewBuilder private func dialBadges(_ id: String, showStatusDot: Bool, statusLabel: String, statusTone: Color) -> some View {
+        ZStack {
+            if showStatusDot {
+                Group {
+                    if statusLabel == "可启动" {
+                        Circle().strokeBorder(palette.secondary, lineWidth: 1.5).frame(width: 7, height: 7)
+                    } else {
+                        Circle().fill(statusTone).frame(width: 7, height: 7)
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(5)
+            }
+            if let variant = ProviderDialGeometry.variant(for: id) {
+                Circle().fill(.clear).frame(width: 14, height: 14)
+                    .neuSurface(radius: 7, intensity: 0.25, concentric: false)
+                    .environment(\.orbisSurface, nil)
+                    .overlay {
+                        Image(systemName: variant == "terminal" ? "terminal" : variant == "web" ? "globe" : "display")
+                            .font(.system(size: 7.5, weight: .semibold)).foregroundStyle(palette.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing).padding(2)
             }
         }
+    }
+    private var subtitleInfo: (String, Color)? {
+        if let externalSubtitle { return (externalSubtitle, palette.agent(kind)) }
+        if let errorReason { return (errorReason, palette.error) }
+        if powered && !offline && activeSessionCount > 0 { return (L10n.tr("{0} 个运行中", activeSessionCount), palette.success) }
+        return nil
     }
     private func profileScale(_ g: ProviderDialGeometry.Layout) -> some View {
         ZStack {
@@ -563,20 +1012,36 @@ private struct ProviderDialView: View {
                     let outer = g.radius - 10, inner = outer - (major ? 14 : index % 2 == 0 ? 9 : 5)
                     path.move(to: CGPoint(x: g.centerX + inner * cos(angle), y: g.centerY + inner * sin(angle)))
                     path.addLine(to: CGPoint(x: g.centerX + outer * cos(angle), y: g.centerY + outer * sin(angle)))
-                    context.stroke(path, with: .color(palette.faint), lineWidth: 1)
+                    context.stroke(path, with: .color(palette.faint.opacity(offline ? 0.32 : actualPower ? 1 : 0.28)), lineWidth: 1)
                 }
             }
-            ForEach(Array(providers.enumerated()), id: \.element.id) { index, provider in
+            ForEach(Array((actualPower ? providers : []).enumerated()), id: \.element.id) { index, provider in
                 let delta = Double(index) - profilePosition
                 let angle = delta * g.profileStep * .pi / 180
                 let x = g.centerX + (g.radius + 28) * cos(angle), y = g.centerY + (g.radius + 28) * sin(angle)
                 if abs(delta) <= 3.5 && x >= 20 {
                     VStack(alignment: .leading, spacing: 4) {
-                        if abs(delta) < 0.5 { Text(agentTitle(kind)).font(.orbisCaption()).foregroundStyle(palette.agent(kind)) }
+                        if abs(delta) < 0.5 { Text(label).font(.orbisCaption()).foregroundStyle(palette.agent(kind)) }
                         Text(provider.name).font(abs(delta) < 0.5 ? .orbisTitle() : .orbisBody()).lineLimit(1)
                             .foregroundStyle(abs(delta) < 0.5 ? palette.text : palette.secondary)
                         if abs(delta) < 0.5 {
                             Text(provider.official ? L10n.tr("官方") : L10n.tr("自定义配置")).font(.orbisCaption()).foregroundStyle(palette.secondary)
+                            if managed && (hint != nil || status != "已连接") {
+                                HStack(spacing: 4) {
+                                    Text(L10n.tr(hint ?? status)).font(.orbisCaption()).foregroundStyle(statusColor)
+                                    if let info = ProviderDialGeometry.infoHint(for: status), hint == nil {
+                                        Button { showStatusInfo.toggle() } label: {
+                                            Image(systemName: "info.circle").font(.system(size: 13)).foregroundStyle(palette.secondary)
+                                        }.buttonStyle(.plain).accessibilityLabel(L10n.tr(info))
+                                    }
+                                }
+                                if showStatusInfo, let info = ProviderDialGeometry.infoHint(for: status), hint == nil {
+                                    Text(L10n.tr(info)).font(.orbisCaption()).foregroundStyle(palette.secondary)
+                                }
+                            }
+                            if let sub = subtitleInfo {
+                                Text(sub.0).font(.orbisCaption()).foregroundStyle(sub.1).lineLimit(2)
+                            }
                             if provider.enabled { Text(provider.additive ? L10n.tr("已启用") : L10n.tr("使用中")).font(.orbisCaption()).foregroundStyle(palette.success) }
                         }
                     }.frame(width: max(136, g.width - x - 8), alignment: .leading)
@@ -589,52 +1054,143 @@ private struct ProviderDialView: View {
             }
         }.opacity(handle == .agent ? 0.4 : 1)
     }
+    private var profilesHidden: Bool { !actualPower || providers.isEmpty }
+    @ViewBuilder private func dialMark(_ id: String, muted: Bool, emphasis: Double = 1) -> some View {
+        if AgentIdentity(kind: id) != nil { AgentEmblem(kind: id, size: 20, recessed: false).saturation(muted ? 0 : emphasis).opacity(muted ? 0.66 : 0.66 + 0.34 * emphasis) }
+        else { Image(systemName: "terminal").font(.system(size: 18, weight: .semibold)).foregroundStyle(palette.faint) }
+    }
+    private func nameplate(_ g: ProviderDialGeometry.Layout) -> some View {
+        let x = g.centerX + g.radius + 28
+        let width = max(64, min(150, g.width - x - 12))
+        let info = ProviderDialGeometry.infoHint(for: status)
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(label).font(.orbisCaption()).foregroundStyle(powered && !offline ? palette.agent(kind) : palette.faint)
+            HStack(spacing: 6) {
+                Text(L10n.tr(hint ?? status)).font(.orbisTitle()).foregroundStyle(statusColor).lineLimit(2)
+                if info != nil && hint == nil {
+                    Button { showStatusInfo.toggle() } label: {
+                        Image(systemName: "info.circle").font(.system(size: 15)).foregroundStyle(palette.secondary)
+                    }.buttonStyle(.plain).accessibilityIdentifier("provider-status-info")
+                }
+            }
+            if showStatusInfo, let info, hint == nil {
+                Text(L10n.tr(info)).font(.orbisCaption()).foregroundStyle(palette.secondary).lineLimit(3)
+            }
+            if let sub = subtitleInfo {
+                Text(sub.0).font(.orbisCaption()).foregroundStyle(sub.1).lineLimit(2)
+            }
+        }.frame(width: width, alignment: .leading).position(x: x + width / 2, y: g.centerY - 4)
+    }
+    private func pinGroove(_ g: ProviderDialGeometry.Layout) -> some View {
+        Capsule().fill(.clear).frame(width: g.pinTravel + 44, height: 44)
+            .neuSurface(inset: true, radius: 22, intensity: 0.55, concentric: false).environment(\.orbisSurface, nil)
+            .overlay {
+                if pinArmed { Capsule().strokeBorder(palette.agent(kind).opacity(0.8), lineWidth: 2) }
+            }
+            .position(x: g.pinStart + g.pinTravel / 2, y: g.centerY).allowsHitTesting(false)
+    }
+    private func pinAccessibility(_ g: ProviderDialGeometry.Layout) -> some View {
+        ZStack {
+            Color.clear.frame(width: g.pinTravel + 48, height: 48)
+                .position(x: g.pinStart + g.pinTravel / 2, y: g.centerY)
+                .accessibilityElement().accessibilityLabel(label).accessibilityValue(L10n.tr(hint ?? status))
+                .accessibilityAddTraits(.isToggle).accessibilityIdentifier("agent-enablement-" + kind)
+                .accessibilityAction { if editable { onToggle(!(pending?.target ?? powered)) } }
+                .accessibilityAction(named: Text(L10n.tr((pending?.target ?? powered) ? "停用" : "启用"))) {
+                    if editable { onToggle(!(pending?.target ?? powered)) }
+                }.disabled(!editable)
+        }.frame(width: g.width, height: g.height).allowsHitTesting(false)
+    }
+    private func nudgePin() {
+        guard editable, pending == nil else { return }
+        hintTask?.cancel()
+        hint = powered ? "向内拉停用" : "向外推启用"
+        if !reduced { withAnimation(.easeOut(duration: 0.17)) { nudge = powered ? -0.16 : 0.16 } }
+        hintTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300)); guard !Task.isCancelled else { return }
+            withAnimation(reduced ? nil : .easeOut(duration: 0.22)) { nudge = 0 }
+            try? await Task.sleep(for: .milliseconds(1050)); if !Task.isCancelled { hint = nil }
+        }
+    }
     private func gesture(_ g: ProviderDialGeometry.Layout) -> some Gesture {
         DragGesture(minimumDistance: 0).updating($dragging) { _, active, _ in active = true }.onChanged { value in
+            let dx = value.translation.width, dy = value.translation.height
             if !gestureStarted {
-                gestureStarted = true; handle = g.handle(x: value.startLocation.x, y: value.startLocation.y)
+                gestureStarted = true; pinTouched = managed && g.pinContains(x: value.startLocation.x, y: value.startLocation.y)
+                handle = g.handle(x: value.startLocation.x, y: value.startLocation.y) ?? (pinTouched ? .agent : nil)
                 initialPosition = handle == .agent ? Double(groupIndex) : profilePosition
-                moved = false
+                moved = false; axisLocked = false; pinArmed = false
+                pinStartEnabled = pending?.target ?? powered; pinStartChoice = pending
+                // AGENT-DIAL-09: a touch on the pin itself grabs it at once — no direction lock and no dead zone — so
+                // the pin moves with the finger from the first point. Turning the ring starts anywhere else on the hub.
+                let knobX = g.pinStart + g.pinTravel * pinRest
+                if pinTouched && editable && hypot(value.startLocation.x - knobX, value.startLocation.y - g.centerY) <= ProviderDialGeometry.pinGrab {
+                    axisLocked = true; handle = nil; pinOwner = kind; hintTask?.cancel()
+                }
+            }
+            if pinOwner != nil && hypot(dx, dy) >= 8 { moved = true }
+            if !axisLocked {
+                guard managed ? hypot(dx, dy) >= 8 : abs(dy) >= (handle == .agent ? 10 : 4) else { return }
+                axisLocked = true; moved = true
+                if managed && ProviderDialGeometry.horizontal(dx, dy) {
+                    handle = nil
+                    if pinTouched && editable { pinOwner = kind; hintTask?.cancel() }
+                } else if handle == .agent && kinds.isEmpty || handle == .profile && providers.isEmpty { handle = nil }
                 if handle != nil { onMoving(true) }
             }
-            guard let handle else { return }
-            let dy = value.translation.height
-            guard moved || abs(dy) >= (handle == .agent ? 10 : 4) else { return }
-            moved = true
-            if handle == .agent {
+            if let pinOwner {
+                guard editable, pinOwner == kind, pinStartChoice == pending, pinStartEnabled == (pending?.target ?? powered) else {
+                    self.pinOwner = nil; pinDrag = nil; pinArmed = false; hint = nil; return
+                }
+                let position = ProviderDialGeometry.pinPosition(enabled: pinStartEnabled, dx: dx, travel: g.pinTravel)
+                pinDrag = position
+                let next = ProviderDialGeometry.pinArmed(enabled: pinStartEnabled, position: position)
+                if next && !pinArmed { OrbisHaptics.selectionChanged() }
+                pinArmed = next; hint = next ? ProviderDialGeometry.pinReleaseHint(effectiveEnabled: pinStartEnabled, activeSessions: activeSessionCount) : nil
+            } else if handle == .agent, !kinds.isEmpty {
                 let next = ProviderDialGeometry.softened(initialPosition - dy / 84, count: kinds.count)
                 let index = Int(ProviderDialGeometry.clamp(next.rounded(), 0, Double(kinds.count - 1)))
-                if index != groupIndex { OrbisHaptics.commit(); onKind(kinds[index]) }
+                if index != groupIndex { OrbisHaptics.selectionChanged(); onKind(kinds[index]) }
                 groupPosition = ProviderDialGeometry.sticky(next)
-            } else {
+            } else if handle == .profile, !providers.isEmpty {
                 let next = ProviderDialGeometry.softened(initialPosition - dy / ((g.radius + 28) * g.profileStep * .pi / 180), count: providers.count)
-                let index = Int(ProviderDialGeometry.clamp(next.rounded(), 0, Double(max(0, providers.count - 1))))
+                let index = Int(ProviderDialGeometry.clamp(next.rounded(), 0, Double(providers.count - 1)))
                 if index != Int(profilePosition.rounded()) { OrbisHaptics.selectionChanged(); profilePulse += 1 }
-                profilePosition = next
+                profilePosition = next; onSelect(index)
             }
         }.onEnded { value in
             let captured = handle; handle = nil; gestureStarted = false
+            if pinOwner != nil {
+                // Releasing far from the groove is a deliberate "never mind": the pin returns and nothing is sent.
+                let apply = editable && pinArmed && abs(value.translation.height) <= ProviderDialGeometry.pinEscape && pinOwner == kind && pinStartChoice == pending && pinStartEnabled == (pending?.target ?? powered)
+                // The released pin travels on from where the finger left it, back to rest or on to the Host hold.
+                pinOwner = nil; pinArmed = false; hint = nil
+                withAnimation(reduced ? nil : .easeOut(duration: 0.22)) { pinDrag = nil }
+                if apply { onToggle(!pinStartEnabled) } else if !moved { nudgePin() }; return
+            }
+            if !moved && pinTouched { nudgePin(); return }
             guard let captured else { onMoving(false); return }
             if !moved {
                 let angle = atan2(value.startLocation.y - g.centerY, value.startLocation.x - g.centerX) * 180 / .pi
-                if captured == .agent { settleAgent(Int(ProviderDialGeometry.clamp((groupPosition + angle / g.agentStep).rounded(), 0, Double(kinds.count - 1)))) }
+                if captured == .agent { settleAgent(Int(ProviderDialGeometry.clamp((groupPosition + angle / g.agentStep).rounded(), 0, Double(max(0, kinds.count - 1))))) }
                 else { settleProfile(Int(ProviderDialGeometry.clamp((profilePosition + angle / g.profileStep).rounded(), 0, Double(max(0, providers.count - 1))))) }
                 return
             }
-            if captured == .agent { settleAgent(Int(ProviderDialGeometry.clamp(groupPosition.rounded(), 0, Double(kinds.count - 1)))) }
-            else {
-                let target = ProviderDialGeometry.settled(initialPosition, translation: value.translation.height,
-                    predictedTranslation: value.predictedEndTranslation.height, handle: .profile, count: providers.count, pointsPerStep: (g.radius + 28) * g.profileStep * .pi / 180)
-                settleProfile(target)
-            }
+            if captured == .agent { settleAgent(Int(ProviderDialGeometry.clamp(groupPosition.rounded(), 0, Double(max(0, kinds.count - 1))))) }
+            else { settleProfile(ProviderDialGeometry.settled(initialPosition, translation: value.translation.height,
+                predictedTranslation: value.predictedEndTranslation.height, handle: .profile, count: providers.count, pointsPerStep: (g.radius + 28) * g.profileStep * .pi / 180)) }
         }
     }
     private func resetGesture() {
         guard handle != nil || gestureStarted else { return }
-        handle = nil; gestureStarted = false; moved = false
+        handle = nil; gestureStarted = false; moved = false; pinOwner = nil; pinDrag = nil; pinArmed = false
         groupPosition = Double(groupIndex); profilePosition = Double(selected); onMoving(false)
     }
     private func keyboardBrowse(_ owner: ProviderDialGeometry.Handle, key: KeyEquivalent) -> KeyPress.Result {
+        if key == .leftArrow || key == .rightArrow || key == .space {
+            guard owner == .agent, managed, editable else { return .ignored }
+            onToggle(key == .rightArrow || (key == .space && !(pending?.target ?? powered))); return .handled
+        }
         let count = owner == .agent ? kinds.count : providers.count
         guard count > 0 else { return .handled }
         let current = owner == .agent ? groupIndex : selected
@@ -646,7 +1202,12 @@ private struct ProviderDialView: View {
         guard kinds.indices.contains(index) else { onMoving(false); return }
         onMoving(true)
         if kinds[index] != kind { OrbisHaptics.commit(); onKind(kinds[index]) }
-        withAnimation(reduced ? nil : InteractionMotion.state) { groupPosition = Double(index) } completion: { onMoving(false) }
+        // A docked Agent leaves gently so its pin visibly retracts before the ring turns; a released drag is already moving.
+        let departing = abs(groupPosition - groupPosition.rounded()) < 0.01 && Double(index) != groupPosition
+        let motion: Animation = departing
+            ? .timingCurve(0.65, 0, 0.35, 1, duration: ProviderDialGeometry.settleDuration(distance: Double(index) - groupPosition) + 0.06)
+            : InteractionMotion.state
+        withAnimation(reduced ? nil : motion) { groupPosition = Double(index) } completion: { onMoving(false) }
     }
     private func settleProfile(_ index: Int) {
         guard providers.indices.contains(index) else { onMoving(false); return }
@@ -657,6 +1218,72 @@ private struct ProviderDialView: View {
     }
     private func adjustAgent(_ direction: AccessibilityAdjustmentDirection) {
         settleAgent(max(0, min(kinds.count - 1, groupIndex + (direction == .increment ? 1 : -1))))
+    }
+}
+
+/// AGENT-DIAL-04: the Agent ring and the socket it lights. Body is re-evaluated on every animation
+/// frame, so a settling ring carries a docked pin along the groove instead of interpolating a chord.
+private struct DialAgentRing<Bead: View>: View, Animatable {
+    var position: Double
+    var travel: Double
+    var animatableData: AnimatablePair<Double, Double> {
+        get { AnimatablePair(position, travel) }
+        set { position = newValue.first; travel = newValue.second }
+    }
+    let g: ProviderDialGeometry.Layout
+    let kinds: [String]
+    let kind: String
+    let managed: Bool
+    let dimmed: Bool
+    let rests: [String: Double]
+    let palette: OrbisPalette
+    let conflict: Bool
+    let recoil: Double
+    let offline: Bool
+    let enabled: (String) -> Bool
+    let onTap: (Int) -> Void
+    @ViewBuilder let bead: (String, Double) -> Bead
+    var body: some View {
+        ZStack {
+            if managed && !kind.isEmpty { socket }
+            ForEach(Array(kinds.enumerated()), id: \.element) { index, agent in
+                let distance = Double(index) - position
+                let selected = agent == kind
+                let centre = g.pinCentre(distance: distance, travel: managed ? (selected ? travel : rests[agent] ?? 0) : 0)
+                let gate = ProviderDialGeometry.gate(distance)
+                if abs(distance) < 3.1 && centre.x >= 20 {
+                    ZStack {
+                        // The raised cap belongs to whichever Agent is docking, rising and sinking with ring position.
+                        if managed && gate > 0.01 {
+                            Circle().fill(.clear).neuSurface(radius: 20, intensity: enabled(agent) ? 0.6 : 0.28, concentric: false)
+                                .environment(\.orbisSurface, nil).frame(width: 40, height: 40).opacity(gate)
+                        }
+                        bead(agent, gate)
+                    }.frame(width: 44, height: 44).contentShape(Rectangle())
+                        .opacity((0.66 + 0.34 * gate) * (dimmed ? 0.4 + 0.6 * ProviderDialGeometry.docked(distance) : 1))
+                        .position(x: centre.x + (selected ? recoil : 0), y: centre.y)
+                        .onTapGesture { onTap(index) }
+                        // A tap on the managed pin belongs to the dial gesture, which answers with the pin hint.
+                        .allowsHitTesting(!(managed && selected))
+                }
+            }
+        }
+    }
+    private var socket: some View {
+        var lit = 0.0, nearest = Double.infinity, gateKind = kind
+        for (index, agent) in kinds.enumerated() {
+            let distance = abs(Double(index) - position)
+            if distance < nearest { nearest = distance; gateKind = agent }
+            if enabled(agent) && !offline { lit += ProviderDialGeometry.seated(distance) }
+        }
+        lit = min(1, lit)
+        return ZStack {
+            if conflict { Circle().strokeBorder(palette.error.opacity(0.75), lineWidth: 1.5) }
+            else {
+                Circle().strokeBorder(palette.faint.opacity(0.50), lineWidth: 1 + 0.5 * lit).opacity(1 - lit)
+                Circle().strokeBorder(palette.agent(gateKind).opacity(0.85), lineWidth: 1 + 0.5 * lit).opacity(lit)
+            }
+        }.frame(width: 36, height: 36).position(x: g.pinStart + g.pinTravel, y: g.centerY).allowsHitTesting(false)
     }
 }
 
@@ -737,30 +1364,104 @@ func pathTitle(_ path: String?) -> String {
 }
 
 
+private struct OrbisDialSweep: View, Animatable {
+    var progress: Double
+    let tint: Color
+    let geometry: ProviderDialGeometry.Layout
+    var animatableData: Double { get { progress } set { progress = newValue } }
+    var body: some View {
+        Path { path in
+            for direction in [-1.0, 1.0] {
+                path.move(to: CGPoint(x: geometry.centerX + geometry.radius - 12, y: geometry.centerY))
+                path.addArc(center: CGPoint(x: geometry.centerX, y: geometry.centerY), radius: geometry.radius - 12,
+                            startAngle: .degrees(0), endAngle: .degrees(direction * 110 * progress), clockwise: direction < 0)
+            }
+        }.stroke(tint.opacity(max(0, sin(progress * .pi)) * 0.7), lineWidth: 2)
+    }
+}
+
 /// UIKeyCommand reaches physical keyboards consistently on iOS 17+ even when
 /// SwiftUI's decorative dial circles do not become native first responders.
 private struct OrbisDialKeyboardBridge: UIViewRepresentable {
     let active: Bool
+    let pinEditable: Bool
     @Binding var focus: ProviderDialGeometry.Handle?
     let browse: (ProviderDialGeometry.Handle, KeyEquivalent) -> Void
     func makeUIView(context: Context) -> Receiver { Receiver() }
     func updateUIView(_ view: Receiver, context: Context) {
-        view.active = active; view.owner = focus; view.browse = browse
+        view.active = active; view.owner = focus; view.browse = browse; view.pinEditable = pinEditable
         view.changeFocus = { focus = $0 }
-        if active && focus != nil { if !view.isFirstResponder { view.becomeFirstResponder() } }
-        else if view.isFirstResponder { view.resignFirstResponder() }
+        if active && focus != nil {
+            view.claimFocusIfNeeded()
+        } else if view.isFirstResponder { view.resignFirstResponder() }
     }
-    final class Receiver: UIView {
+    final class Receiver: UITextView {
         var owner: ProviderDialGeometry.Handle?
         var active = false
-        override func didMoveToWindow() { super.didMoveToWindow(); if window != nil && active && owner != nil { becomeFirstResponder() } }
+        var pinEditable = false
+        var acceptsPinKeys: Bool { owner == .agent && pinEditable }
+        private let hiddenInputView = UIView(frame: .zero)
+        override var inputView: UIView? { get { hiddenInputView } set {} }
+        override var inputAssistantItem: UITextInputAssistantItem {
+            let item = super.inputAssistantItem
+            item.leadingBarButtonGroups = []
+            item.trailingBarButtonGroups = []
+            return item
+        }
+        override func insertText(_ text: String) {
+            guard active, owner != nil else { return }
+            switch text {
+            case "\t":
+                if owner == .profile { nextHandle() }
+            case " " where acceptsPinKeys:
+                space()
+            case "\u{F700}", UIKeyCommand.inputUpArrow: up()
+            case "\u{F701}", UIKeyCommand.inputDownArrow: down()
+            case "\u{F729}", UIKeyCommand.inputHome: home()
+            case "\u{F72B}", UIKeyCommand.inputEnd: end()
+            case "\u{F702}", UIKeyCommand.inputLeftArrow where acceptsPinKeys: left()
+            case "\u{F703}", UIKeyCommand.inputRightArrow where acceptsPinKeys: right()
+            default: break
+            }
+        }
+        override func deleteBackward() {}
+        override init(frame: CGRect, textContainer: NSTextContainer?) {
+            super.init(frame: frame, textContainer: textContainer)
+            backgroundColor = .clear
+            textColor = .clear
+            tintColor = .clear
+            isScrollEnabled = false
+            isSelectable = false
+            autocorrectionType = .no
+            spellCheckingType = .no
+            smartQuotesType = .no
+            smartDashesType = .no
+            accessibilityElementsHidden = true
+            NotificationCenter.default.addObserver(self, selector: #selector(windowOrAppActivated), name: UIWindow.didBecomeKeyNotification, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(windowOrAppActivated), name: UIApplication.didBecomeActiveNotification, object: nil)
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        deinit { NotificationCenter.default.removeObserver(self) }
+        @objc private func windowOrAppActivated() { claimFocusIfNeeded() }
+        func claimFocusIfNeeded() {
+            guard active, owner != nil else { return }
+            if window != nil && !isFirstResponder { becomeFirstResponder() }
+            if !isFirstResponder {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.window != nil, self.active, self.owner != nil, !self.isFirstResponder else { return }
+                    self.becomeFirstResponder()
+                }
+            }
+        }
+        override func didMoveToWindow() { super.didMoveToWindow(); claimFocusIfNeeded() }
+        override func layoutSubviews() { super.layoutSubviews(); if window?.isKeyWindow == true { claimFocusIfNeeded() } }
         var browse: (ProviderDialGeometry.Handle, KeyEquivalent) -> Void = { _, _ in }
         var changeFocus: (ProviderDialGeometry.Handle?) -> Void = { _ in }
-        override var canBecomeFirstResponder: Bool { true }
+        override var canBecomeFirstResponder: Bool { active && owner != nil }
         override var canBecomeFocused: Bool { active }
         override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
             super.didUpdateFocus(in: context, with: coordinator)
-            if context.nextFocusedView === self { if owner == nil { owner = .profile; changeFocus(.profile) }; becomeFirstResponder() }
+            if context.nextFocusedView === self { if owner == nil { owner = .profile; changeFocus(.profile) }; claimFocusIfNeeded() }
         }
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             guard let key = presses.compactMap(\.key).first(where: { $0.keyCode != .keyboardLeftShift && $0.keyCode != .keyboardRightShift }), owner != nil else { super.pressesBegan(presses, with: event); return }
@@ -769,12 +1470,24 @@ private struct OrbisDialKeyboardBridge: UIViewRepresentable {
             case .keyboardDownArrow: down()
             case .keyboardHome: home()
             case .keyboardEnd: end()
+            case .keyboardLeftArrow where acceptsPinKeys: left()
+            case .keyboardRightArrow where acceptsPinKeys: right()
+            case .keyboardSpacebar where acceptsPinKeys: space()
             case .keyboardTab:
                 let shift = key.modifierFlags.contains(.shift) || presses.compactMap(\.key).contains { [.keyboardLeftShift, .keyboardRightShift].contains($0.keyCode) }
                 if shift, owner == .agent { previous() }
                 else if !shift, owner == .profile { nextHandle() }
                 else { super.pressesBegan(presses, with: event) }
-            default: super.pressesBegan(presses, with: event)
+            default:
+                switch key.charactersIgnoringModifiers {
+                case UIKeyCommand.inputUpArrow, "\u{F700}": up()
+                case UIKeyCommand.inputDownArrow, "\u{F701}": down()
+                case UIKeyCommand.inputHome, "\u{F729}": home()
+                case UIKeyCommand.inputEnd, "\u{F72B}": end()
+                case UIKeyCommand.inputLeftArrow, "\u{F702}" where acceptsPinKeys: left()
+                case UIKeyCommand.inputRightArrow, "\u{F703}" where acceptsPinKeys: right()
+                default: super.pressesBegan(presses, with: event)
+                }
             }
         }
         override var keyCommands: [UIKeyCommand]? {
@@ -782,6 +1495,11 @@ private struct OrbisDialKeyboardBridge: UIViewRepresentable {
              UIKeyCommand(input: UIKeyCommand.inputDownArrow, modifierFlags: [], action: #selector(down)),
              UIKeyCommand(input: UIKeyCommand.inputHome, modifierFlags: [], action: #selector(home)),
              UIKeyCommand(input: UIKeyCommand.inputEnd, modifierFlags: [], action: #selector(end))]
+            if acceptsPinKeys {
+                commands += [UIKeyCommand(input: UIKeyCommand.inputLeftArrow, modifierFlags: [], action: #selector(left)),
+                             UIKeyCommand(input: UIKeyCommand.inputRightArrow, modifierFlags: [], action: #selector(right)),
+                             UIKeyCommand(input: " ", modifierFlags: [], action: #selector(space))]
+            }
             if owner == .profile { commands.append(UIKeyCommand(input: "\t", modifierFlags: [], action: #selector(nextHandle))) }
             if owner == .agent { commands.append(UIKeyCommand(input: "\t", modifierFlags: .shift, action: #selector(previous))) }
             return commands.map { command in
@@ -791,6 +1509,9 @@ private struct OrbisDialKeyboardBridge: UIViewRepresentable {
         @objc private func up() { if let owner { browse(owner, .upArrow) } }
         @objc private func down() { if let owner { browse(owner, .downArrow) } }
         @objc private func home() { if let owner { browse(owner, .home) } }
+        @objc private func left() { if let owner { browse(owner, .leftArrow) } }
+        @objc private func right() { if let owner { browse(owner, .rightArrow) } }
+        @objc private func space() { if let owner { browse(owner, .space) } }
         @objc private func end() {
             if let owner { browse(owner, .end) }
         }
@@ -801,6 +1522,390 @@ private struct OrbisDialKeyboardBridge: UIViewRepresentable {
         @objc private func previous() {
             if owner == .agent { owner = .profile; changeFocus(.profile) }
             else { owner = nil; changeFocus(nil); resignFirstResponder() }
+        }
+    }
+}
+
+
+private struct ManagedExtensionTarget: Identifiable {
+    let id: String
+    let label: String
+}
+
+private let managedExtensionTargets: [ManagedExtensionTarget] = [
+    .init(id: "claude", label: "Claude Code"),
+    .init(id: "codex", label: "Codex"),
+    .init(id: "dsh", label: "DeepSeek"),
+    .init(id: "pi", label: "Pi"),
+    .init(id: "opencode", label: "OpenCode"),
+    .init(id: "kimiCode", label: "Kimi Code"),
+    .init(id: "hermes", label: "Hermes"),
+    .init(id: "agy", label: "Antigravity"),
+]
+
+private func extensionTargetTitle(_ target: String) -> String {
+    if target == "openclaw" { return "OpenClaw" }
+    return managedExtensionTargets.first { $0.id == target }?.label ?? target
+}
+
+private func extensionSyncLabel(_ state: String) -> String {
+    switch state {
+    case "synced": return L10n.tr("已同步")
+    case "disabled": return L10n.tr("未启用")
+    case "drifted": return L10n.tr("待同步")
+    case "conflict": return L10n.tr("存在冲突")
+    case "target_missing": return L10n.tr("目录未就绪")
+    case "remote_skipped": return L10n.tr("远程跳过")
+    case "unsupported": return L10n.tr("不支持")
+    default: return state
+    }
+}
+
+private struct ExtensionFlowLayout: Layout {
+    var spacing: CGFloat = 8
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, usedWidth: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0; y += rowHeight + spacing; rowHeight = 0
+            }
+            usedWidth = max(usedWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        return CGSize(width: proposal.width ?? usedWidth, height: y + rowHeight)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX; y += rowHeight + spacing; rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+    }
+}
+
+struct AgentExtensionsSheetView: View {
+    @EnvironmentObject private var store: OrbisStore
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    @State private var tab = 0
+    @State private var targetFilter = ""
+    let onClose: () -> Void
+
+    private var owner: HostConnection { store.activeConnection }
+    private var online: Bool { owner.connection == .secured }
+    private var snap: AgentExtensionsSnapshotData? { owner.agentExtensionsSnapshot }
+    private var busy: Bool { !online || !owner.agentExtensionsAvailable || owner.agentExtensionsRequestId != nil }
+    private var palette: OrbisPalette { OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist) }
+
+    private func syncTone(_ state: String) -> Color {
+        switch state {
+        case "synced": return palette.success
+        case "drifted", "conflict", "unsupported": return palette.warning
+        case "remote_skipped", "target_missing": return palette.secondary
+        default: return palette.faint
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            OrbisPageHeader(title: L10n.tr("Skill 与 MCP"), closes: true, back: onClose) {
+                HStack(spacing: 8) {
+                    if let snap, snap.driftedCount > 0 {
+                        OrbisTextButton(title: L10n.tr("重新同步"), symbol: "arrow.triangle.2.circlepath") {
+                            owner.resyncAgentExtensions(target: nil)
+                        }
+                        .disabled(busy)
+                        .accessibilityIdentifier("extensions-resync")
+                    }
+                    OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("刷新")) {
+                        owner.refreshAgentExtensions()
+                    }
+                    .disabled(!online || !owner.agentExtensionsAvailable || owner.agentExtensionsRequestId != nil)
+                    .accessibilityIdentifier("extensions-refresh")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                if !online {
+                    Text(L10n.tr("等待电脑连接")).font(.orbisBody()).foregroundStyle(palette.warning)
+                    Spacer(minLength: 0)
+                } else if !owner.agentExtensionsAvailable {
+                    Text(L10n.tr("请更新电脑上的 Orbis 以管理 Skill 与 MCP")).font(.orbisBody()).foregroundStyle(palette.secondary)
+                    Spacer(minLength: 0)
+                } else {
+                    Text(L10n.tr("新建、编辑与导入请在电脑上的 Orbis 中操作"))
+                        .font(.orbisCaption()).foregroundStyle(palette.secondary)
+
+                    if let notice = owner.agentExtensionsNotice, !notice.isEmpty {
+                        Text(L10n.hostText(notice))
+                            .font(.orbisLabel()).foregroundStyle(palette.warning)
+                            .accessibilityIdentifier("extensions-notice")
+                    }
+
+                    HStack(spacing: 8) {
+                        let titles = [
+                            "MCP (\(snap?.mcpServers.count ?? 0))",
+                            "Skill (\(snap?.skills.count ?? 0))",
+                            "\(L10n.tr("未纳管")) (\(snap?.unmanaged.count ?? 0))",
+                        ]
+                        ForEach(0..<3, id: \.self) { index in
+                            let selected = tab == index
+                            OrbisMotionButton { tab = index } label: {
+                                Text(titles[index])
+                                    .font(.orbisLabel(selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? palette.accent : palette.secondary)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, minHeight: 48)
+                            }
+                            .buttonStyle(NeuButtonStyle(selected: selected, radius: 12))
+                            .accessibilityIdentifier("extensions-tab-\(index)")
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            filterChip(label: L10n.tr("全部目标"), kind: nil, selected: targetFilter.isEmpty) {
+                                targetFilter = ""
+                            }
+                            ForEach(managedExtensionTargets) { target in
+                                filterChip(label: target.label, kind: target.id, selected: targetFilter == target.id) {
+                                    targetFilter = targetFilter == target.id ? "" : target.id
+                                }
+                            }
+                        }.padding(.vertical, 2)
+                    }
+
+                    if owner.agentExtensionsRequestId != nil && snap == nil {
+                        ProgressView().frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
+                        Spacer(minLength: 0)
+                    } else if let snap {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                if tab == 0 {
+                                    let rows = snap.mcpServers.filter { item in
+                                        targetFilter.isEmpty || item.targets.contains { $0.target == targetFilter && $0.enabled }
+                                    }
+                                    if rows.isEmpty {
+                                        Text(L10n.tr("没有可显示的 MCP 服务")).font(.orbisBody()).foregroundStyle(palette.secondary)
+                                    } else {
+                                        ForEach(rows) { item in mcpCard(item) }
+                                    }
+                                } else if tab == 1 {
+                                    let rows = snap.skills.filter { item in
+                                        targetFilter.isEmpty || item.targets.contains { $0.target == targetFilter && $0.enabled }
+                                    }
+                                    if rows.isEmpty {
+                                        Text(L10n.tr("没有可显示的 Skill")).font(.orbisBody()).foregroundStyle(palette.secondary)
+                                    } else {
+                                        ForEach(rows) { item in skillCard(item) }
+                                    }
+                                } else {
+                                    let rows = snap.unmanaged.filter { targetFilter.isEmpty || $0.target == targetFilter }
+                                    if rows.isEmpty {
+                                        Text(L10n.tr("没有发现未纳管的原生配置条目")).font(.orbisBody()).foregroundStyle(palette.secondary)
+                                    } else {
+                                        ForEach(rows) { item in unmanagedCard(item) }
+                                    }
+                                }
+                            }.padding(.bottom, 16)
+                        }
+                    }
+                }
+            }.padding(.horizontal, 16)
+        }
+        .task(id: "\(store.selectedHostId ?? "")|\(online)|\(owner.agentExtensionsAvailable)") {
+            if online && owner.agentExtensionsAvailable && owner.agentExtensionsSnapshot == nil && owner.agentExtensionsRequestId == nil {
+                owner.refreshAgentExtensions()
+            }
+        }
+    }
+
+    private func filterChip(label: String, kind: String?, selected: Bool, action: @escaping () -> Void) -> some View {
+        OrbisMotionButton(action: action) {
+            HStack(spacing: 6) {
+                if let kind, AgentIdentity(kind: kind) != nil {
+                    AgentEmblem(kind: kind, size: 16, recessed: false)
+                }
+                Text(label)
+                    .font(.orbisLabel(selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? palette.accent : palette.secondary)
+            }.padding(.horizontal, 12).frame(minHeight: 48)
+        }
+        .buttonStyle(NeuButtonStyle(selected: selected, radius: 12))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func mcpCard(_ item: AgentExtensionsSnapshotData.McpItem) -> some View {
+        let keyParts: [String] = [
+            item.envKeys.isEmpty ? nil : "ENV: " + item.envKeys.joined(separator: ", "),
+            item.headerKeys.isEmpty ? nil : "Header: " + item.headerKeys.joined(separator: ", "),
+        ].compactMap { $0 }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(item.name).font(.orbisBody(.semibold)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                Text(item.transport.uppercased()).font(.orbisCaption(.semibold)).foregroundStyle(palette.accent)
+            }
+            Text(item.endpointSummary).font(.orbisLabel(mono: true)).foregroundStyle(palette.secondary).lineLimit(1)
+            if !keyParts.isEmpty {
+                Text(keyParts.joined(separator: "  ")).font(.orbisCaption()).foregroundStyle(palette.secondary).lineLimit(1)
+            }
+            if let desc = item.description, !desc.isEmpty {
+                Text(desc).font(.orbisCaption()).foregroundStyle(palette.secondary)
+            }
+            ExtensionFlowLayout(spacing: 8) {
+                ForEach(managedExtensionTargets) { target in
+                    let binding = item.targets.first { $0.target == target.id }
+                    let on = binding?.enabled == true
+                    let st = binding?.state ?? "disabled"
+                    targetToggleChip(targetId: target.id, label: target.label, checked: on, syncState: st) {
+                        owner.toggleExtensionMcp(serverId: item.id, target: target.id, enabled: !on)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .neuSurface(radius: 16)
+        .accessibilityIdentifier("mobile-mcp-\(item.id)")
+    }
+
+    private func skillCard(_ item: AgentExtensionsSnapshotData.SkillItem) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(item.name).font(.orbisBody(.semibold)).lineLimit(1)
+            Text("~/.agents/skills/\(item.directory)").font(.orbisCaption(mono: true)).foregroundStyle(palette.secondary).lineLimit(1)
+            if let desc = item.description, !desc.isEmpty {
+                Text(desc).font(.orbisCaption()).foregroundStyle(palette.secondary)
+            }
+            ExtensionFlowLayout(spacing: 8) {
+                ForEach(managedExtensionTargets) { target in
+                    let binding = item.targets.first { $0.target == target.id }
+                    let on = binding?.enabled == true
+                    let st = binding?.state ?? "disabled"
+                    targetToggleChip(targetId: target.id, label: target.label, checked: on, syncState: st) {
+                        owner.toggleExtensionSkill(skillId: item.id, target: target.id, enabled: !on)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .neuSurface(radius: 16)
+        .accessibilityIdentifier("mobile-skill-\(item.id)")
+    }
+
+    private func unmanagedCard(_ item: AgentExtensionsSnapshotData.UnmanagedItem) -> some View {
+        HStack(spacing: 10) {
+            if AgentIdentity(kind: item.target) != nil {
+                AgentEmblem(kind: item.target, size: 20, recessed: false)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name).font(.orbisBody(.semibold)).lineLimit(1)
+                Text("\(item.kind == "mcp" ? "MCP" : "Skill")  \(extensionTargetTitle(item.target))")
+                    .font(.orbisCaption()).foregroundStyle(palette.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            Text(L10n.tr("电脑端管理")).font(.orbisCaption()).foregroundStyle(palette.secondary)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .neuSurface(radius: 16)
+    }
+
+    private func targetToggleChip(targetId: String, label: String, checked: Bool, syncState: String, action: @escaping () -> Void) -> some View {
+        let tone = syncTone(syncState)
+        return OrbisMotionButton(action: action) {
+            HStack(spacing: 6) {
+                if AgentIdentity(kind: targetId) != nil {
+                    AgentEmblem(kind: targetId, size: 16, recessed: false)
+                        .opacity(checked ? 1 : 0.6)
+                }
+                Text(label)
+                    .font(.orbisCaption(checked ? .semibold : .regular))
+                    .foregroundStyle(checked ? palette.text : palette.secondary)
+                Circle().fill(tone).frame(width: 6, height: 6)
+                if syncState != "synced" && syncState != "disabled" {
+                    Text(extensionSyncLabel(syncState)).font(.orbisCaption()).foregroundStyle(tone)
+                }
+            }.padding(.horizontal, 12).frame(minHeight: 48)
+        }
+        .buttonStyle(NeuButtonStyle(selected: checked, radius: 12))
+        .disabled(busy)
+        .accessibilityAddTraits(checked ? [.isToggle, .isSelected] : [.isToggle])
+    }
+}
+
+private struct SettingsVersionSection: View {
+    @ObservedObject private var updates = AppUpdateCoordinator.shared
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        let palette = OrbisPalette(scheme)
+        StatusSection(title: L10n.tr("版本")) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L10n.tr("当前版本")).font(.orbisBody(.semibold))
+                        let subtitle: String = {
+                            if let candidate = updates.availableUpdate {
+                                return L10n.tr("发现新版本 {0}", candidate.versionTag)
+                            }
+                            if updates.checking {
+                                return L10n.tr("正在检查更新…")
+                            }
+                            switch updates.manualNotice {
+                            case .upToDate: return L10n.tr("已是最新版本")
+                            case .checkFailed: return L10n.tr("无法检查更新，请稍后重试")
+                            case nil: return ""
+                            }
+                        }()
+                        if !subtitle.isEmpty {
+                            let color: Color = {
+                                if updates.availableUpdate != nil { return palette.warning }
+                                if updates.manualNotice == .checkFailed { return palette.error }
+                                return palette.secondary
+                            }()
+                            Text(subtitle).font(.orbisLabel()).foregroundStyle(color)
+                        }
+                    }
+                    Spacer()
+                    Text("v\(updates.currentVersion)")
+                        .font(.orbisLabel(.medium))
+                        .foregroundStyle(palette.secondary)
+                }.frame(minHeight: 48)
+
+                if updates.availableUpdate != nil {
+                    OrbisTextButton(
+                        title: L10n.tr("立即更新"),
+                        symbol: "arrow.down.circle",
+                        fill: true
+                    ) {
+                        updates.performOneClickUpdate { openURL($0) }
+                    }
+                    .accessibilityIdentifier("settings-update-app")
+                }
+
+                OrbisTextButton(
+                    title: updates.checking ? L10n.tr("正在检查更新…") : L10n.tr("检查更新"),
+                    symbol: "arrow.clockwise",
+                    fill: true,
+                    loading: updates.checking
+                ) {
+                    Task { await updates.checkManual() }
+                }
+                .disabled(updates.checking)
+                .accessibilityIdentifier("settings-check-updates")
+            }
+            .padding(.vertical, 8)
+            .accessibilityIdentifier("settings-version-group")
         }
     }
 }

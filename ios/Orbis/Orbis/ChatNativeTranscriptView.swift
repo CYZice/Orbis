@@ -8,11 +8,13 @@ final class ChatNativeCellGeometry {
     private final class Registration {
         weak var view: UIView?
         var onFrame: (CGRect?) -> Void
+        var includeClipping: Bool
         var lastFrame: CGRect?
         var hasReported = false
 
-        init(view: UIView, onFrame: @escaping (CGRect?) -> Void) {
+        init(view: UIView, includeClipping: Bool, onFrame: @escaping (CGRect?) -> Void) {
             self.view = view
+            self.includeClipping = includeClipping
             self.onFrame = onFrame
         }
     }
@@ -23,11 +25,12 @@ final class ChatNativeCellGeometry {
     private var contentSize: CGSize?
     fileprivate var onContentSizeChange: (() -> Void)?
 
-    func register(id: UUID, view: UIView, onFrame: @escaping (CGRect?) -> Void) {
+    func register(id: UUID, view: UIView, includeClipping: Bool = false, onFrame: @escaping (CGRect?) -> Void) {
         if let registration = registrations[id], registration.view === view {
             registration.onFrame = onFrame
+            registration.includeClipping = includeClipping
         } else {
-            registrations[id] = Registration(view: view, onFrame: onFrame)
+            registrations[id] = Registration(view: view, includeClipping: includeClipping, onFrame: onFrame)
         }
         refresh()
     }
@@ -51,9 +54,17 @@ final class ChatNativeCellGeometry {
             self.scheduled = false
             for registration in self.registrations.values {
                 let frame: CGRect?
-                if let view = registration.view, view.window != nil,
+                if let view = registration.view, let window = view.window,
                    view.bounds.width > 0, view.bounds.height > 0 {
-                    let converted = view.convert(view.bounds, to: nil)
+                    var converted = view.convert(view.bounds, to: nil)
+                    if registration.includeClipping {
+                        var ancestor = view.superview
+                        while let parent = ancestor, parent !== window {
+                            if parent is UIScrollView || parent.clipsToBounds { converted = converted.intersection(parent.convert(parent.bounds, to: nil)) }
+                            ancestor = parent.superview
+                        }
+                        converted = converted.intersection(window.bounds)
+                    }
                     frame = converted.isNull || converted.isInfinite ? nil : converted
                 } else {
                     frame = nil
@@ -65,6 +76,10 @@ final class ChatNativeCellGeometry {
                 }
             }
         }
+    }
+
+    fileprivate func invalidateHostedContentSize() {
+        onContentSizeChange?()
     }
 
     fileprivate func contentSizeChanged(_ size: CGSize) {
@@ -148,6 +163,7 @@ struct ChatNativeTranscriptView: UIViewRepresentable {
     var onReadingRow: (String?) -> Void
     var onDirection: (Bool) -> Void = { _ in }
     var canPageHistory: () -> Bool = { false }
+    var onHistoryProgress: (CGFloat) -> Void = { _ in }
     var onHistoryPull: () -> Void = {}
     var horizontalInset: CGFloat = 16
     var topInset: CGFloat = 4
@@ -949,6 +965,7 @@ struct ChatNativeTranscriptView: UIViewRepresentable {
         }
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            input.onHistoryProgress(0)
             input.viewport.readingSurface.cancel()
             historyPan.begin(nearTop: scrollView.contentOffset.y + scrollView.adjustedContentInset.top <= 44,
                              admitted: initialPlacementReady && input.canPageHistory())
@@ -957,15 +974,19 @@ struct ChatNativeTranscriptView: UIViewRepresentable {
 
         func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint,
                                        targetContentOffset: UnsafeMutablePointer<CGPoint>) {
+            let pan = scrollView.panGestureRecognizer
             let atTop = scrollView.contentOffset.y + scrollView.adjustedContentInset.top <= 44
-            guard historyPan.release(translation: scrollView.panGestureRecognizer.translation(in: scrollView)),
-                  atTop, input.canPageHistory(), scrollView.panGestureRecognizer.state != .cancelled else { return }
+            guard historyPan.release(translation: pan.translation(in: scrollView), nearTop: atTop,
+                                     admitted: input.canPageHistory() && pan.state != .cancelled && pan.state != .failed) else {
+                input.onHistoryProgress(0)
+                return
+            }
             // Defer the model write until UIKit has finished choosing its deceleration target.
             let owner = ownership, generation = interactionGeneration
             DispatchQueue.main.async { [weak self] in
-                guard let self, !self.stopped, self.ownership == owner, self.interactionGeneration == generation,
-                      self.input.canPageHistory() else { return }
-                self.input.onHistoryPull()
+                guard let self, !self.stopped, self.ownership == owner, self.interactionGeneration == generation else { return }
+                if self.input.canPageHistory() { self.input.onHistoryPull() }
+                self.input.onHistoryProgress(0)
             }
         }
 
@@ -982,10 +1003,21 @@ struct ChatNativeTranscriptView: UIViewRepresentable {
             captureAnchorsIfNeeded()
         }
 
+        func collectionView(_ collectionView: UICollectionView, didEndDisplaying cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+            (cell as? NativeTranscriptCell)?.geometry.refresh()
+        }
+
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             let panY = scrollView.panGestureRecognizer.translation(in: scrollView).y
             advanceAnchorsForUserMotion(scrollView)
             if scrollView.isDragging {
+                if scrollView.panGestureRecognizer.state == .changed, !resolving, !compensatingLayout,
+                   nativeLayoutDepth == 0, snapshotMutationDepth == 0 {
+                    let admitted = input.canPageHistory()
+                    if !admitted { historyPan.cancel() }
+                    input.onHistoryProgress(historyPan.progress(translation: scrollView.panGestureRecognizer.translation(in: scrollView),
+                        nearTop: scrollView.contentOffset.y + scrollView.adjustedContentInset.top <= 44, admitted: admitted))
+                }
                 if abs(panY - previousPanY) > 0.5 {
                     pendingDirection = panY > previousPanY
                     previousPanY = panY
@@ -1013,6 +1045,9 @@ struct ChatNativeTranscriptView: UIViewRepresentable {
         }
 
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            historyPan.cancel()
+            let state = scrollView.panGestureRecognizer.state
+            if state == .cancelled || state == .failed { input.onHistoryProgress(0) }
             guard !readingSurfaceInteracting else { return }
             if !decelerate { finishInteraction() }
         }
@@ -1203,6 +1238,7 @@ final class NativeTranscriptCell: UICollectionViewCell {
 /// the implicit SwiftUI animation's final height and expands the cell before its row.
 /// The original non-native OrbisCollapse keeps its implicit animation path.
 struct ChatNativeCollapse<Content: View>: View {
+    @Environment(\.chatNativeCellGeometry) private var cellGeometry
     @Environment(\.orbisReduceMotion) private var reduceMotion
     @Environment(\.chatVisualActivity) private var activity
     private var visualActive: Bool { activity?.active ?? true }
@@ -1248,15 +1284,15 @@ struct ChatNativeCollapse<Content: View>: View {
             }
         }
         .background {
-            // Only the small native disclosure owns this clock. The content stays in
-            // the same parent across start/stop, preserving its retained child state.
+            // Only the small native disclosure owns a display clock. TimelineView can
+            // coalesce ticks inside UIHostingConfiguration, turning the measured resize
+            // into a jump; CADisplayLink keeps one height update per rendered frame.
+            // The content stays in the same parent across start/stop, preserving state.
             if motion != nil, visualActive, !reduceMotion {
-                TimelineView(.animation) { clock in
-                    let now = max(clock.date.timeIntervalSinceReferenceDate,
-                                  Date.timeIntervalSinceReferenceDate)
-                    Color.clear.frame(width: 0, height: 0)
-                        .onChange(of: now, initial: true) { _, value in advance(to: value) }
-                }.allowsHitTesting(false).accessibilityHidden(true)
+                ChatNativeCollapseDisplayLink { advance(to: $0) }
+                    .frame(width: 1, height: 1)
+                    .opacity(0)
+                    .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
         .onChange(of: expanded) { _, value in
@@ -1310,6 +1346,10 @@ struct ChatNativeCollapse<Content: View>: View {
                 presentationOpacity = min(1, max(0, motion.opacity(at: now)))
             }
         }
+        // UIHostingConfiguration does not reliably re-run self-sizing from the hosted
+        // root's geometry alone while a child clip changes. Invalidate the owning cell
+        // on this same display frame so collection sizing follows the visible height.
+        cellGeometry?.invalidateHostedContentSize()
     }
 
     private func settle() {
@@ -1327,6 +1367,68 @@ struct ChatNativeCollapse<Content: View>: View {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction, action)
+    }
+}
+
+private struct ChatNativeCollapseDisplayLink: UIViewRepresentable {
+    let onFrame: (TimeInterval) -> Void
+
+    func makeUIView(context: Context) -> ChatNativeCollapseDisplayLinkView {
+        let view = ChatNativeCollapseDisplayLinkView()
+        view.onFrame = onFrame
+        return view
+    }
+
+    func updateUIView(_ view: ChatNativeCollapseDisplayLinkView, context: Context) {
+        view.onFrame = onFrame
+        view.startIfNeeded()
+    }
+
+    static func dismantleUIView(_ view: ChatNativeCollapseDisplayLinkView, coordinator: ()) {
+        view.stop()
+    }
+}
+
+@MainActor
+private final class ChatNativeCollapseDisplayLinkView: UIView {
+    private final class Target: NSObject {
+        weak var owner: ChatNativeCollapseDisplayLinkView?
+
+        @MainActor @objc func tick(_ link: CADisplayLink) {
+            owner?.onFrame?(Date.timeIntervalSinceReferenceDate)
+        }
+    }
+
+    var onFrame: ((TimeInterval) -> Void)?
+    private let target = Target()
+    private var displayLink: CADisplayLink?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        target.owner = self
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { stop() } else { startIfNeeded() }
+    }
+
+    func startIfNeeded() {
+        guard displayLink == nil else { return }
+        let link = CADisplayLink(target: target, selector: #selector(Target.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
     }
 }
 

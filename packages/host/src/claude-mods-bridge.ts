@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { AgentTaskInventorySchema, agentTasksAllowQuit, type AgentTaskInventory } from "@orbis/protocol";
+import { AgentTaskInventorySchema, agentTasksAllowQuit, RUNTIME_CLOSE_CAPABILITY, type AgentTaskInventory } from "@orbis/protocol";
 import type { ToolContentStore } from "@orbis/runtime-bridge";
 import {
   ChatMessageSchema,
@@ -55,7 +55,7 @@ export type ClaudeModsHello = {
 };
 
 export type ClaudeModsCommand =
-  | { type: "user_message"; text: string; messageId?: string }
+  | { type: "user_message"; text: string; messageId?: string; delivery?: "steer" | "followUp" }
   | { type: "slash"; name: string; args: string }
   | { type: "stop" };
 
@@ -118,7 +118,8 @@ type Session = {
   bridgeVersion: string;
   capabilities: ReadonlySet<string>;
   generation: string;
-  commands: Map<string, { commandId: string; command: ClaudeModsCommand }>;
+  commands: Map<string, { commandId: string; command: ClaudeModsCommand; polled?: boolean }>;
+  queueResults: Map<string, Extract<RuntimeEvent, { type: "message.queued" }>>;
   lastSeenAt: number;
   history: ClaudeSessionHistory;
   state: ClaudeSessionState;
@@ -199,8 +200,21 @@ export class ClaudeModsBridge {
   runtimeIds(): readonly string[] { return [...this.#sessions.keys()]; }
   isOnline(runtimeId: string): boolean { return this.#sessions.has(runtimeId); }
   supportsTurnConfiguration(runtimeId: string): boolean { return this.#sessions.get(runtimeId)?.capabilities.has("configuration.turn") === true; }
+  supportsPromptSendNow(runtimeId: string): boolean { return this.#sessions.get(runtimeId)?.capabilities.has("prompt.sendNow") === true; }
+  acceptEditsApprovalGeneration(runtimeId: string): string | undefined {
+    const session = this.#sessions.get(runtimeId);
+    // This is the first build verified to apply the classic Hook's session setMode reply.
+    return session !== undefined && supportsClaudeMods(session.claudeVersion, "2.1.326") ? session.generation : undefined;
+  }
   statusOf(runtimeId: string): RuntimeMetadata["status"] | undefined { return this.#sessions.get(runtimeId)?.runtime.status; }
   runtimeMetadata(): RuntimeMetadata[] { return [...this.#sessions.values()].map(session => session.runtime); }
+  processIdentities(): ReadonlyMap<string, ClaudeProcessIdentity> {
+    const entries: [string, ClaudeProcessIdentity][] = [];
+    for (const [runtimeId, session] of this.#sessions) {
+      if (session.process !== undefined) entries.push([runtimeId, session.process]);
+    }
+    return new Map(entries);
+  }
   findLaunch(launchId: string, expectedSessionId: string): RuntimeMetadata | undefined {
     // Old plugins repeat the process environment's launchId after /clear or /resume.
     // Only the durable native identity can authorize recovering a timed-out launch.
@@ -210,10 +224,10 @@ export class ClaudeModsBridge {
   configDirs(): string[] { return [...new Set([...this.#sessions.values()].map(session => session.history.configDir))]; }
   capabilities(runtimeId: string): RuntimeCapabilities | undefined {
     const session = this.#sessions.get(runtimeId);
-    return session === undefined ? undefined : claudeCapabilities(session.state, session.process !== undefined && agentTasksAllowQuit(session.tasks));
+    return session === undefined ? undefined : this.#sessionCapabilities(session);
   }
   hasCommand(runtimeId: string, name: string): boolean {
-    return this.capabilities(runtimeId)?.commands.some(command => command.name === name) ?? false;
+    return name !== RUNTIME_CLOSE_CAPABILITY && (this.capabilities(runtimeId)?.commands.some(command => command.name === name) ?? false);
   }
   /** Claude reports compaction through Mods; it has no visible retry state. */
   activity(runtimeId: string): Extract<RuntimeEvent, { type: "execution.activity" }> | undefined {
@@ -301,7 +315,8 @@ export class ClaudeModsBridge {
       ...(parsed.launchId === undefined ? {} : { launchId: parsed.launchId }),
       runtime: { runtimeId, name: "Claude Code", cwd: parsed.cwd, status: retained?.runtime.status ?? "idle", sessionId: parsed.sessionId, hostname: localHostname() },
       instanceId: parsed.instanceId, claudeVersion: parsed.claudeVersion, bridgeVersion: parsed.bridgeVersion,
-      capabilities, generation, commands: new Map(), completedStops: new Map(), completedTurns: new Set(retained?.completedTurns),
+      capabilities, generation, commands: new Map(), queueResults: new Map(retained?.queueResults),
+      completedStops: new Map(), completedTurns: new Set(retained?.completedTurns),
       runningTools: new Map(retained?.runningTools), ...(retained?.activeTurn === undefined ? {} : { activeTurn: retained.activeTurn }),
       lastSeenAt: Date.now(), history, state: retained?.state ?? {}, facts: retained?.facts ?? {}, compaction: retained?.compaction ?? "idle",
       published: { metadata: "", capabilities: "" },
@@ -365,8 +380,19 @@ export class ClaudeModsBridge {
     if (session.generation !== generation) return { ok: false, error: "stale_generation" };
     session.lastSeenAt = Date.now();
     // Keep commands outstanding until a native result arrives. Mods caches command IDs
-    // and replays that result if the HTTP response carrying it was lost.
-    const commands = [...session.commands.values()];
+    // and replays that result if the HTTP response carrying it was lost. Hold followUp
+    // messages on the Host while a turn or compaction is running so the phone can still
+    // withdraw them from the delivery queue before native submission begins.
+    const busy = session.activeTurn !== undefined || session.compaction === "running";
+    const commands: { commandId: string; command: ClaudeModsCommand }[] = [];
+    for (const entry of session.commands.values()) {
+      if (session.closing !== undefined) break;
+      if (entry.command.type === "user_message" && entry.command.delivery === "followUp" && busy && !entry.polled) {
+        continue;
+      }
+      entry.polled = true;
+      commands.push({ commandId: entry.commandId, command: entry.command });
+    }
     const pending = this.#options.pendingInteractions?.(runtimeId) ?? 0;
     const answers = this.#options.questionAnswers?.(runtimeId) ?? [];
     return { ok: true, generation, commands, ...(pending > 0 ? { pendingInteractions: pending } : {}),
@@ -390,15 +416,61 @@ export class ClaudeModsBridge {
 
   sendCommand(runtimeId: string, commandId: string, command: ClaudeModsCommand): ClaudeModsCommandResult {
     const session = this.#sessions.get(runtimeId);
-    if (session === undefined) return "offline";
+    if (session === undefined || session.closing !== undefined) return "offline";
     const previous = session.commands.get(commandId);
     if (previous !== undefined) return JSON.stringify(previous.command) === JSON.stringify(command) ? "accepted" : "id_conflict";
     if (command.type === "stop" && (session.activeTurn === undefined || session.pendingStopId !== undefined)) return "not_cancelable";
     if (session.commands.size >= 64) return "queue_full";
-    session.commands.set(commandId, { commandId, command });
-    if (command.type === "user_message" && command.messageId !== undefined) session.history.expectPrompt(command.messageId, command.text);
+    const busy = session.activeTurn !== undefined || session.compaction === "running"
+      || [...session.commands.values()].some(item => item.command.type === "user_message");
+    session.commands.set(commandId, { commandId, command, polled: false });
+    if (command.type === "user_message" && command.messageId !== undefined) {
+      session.history.expectPrompt(command.messageId, command.text);
+      if (command.delivery === "followUp" && busy) {
+        this.#queueEvent(runtimeId, session, {
+          type: "message.queued",
+          queueId: command.messageId,
+          text: command.text,
+          delivery: "followUp",
+          state: "accepted",
+        });
+      }
+    }
     if (command.type === "stop") session.pendingStopId = commandId;
     return "accepted";
+  }
+
+  cancelQueuedMessage(runtimeId: string, messageId: string): "cancelled" | "already_delivered" | "not_cancelable" | "offline" {
+    const session = this.#sessions.get(runtimeId);
+    if (session === undefined) return "offline";
+    const entry = [...session.commands.values()].find(
+      (item): item is { commandId: string; command: Extract<ClaudeModsCommand, { type: "user_message" }>; polled?: boolean } =>
+        item.command.type === "user_message" && item.command.messageId === messageId,
+    );
+    if (entry === undefined) return "already_delivered";
+    if (entry.polled) return "not_cancelable";
+    session.commands.delete(entry.commandId);
+    this.#queueEvent(runtimeId, session, {
+      type: "message.queued",
+      queueId: messageId,
+      text: entry.command.text,
+      delivery: entry.command.delivery ?? "followUp",
+      state: "cancelled",
+    });
+    return "cancelled";
+  }
+
+  deliverySnapshot(runtimeId: string): Extract<RuntimeEvent, { type: "delivery.snapshot" }> | undefined {
+    const session = this.#sessions.get(runtimeId);
+    if (session === undefined) return undefined;
+    const items = [...session.queueResults.values()].map(({ queueId, text, delivery, state, error }) => ({
+      queueId,
+      text: text.slice(0, 4096),
+      delivery,
+      state,
+      ...(error ? { error: error.slice(0, 4000) } : {}),
+    }));
+    return { type: "delivery.snapshot", complete: items.length <= 256, items: items.slice(-256) };
   }
 
   receiveEvent(runtimeId: string, generation: string, input: unknown): "accepted" | "invalid" | "stale" | "offline" {
@@ -525,6 +597,20 @@ export class ClaudeModsBridge {
       if (parsed.status !== "pending") {
         session.commands.delete(parsed.commandId);
         if (session.pendingStopId === parsed.commandId) delete session.pendingStopId;
+        if (pending.command.type === "user_message" && pending.command.messageId !== undefined) {
+          const queued = session.queueResults.get(pending.command.messageId);
+          if (queued !== undefined && (queued.state === "accepted" || queued.state === "unconfirmed")) {
+            const nextState = parsed.ok ? "delivered" : parsed.status === "unconfirmed" ? "unconfirmed" : "rejected";
+            this.#queueEvent(runtimeId, session, {
+              type: "message.queued",
+              queueId: queued.queueId,
+              text: queued.text,
+              delivery: queued.delivery,
+              state: nextState,
+              ...(parsed.ok || parsed.error === undefined ? {} : { error: parsed.error }),
+            });
+          }
+        }
       }
     }
     const events = normalizeNativeEvent(parsed, session);
@@ -561,17 +647,24 @@ export class ClaudeModsBridge {
 
   generationOf(runtimeId: string): string | undefined { return this.#sessions.get(runtimeId)?.generation; }
 
-  /** Host-owned /quit: keep the row online until the exact native process has exited. */
-  async quit(runtimeId: string): Promise<void> {
+  /** Keep the row online until the exact native process exits. Confirmation waives activity, not identity. */
+  async quit(runtimeId: string, request?: { closeGeneration?: string | undefined; confirmed: boolean }): Promise<void> {
     const session = this.#sessions.get(runtimeId);
     if (session?.process === undefined) throw new Error("无法核对 Claude Code 进程，请更新插件并重新打开会话。");
-    if (!agentTasksAllowQuit(session.tasks) || Date.now() - session.tasksCheckedAt > 5_000) {
+    if (request && request.closeGeneration !== session.generation) throw new Error("会话已变化，请重新确认关闭。");
+    const tasksClear = () => agentTasksAllowQuit(session.tasks) && Date.now() - session.tasksCheckedAt <= 5_000;
+    const activityAllowsClose = () => request?.confirmed === true || (tasksClear() && (request === undefined ||
+      (session.runtime.status === "idle" && session.compaction !== "running" && session.commands.size === 0 &&
+        (this.#options.pendingInteractions?.(runtimeId) ?? 0) === 0)));
+    if (!activityAllowsClose()) {
+      if (request) throw new Error("会话活动已变化，请重新确认关闭。");
       throw new Error("请先在电脑结束子任务，待状态同步后再关闭会话。");
     }
     session.closing ??= this.#processControl.terminate(session.process, () => this.#sessions.get(runtimeId) === session &&
-      agentTasksAllowQuit(session.tasks) && Date.now() - session.tasksCheckedAt <= 5_000);
-    try { await session.closing; }
-    catch (error) { delete session.closing; throw error; }
+      activityAllowsClose());
+    const closing = session.closing;
+    try { await closing; }
+    catch (error) { if (session.closing === closing) delete session.closing; throw error; }
   }
 
   expireStale(now = Date.now(), leaseMs = 15_000): number {
@@ -600,7 +693,21 @@ export class ClaudeModsBridge {
     if (session === undefined) return;
     this.#options.onEvent?.(runtimeId, { type: "runtime.metadata", metadata: session.runtime });
     this.#options.onEvent?.(runtimeId, { type: "execution.tasks", tasks: session.tasks });
-    this.#options.onEvent?.(runtimeId, { type: "runtime.capabilities", capabilities: claudeCapabilities(session.state, session.process !== undefined && agentTasksAllowQuit(session.tasks)) });
+    this.#options.onEvent?.(runtimeId, { type: "runtime.capabilities", capabilities: this.#sessionCapabilities(session) });
+    const delivery = this.deliverySnapshot(runtimeId);
+    if (delivery !== undefined) this.#options.onEvent?.(runtimeId, delivery);
+  }
+
+  #queueEvent(runtimeId: string, session: Session, event: Extract<RuntimeEvent, { type: "message.queued" }>): void {
+    session.queueResults.set(event.queueId, event);
+    while (session.queueResults.size > 256) {
+      const removable = [...session.queueResults].find(([, value]) => value.state !== "accepted" && value.state !== "unconfirmed");
+      if (!removable) break;
+      session.queueResults.delete(removable[0]);
+    }
+    this.#options.onEvent?.(runtimeId, event);
+    const snapshot = this.deliverySnapshot(runtimeId);
+    if (snapshot !== undefined) this.#options.onEvent?.(runtimeId, snapshot);
   }
 
   /**
@@ -609,8 +716,18 @@ export class ClaudeModsBridge {
    * because a submit may have run before the result was lost.
    */
   #abandonCommands(runtimeId: string, session: Session): void {
-    for (const { commandId } of session.commands.values()) {
-      this.#options.onEvent?.(runtimeId, { type: "command.result", commandId, ok: false, status: "failure",
+    for (const { commandId, command } of session.commands.values()) {
+      if (command.type === "user_message" && command.messageId !== undefined) {
+        const queued = session.queueResults.get(command.messageId);
+        if (queued !== undefined && queued.state === "accepted") {
+          this.#queueEvent(runtimeId, session, {
+            ...queued,
+            state: "unconfirmed",
+            error: "claude_bridge_disconnected_result_unknown",
+          });
+        }
+      }
+      this.#options.onEvent?.(runtimeId, { type: "command.result", commandId, ok: false, status: "unconfirmed",
         error: "claude_bridge_disconnected_result_unknown" });
     }
     session.commands.clear();
@@ -652,6 +769,7 @@ export class ClaudeModsBridge {
         percent: context.percent === undefined ? null : Math.min(100, Math.max(0, context.percent)),
       } }),
       ...(permissions === undefined ? {} : { permissionManagement: permissions }),
+      ...(session.capabilities.has("prompt.sendNow") ? { steerSupported: true } : {}),
     };
   }
 
@@ -663,8 +781,13 @@ export class ClaudeModsBridge {
     this.#options.onEvent?.(runtimeId, { type: "runtime.metadata", metadata: session.runtime });
   }
 
+  #sessionCapabilities(session: Session): RuntimeCapabilities {
+    return claudeCapabilities(session.state, session.process !== undefined && agentTasksAllowQuit(session.tasks),
+      session.process === undefined ? undefined : session.generation);
+  }
+
   #publishCapabilities(runtimeId: string, session: Session): void {
-    const capabilities = claudeCapabilities(session.state, session.process !== undefined && agentTasksAllowQuit(session.tasks));
+    const capabilities = this.#sessionCapabilities(session);
     const encoded = JSON.stringify(capabilities);
     if (encoded === session.published.capabilities) return;
     session.published.capabilities = encoded;
@@ -698,8 +821,9 @@ const HIDDEN_BUILTINS = new Set([
 const SOURCES: Record<string, RuntimeSlashCommand["source"]> = { builtin: "builtin", plugin: "extension", user: "prompt", mcp: "mcp" };
 
 /** The slash menu the phone can use: model and effort as choices, then what runs headless. */
-export function claudeCapabilities(state: ClaudeSessionState, canQuit = false): RuntimeCapabilities {
+export function claudeCapabilities(state: ClaudeSessionState, canQuit = false, closeGeneration?: string): RuntimeCapabilities {
   const commands: RuntimeSlashCommand[] = canQuit ? [{ name: "quit", description: "关闭这个 Claude Code 会话（保留历史）", source: "builtin" }] : [];
+  if (closeGeneration !== undefined) commands.push({ name: RUNTIME_CLOSE_CAPABILITY, source: "builtin", closeGeneration });
   const models = (state.modelOptions ?? []).filter(option => text(option, 256));
   if (models.length > 0) {
     commands.push({ name: "model", description: `切换模型${state.modelName === undefined ? "" : `（当前 ${state.modelName}）`}`, source: "builtin",

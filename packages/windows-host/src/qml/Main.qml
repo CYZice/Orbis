@@ -34,7 +34,8 @@ ApplicationWindow {
         })
     }
     property int page: 0
-    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断"]
+    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展"]
+    property var sidebarPageOrder: [0, 1, 2, 5, 6, 3, 4]
     property string revokeId: ""
     property string installKind: ""
     property var installAgentData: ({})
@@ -45,38 +46,175 @@ ApplicationWindow {
     readonly property bool hostLinking: host.resumePending || host.state === "connecting" || host.state === "reconnecting"
     readonly property int onlineDevices: host.devices.filter(function(device) { return device.path === "lan" || device.path === "relay" }).length
     readonly property var overviewAgents: {
-        function agent(kind) { return host.agents.find(function(a) { return a.kind === kind }) || ({}) }
-        var pi = agent("pi"), codex = agent("codex"), dsh = agent("dsh")
+        function agent(kind) { return host.agents.find(a => a.kind === kind) }
+        const pi = agent("pi"), codex = agent("codex"), dsh = agent("dsh"), hermes = host.hermesCli
         return [
-            {kind: "pi", name: "Pi", mark: "pi", installed: pi.installed === true, broken: pi.installedButBroken === true, data: pi},
-            {kind: "codex", name: "Codex", mark: "codex", installed: codex.installed === true, broken: codex.installedButBroken === true, data: codex},
-            {kind: "codexDesktop", name: "Codex 桌面版", mark: "codex", installed: codex.desktopInstalled === true, broken: false},
+            {kind: "pi", name: "Pi", installed: pi?.installed, broken: pi?.installedButBroken === true, cliIssue: pi?.cliIssue, data: pi},
+            {kind: "codex", name: "Codex", installed: codex?.installed, broken: codex?.installedButBroken === true, cliIssue: codex?.cliIssue, data: codex},
+            {kind: "codexDesktop", name: "Codex Desktop", installed: codex?.desktopInstalled, broken: false},
             // A version still being read is not a verdict: only a finished probe can mark Claude broken.
-            {kind: "claude", name: "Claude Code", mark: "claude", installed: host.claudeInstalled, broken: host.claudeInstalled && !host.claudeCompatible && !host.claudeDetecting},
-            {kind: "dsh", name: "DeepSeek Harness", mark: "dsh", installed: dsh.installed === true, broken: dsh.installedButBroken === true, data: dsh},
+            {kind: "claude", name: "Claude Code", installed: host.claudeDetecting ? undefined : host.claudeInstalled, broken: host.claudeInstalled && !host.claudeCompatible && !host.claudeDetecting, cliIssue: host.claudeCliIssue},
+            {kind: "dsh", name: "DeepSeek Harness", installed: dsh?.installed, broken: dsh?.installedButBroken === true, cliIssue: dsh?.cliIssue, data: dsh},
             // DSH-DESKTOP-09: only a Desktop Orbis opened can be attached, so its single action is always opening it from here.
-            {kind: "dshDesktop", name: "DeepSeek 桌面版", mark: "dsh", installed: dsh.desktopInstalled === true,
+            {kind: "dshDesktop", name: "DeepSeek Desktop", installed: dsh?.desktopInstalled,
              broken: window.dshDesktopBlocked(), opensToFix: true}
-        ]
+        ].concat(window.agentEnabled("openclaw") ? [{kind: "openclaw", name: "OpenClaw", installed: window.openClawReady, broken: false}] : [])
+         .concat(window.agentEnabled("hermes")
+            ? [{kind: "hermes", name: "Hermes Agent", installed: hermes.installed === true || window.backendFor("hermes")?.ready === true,
+                broken: hermes.cliIssue === "unrunnable", cliIssue: hermes.cliIssue, passive: true}]
+            : [])
+         // KIMI-12: retain the Web startup entry after separating Desktop into its own Agent.
+         .concat(host.kimiCodeAvailable ? [{kind: "kimiCode", name: "Kimi Code Web",
+            installed: window.backendFor("kimiCode")?.ready === true, broken: false, passive: true}] : [])
+         .concat((host.agentEnablement.agents || []).filter(function(agent) {
+            return agent.enabled && ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "kimiCode", "kimiCodeDesktop", "openclaw", "hermes"].indexOf(agent.kind) < 0
+         }).map(function(agent) {
+            return {kind: agent.kind, name: agent.label, installed: window.backendFor(agent.kind)?.ready === true, broken: false, passive: true}
+         })).filter(row => window.agentEnabled(row.kind)).sort((a, b) => window.agentRows.findIndex(row => row.kind === a.kind) - window.agentRows.findIndex(row => row.kind === b.kind))
     }
+    // HOST-PERF-03: a status snapshot can change values without changing which rows
+    // exist. Keep the Repeater's model stable so focus, hover and row geometry survive.
+    component StableRows: QtObject {
+        required property var rows
+        required property string keyField
+        readonly property var snapshot: {
+            const lookup = Object.create(null)
+            const orderedKeys = []
+            for (const row of rows) {
+                const key = String(row[keyField])
+                lookup[key] = row
+                orderedKeys.push(key)
+            }
+            return { byKey: lookup, order: JSON.stringify(orderedKeys) }
+        }
+        readonly property string order: snapshot.order
+        readonly property var keys: JSON.parse(order)
+        function row(key) { return snapshot.byKey[key] }
+    }
+    StableRows { id: overviewRows; rows: window.overviewAgents; keyField: "kind" }
+    StableRows { id: deviceRows; rows: host.devices; keyField: "deviceId" }
+    StableRows { id: railRows; rows: window.agentRows; keyField: "kind" }
+
+    function agentEnabled(kind) {
+        if (kind === "kimiCodeDesktop" && !host.kimiDesktopSupported) return false
+        const row = (host.agentEnablement.agents || []).find(function(agent) { return agent.kind === kind })
+        return row !== undefined && row.enabled === true
+    }
+    readonly property bool openClawReady: window.backendFor("openclaw")?.ready === true && host.desiredRunning
+    readonly property string openClawStateText: openClawConnectionState("已连接")
+    readonly property string openClawRecovery: {
+        if (window.openClawReady || !host.desiredRunning || host.resumePending) return ""
+        const reason = window.backendFor("openclaw")?.reason
+        if (reason === "pairing_required") return "请在 OpenClaw 的设备列表批准 Orbis Host，再重新连接 Host。"
+        return !reason || reason === "starting" || reason === "backend_not_ready" || reason === "backend_not_attached" ? "" : reason
+    }
+    function openClawProblem() {
+        const phase = host.openClawConnection.phase || ""
+        if (!host.desiredRunning) return ["", ""]
+        switch (phase) {
+        case "pairing_required": return ["待批准", "在该 Gateway 的设备列表中批准 Orbis Host，然后重新连接。"]
+        case "pairing_rejected": return ["配对未通过", "重新连接以发起申请，再在 Gateway 端批准。"]
+        case "token_missing": return ["缺少令牌", "请填该 Gateway 的认证令牌，不是模型 API Key。"]
+        case "token_rejected": return ["令牌未通过", "请核对地址和该 Gateway 当前的令牌，再重新连接。"]
+        case "password_missing": return ["缺少密码", "请选择密码认证，并填该 Gateway 的接入密码。"]
+        case "password_rejected": return ["密码未通过", "请核对地址和该 Gateway 当前的接入密码，再重新连接。"]
+        case "tls_failed": return ["证书未通过", "请检查域名和电脑信任的证书。Host 不会跳过 TLS 校验。"]
+        case "access_denied": return ["权限未授予", "请在 Gateway 核对 Orbis Host 的设备授权，或改用已获准的接入权限。"]
+        case "incompatible": return ["版本不兼容", "请核对 Host 和 Gateway 版本是否支持同一协议。"]
+        case "methods_unavailable": return ["会话接口不可用", "Gateway 未提供 Host 所需的会话接口。请核对 Gateway 版本。"]
+        case "rate_limited": return ["连接受限", "Gateway 暂时限制了认证请求，请稍后重连。"]
+        case "auth_failed": return ["连接未通过", "请核对 Gateway 地址、运行状态、认证方式和日志。"]
+        case "unreachable": return ["无法连接", "请检查 Gateway 是否运行；远程接入还需确认电脑能访问该 WSS 地址。"]
+        case "connected": return window.openClawReady ? ["", ""] : ["会话未就绪", "认证已通过，Gateway 尚未确认会话访问。请核对设备授权。"]
+        default: return ["", ""]
+        }
+    }
+    function openClawConnectionState(connectedLabel) {
+        const problem = openClawProblem()
+        return host.openClaw.invalid ? "配置无效"
+            : !host.openClaw.url ? "待配置" : host.resumePending ? "正在重新连接"
+            : window.openClawReady ? connectedLabel : !host.desiredRunning ? "Host 未连接"
+            : window.backendFor("openclaw")?.reason === "pairing_required" ? "待批准"
+            : window.startingAgent("openclaw") ? "正在启动" : window.startActionVisible("openclaw") ? "可启动" : (problem[0] || "Gateway 未就绪")
+    }
+    readonly property int setupStep: ["activate", "connect", "pair", "enable", "install"].indexOf(nextStep)
+    readonly property bool setupComplete: host.activated && host.devices.length > 0 && overviewAgents.some(agent => agent.installed && !agent.broken)
+    readonly property bool connectionError: host.state === "error" && !host.resumePending
+    readonly property string publicPath: !hostOnline ? "" : host.devices.some(device => device.path === "lan") ? "局域网" : onlineDevices > 0 ? "中继" : ""
     // HOST-ACTIVITY-05: while the saved activation is still being read, "not activated" is not known yet.
     readonly property string nextStep: !host.activated ? (host.credentialsLoading ? "" : "activate")
-        : !host.desiredRunning && !host.resumePending ? "connect"
+        : !hostOnline ? "connect"
         : host.devices.length === 0 ? "pair"
-        : !overviewAgents.some(function(agent) { return agent.installed }) ? "install" : "open"
+        : agentRows.length && enabledAgentCount === 0 ? "enable"
+        : overviewAgents.some(agent => agent.data && (agent.installed === false || agent.broken)) && !overviewAgents.some(agent => agent.installed && !agent.broken) ? "install" : "open"
     function backendFor(kind) { return host.backends.find(function(backend) { return backend.kind === kind }) }
+    function openCodeTerminalAvailable(kind) {
+        return kind === "opencode" && host.desiredRunning && window.backendFor(kind)?.ready === true
+    }
+    readonly property bool kimiStartAvailable: host.kimiCodeAvailable && host.kimiCodeEnabled && host.desiredRunning
+        && window.backendFor("kimiCode")?.launchable === true && window.backendFor("kimiCode")?.ready !== true
+    readonly property bool kimiDesktopStartAvailable: host.kimiDesktopSupported && window.agentEnabled("kimiCodeDesktop") && host.desiredRunning
+        && window.backendFor("kimiCodeDesktop")?.launchable === true && window.backendFor("kimiCodeDesktop")?.ready !== true
+    function isKimiKind(kind) { return kind === "kimiCode" || kind === "kimiCodeDesktop" }
+    function localServiceAgent(kind) { return kind === "agy" || kind === "opencode" || kind === "openclaw" || kind === "hermes" || window.isKimiKind(kind) }
+    function startActionVisible(kind) {
+        if (kind === "kimiCode") return window.kimiStartAvailable
+        if (kind === "kimiCodeDesktop") return window.kimiDesktopStartAvailable
+        if (!window.localServiceAgent(kind) || !host.desiredRunning) return false
+        if (kind === "hermes" && (host.hermesRemote.host || host.hermesRemote.invalid)) return false
+        if (kind === "openclaw" && (host.openClaw.invalid || !(host.openClaw.url || "").startsWith("ws://127.0.0.1:"))) return false
+        const backend = window.backendFor(kind)
+        if (kind === "agy") return backend !== undefined && backend.ready !== true
+        return backend?.launchable === true && backend.ready !== true
+    }
+    function startingAgent(kind) {
+        return kind === "kimiCode" ? host.kimiCodeState === "starting" : kind === "kimiCodeDesktop" ? host.kimiCodeDesktopState === "starting" : window.localServiceAgent(kind) && window.backendFor(kind)?.reason === "starting"
+    }
+    function kimiStatusText(kind) {
+        if (!host.desiredRunning) return "未连接"
+        const state = kind === "kimiCodeDesktop" ? host.kimiCodeDesktopState : host.kimiCodeState
+        return ({ connected: "已接入", connecting: "正在连接", starting: "正在启动", not_installed: "未安装",
+            not_running: window.startActionVisible(kind) ? "可启动" : kind === "kimiCodeDesktop" ? "未连接" : "服务未启动",
+            ambiguous: "有多个实例", unauthorized: "认证失败", unsupported: "版本不支持", unsafe: "配置不安全", unavailable: "暂不可用" })[state] || "未连接"
+    }
     /** Whether a phone can use this Agent through the running Host right now. */
     function agentReachable(agent) {
         if (!agent.installed || agent.broken || !window.hostOnline) return false
         // 该 Agent 的后端在后台准备时手机还用不了它；其余 Agent 不受影响。
         if (window.preparing(agent.kind)) return false
         var backend = window.backendFor(agent.kind)
+        if (agent.kind === "openclaw") return window.openClawReady
+        if (agent.kind === "codexDesktop" && window.codexDesktopState() !== "attached") return false
         return backend === undefined || backend.launchable === true || backend.ready === true
     }
+    function agentCliDetecting(kind) {
+        return kind === "claude" ? host.claudeDetecting : kind === "hermes" ? host.hermesCli.detecting === true : window.activityKinds.indexOf("agents") >= 0
+    }
+    function agentCliHint(agent) {
+        // HOST-CLI-DISCOVERY-01: no recovery hint before detection settles, or for a healthy CLI with an offline Host.
+        if (!host.bridgeReady || window.agentCliDetecting(agent.kind)) return ""
+        if (agent.cliIssue === "missing") return "未在终端或常见安装位置找到 " + agent.name + "。如果已安装，点击圆点填写 CLI 路径；否则请先安装。"
+        if (agent.cliIssue === "unrunnable") return agent.name + " 的 CLI 入口已失效或无法运行。请检查原命令，或点击圆点指定可用路径。"
+        if (agent.cliIssue === "unsupported") return agent.name + " 能运行，但此版本不支持终端接入。请更新原安装，或点击圆点指定兼容版本。"
+        return ""
+    }
+    function showAgentEntry(agent) {
+        agentEntryDialog.kind = agent.kind
+        agentEntryDialog.error = ""
+        agentEntryPath.text = host.agentEntryOverrides[agent.kind] || ""
+        agentEntryDialog.open()
+    }
     function agentPhoneState(agent, sessions) {
+        if (agent.kind === "codexDesktop" && window.codexDesktopNeedsAttention) return window.codexDesktopLabel()
+        if (agent.kind === "openclaw" && !window.agentReachable(agent)) return window.openClawStateText
+        if (window.isKimiKind(agent.kind) && !window.agentReachable(agent)) return window.kimiStatusText(agent.kind)
+        if (window.localServiceAgent(agent.kind) && window.startActionVisible(agent.kind)) return window.startingAgent(agent.kind) ? "正在启动" : "可启动"
+        if (agent.passive && !window.agentReachable(agent)) return "未接入"
         // 检测在跑时列表里是旧结论：不标记就会把“还没测完”读成“不能用了”。Claude 有自己的检测。
-        if (agent.kind === "claude" ? host.claudeDetecting : window.activityKinds.indexOf("agents") >= 0) return "检测中"
-        if (!agent.installed) return "未安装"
+        if (!host.bridgeReady || window.agentCliDetecting(agent.kind)) return "检测中"
+        if (agent.cliIssue === "unrunnable") return "入口不可用"
+        if (agent.installed === false) return "未安装"
+        if (agent.installed !== true) return "等待检测"
         if (agent.kind === "dshDesktop" && host.dshDesktopOpen === "waiting") return "等待退出"
         if (agent.broken) return agent.kind === "claude" ? "需升级" : agent.kind === "dshDesktop" ? window.dshDesktopShortState() : "需要修复"
         if (window.hostLinking) return "正在连接"
@@ -86,6 +224,37 @@ ApplicationWindow {
         if (window.preparing(agent.kind)) return "正在准备"
         if (!window.agentReachable(agent)) return "手机暂不可用"
         return sessions > 0 ? "手机上 " + sessions + " 个会话" : "手机可用"
+    }
+    function agentPhoneStateColor(agent) {
+        if (agent.kind === "codexDesktop" && window.codexDesktopNeedsAttention) return window.codexDesktopColor()
+        if (window.agentReachable(agent)) return Theme.success
+        if (!host.bridgeReady || window.agentCliDetecting(agent.kind)) return Theme.inkMuted
+        if (agent.cliIssue === "unrunnable" || agent.broken || (agent.kind === "openclaw" && (host.openClaw.invalid || !host.openClaw.url)) || (agent.kind === "dshDesktop" && host.dshDesktopOpen === "waiting")) return Theme.warning
+        if (agent.installed === false || !window.hostOnline) return Theme.inkFaint
+        return Theme.inkMuted
+    }
+    // Unknown installation is not an install verdict: keep the action descriptive but disabled until detection settles.
+    function overviewAgentActionText(agent, installable) {
+        if (agent.kind === "opencode" && window.openCodeTerminalAvailable(agent.kind)) return "打开终端"
+        if (window.startActionVisible(agent.kind)) return window.startingAgent(agent.kind) ? "正在启动" : "启动"
+        if (agent.kind === "openclaw") return "配置"
+        if (agent.installed === false) return installable ? (agent.broken ? "修复" : "安装") : "打开"
+        if (agent.installed === true && agent.broken && installable && agent.opensToFix !== true) return "修复"
+        if (agent.installed === true) return "打开"
+        return window.agentPhoneState(agent, 0)
+    }
+    function overviewAgentActionEnabled(agent, installable) {
+        if (agent.kind === "opencode") return window.canEditAgent
+            && (window.openCodeTerminalAvailable(agent.kind) || (window.startActionVisible(agent.kind) && !window.startingAgent(agent.kind)))
+        if (window.startActionVisible(agent.kind)) return host.bridgeReady && !host.busy && !window.startingAgent(agent.kind)
+        return host.bridgeReady && !host.busy && (agent.installed === true || (agent.installed === false && installable))
+    }
+    function overviewAgentActionPrimary(agent, installable) {
+        if (window.connectionError) return false
+        if (agent.installed === true && (!agent.broken || agent.opensToFix === true) && window.nextStep === "open") return true
+        const needsInstallOrRepair = agent.installed === false ||
+            agent.installed === true && agent.broken && agent.opensToFix !== true
+        return needsInstallOrRepair && installable && window.nextStep === "install"
     }
     readonly property var codexTerminalState: host.codexTerminal || ({})
     // 进行中的操作来自 host.activity（桥命令逐个登记），是所有按钮变灰的统一原因。
@@ -110,18 +279,24 @@ ApplicationWindow {
         return host.claudeVersion ? "需升级" : "版本未确认"
     }
     function openOverviewAgent(kind) {
-        if (kind === "pi" || kind === "codex" || kind === "claude") host.openAgentTui(kind)
+        if (kind === "opencode") {
+            if (!window.canEditAgent || !window.agentEnabled(kind)) return
+            if (window.openCodeTerminalAvailable(kind)) host.openAgentTui(kind)
+            else if (window.startActionVisible(kind) && !window.startingAgent(kind)) host.openAgent(kind)
+        } else if (kind === "openclaw" && !window.startActionVisible(kind)) window.goAgent(kind)
+        else if (kind === "pi" || kind === "codex" || kind === "claude") host.openAgentTui(kind)
         else host.openAgent(kind)
     }
-    function agentName(kind) { return ({pi:"Pi", codex:"Codex", claude:"Claude Code", dsh:"DeepSeek"})[kind] || kind }
-    // Codex 桌面版接入卡只是把 Host 下发的分档换成人话；文案本身全部来自 Host，
+    function agentName(kind) { return ({pi:"Pi", codex:"Codex", claude:"Claude Code", dsh:"DeepSeek", hermes:"Hermes Agent", kimiCode:"Kimi Code Web", kimiCodeDesktop:"Kimi Code Desktop"})[kind] || kind }
+    // Codex Desktop 接入卡只是把 Host 下发的分档换成人话；文案本身全部来自 Host，
     // 两个客户端不各自拼，免得同一件事在电脑和手机上说法不一。
     function codexDesktopState() { return (host.codexDesktop && host.codexDesktop.state) ? host.codexDesktop.state : "" }
-    function codexDesktopLabel() { return ({attached:"已接入", closed:"未接入", notInstalled:"未安装", unsupported:"不可用", error:"接入失败"})[window.codexDesktopState()] || (!host.bridgeReady ? "未知" : host.codexEnabled ? "正在检测" : "未启用") }
+    readonly property bool codexDesktopNeedsAttention: host.bridgeReady && ["error", "closed"].indexOf(window.codexDesktopState()) !== -1
+    function codexDesktopLabel() { return ({attached:"已接入", closed:"未接入", notInstalled:"未安装", unsupported:"不可用", error:"接入失败"})[window.codexDesktopState()] || (!host.bridgeReady ? "未知" : window.hostOnline ? "正在检测" : "未连接") }
     function codexDesktopColor() { return ({attached:Theme.success, closed:Theme.warning, error:Theme.danger, notInstalled:Theme.inkMuted, unsupported:Theme.inkMuted})[window.codexDesktopState()] || Theme.inkMuted }
     function piAgent() { return host.agents.find(a => a.kind === "pi") || {} }
     function codexDesktopReason() { return (host.codexDesktop && host.codexDesktop.reason) ? host.codexDesktop.reason : "" }
-    // DeepSeek 桌面版（ADR-0076）：分档与原因都来自 Host；概览只给短状态，下一步始终是从这里打开。
+    // DeepSeek Desktop（ADR-0076）：分档与原因都来自 Host；概览只给短状态，下一步始终是从这里打开。
     function dshDesktopState() { return (host.dshDesktop && host.dshDesktop.state) ? host.dshDesktop.state : "" }
     function dshDesktopBlocked() { return ["running", "incompatible", "error"].indexOf(window.dshDesktopState()) >= 0 }
     function dshDesktopShortState() { return ({running:"需由 Orbis 打开", incompatible:"版本不兼容", error:"接入失败"})[window.dshDesktopState()] || "" }
@@ -134,20 +309,358 @@ ApplicationWindow {
     }
     function showAgentInstaller(agent) { installKind = agent.kind; installAgentData = agent; installDialog.open() }
     function batchAgentTargets() {
-        var targets = host.agents.filter(a => !a.installed || a.updateAvailable || a.installedButBroken)
-        if (host.claudeInstalled && !host.claudeDetecting && (host.claudeUpdateAvailable || !host.claudeCompatible)) targets.push({kind: "claude"})
+        var targets = host.agents.filter(a => window.agentEnabled(a.kind) && (!a.installed || a.updateAvailable || a.installedButBroken))
+        if (window.agentEnabled("claude") && host.claudeInstalled && !host.claudeDetecting && (host.claudeUpdateAvailable || !host.claudeCompatible)) targets.push({kind: "claude"})
         return targets
     }
     function showAgentBatch() { batchInstallDialog.open() }
     function closeAgentDialogs() { installDialog.close(); batchInstallDialog.close() }
-    property bool providersOpen: false
+    property string selectedAgent: "codex"
+    property var selectedAgents: []
+    property string agentSelectionAnchor: ""
+    property string previewProviderId: ""
+    property var agentFeedback: ({})
+    // The Host details page names this entry by its Web UI; keep the shared wire catalog unchanged for older clients.
+    readonly property var agentRows: (host.agentEnablement.agents || []).map(row =>
+        row.kind === "dsh" ? Object.assign({}, row, {label: "DeepSeek Web"}) : row)
+    readonly property int enabledAgentCount: agentRows.filter(row => row.enabled).length
+    readonly property var selectedAgentRow: agentRows.find(row => row.kind === selectedAgent) || agentRows[0] || null
+    readonly property string detailKind: selectedAgentRow ? selectedAgentRow.kind : ""
+    readonly property string detailProviderGroup: providerGroup(detailKind)
+    readonly property bool detailPowered: selectedAgentRow !== null && selectedAgentRow.enabled === true
+    readonly property var detailChange: host.agentChanges[detailKind] || null
+    readonly property var detailSessions: window.runningSessionsFor(detailKind)
+    readonly property var detailFacts: window.overviewAgents.find(row => row.kind === detailKind) || null
+    readonly property bool canEditAgent: host.agentChoicesAvailable
+    readonly property var detailVersionMeta: {
+        const kind = window.detailKind
+        const agents = host.agents
+        const checkingAgents = window.activityKinds.indexOf("agents") >= 0
+        const claudeInstalled = host.claudeInstalled === true
+        const claudeCompatible = host.claudeCompatible === true
+        const claudeDetecting = host.claudeDetecting === true
+        const claudeLatestChecking = host.claudeLatestChecking === true
+        const claudeVersion = host.claudeVersion || ""
+        const claudeLatest = host.claudeLatestVersion || ""
+        const claudeUpdate = host.claudeUpdateAvailable === true
+        const claudeError = host.claudeVersionError || host.claudeLatestError || ""
+        const dshDesktopVer = (host.dshDesktop && host.dshDesktop.version) ? String(host.dshDesktop.version) : ""
+        const hermesCli = host.hermesCli || ({})
+        const hermesReady = window.backendFor("hermes")?.ready === true
+        if (!kind) {
+            return {
+                managed: false, canInstall: false, canUpdate: false,
+                installed: false, broken: false, current: "", target: "",
+                updateAvailable: false, upToDate: false, checking: false,
+                error: "", note: "", installerData: null
+            }
+        }
+        if (kind === "claude") {
+            const checking = claudeDetecting || claudeLatestChecking
+            const updateAvailable = claudeInstalled && claudeUpdate && claudeLatest.length > 0
+            const broken = claudeInstalled && !claudeCompatible && !claudeDetecting
+            return {
+                managed: true,
+                canInstall: false,
+                canUpdate: claudeInstalled,
+                installed: claudeInstalled,
+                broken: broken,
+                current: claudeVersion,
+                target: claudeLatest,
+                updateAvailable: updateAvailable,
+                upToDate: claudeInstalled && claudeVersion.length > 0 && claudeLatest.length > 0 && !updateAvailable && !checking && !broken,
+                checking: checking,
+                error: claudeError,
+                note: "",
+                installerData: { kind: "claude", installed: claudeInstalled, version: claudeVersion, latestVersion: claudeLatest }
+            }
+        }
+        const data = agents.find(a => a.kind === kind)
+        if (data) {
+            const installed = data.installed === true
+            const broken = data.installedButBroken === true
+            const current = data.version || ""
+            const target = data.recommendedVersion || data.latestVersion || ""
+            const updateAvailable = installed && data.updateAvailable === true && target.length > 0
+            return {
+                managed: true,
+                canInstall: true,
+                canUpdate: installed,
+                installed: installed,
+                broken: broken,
+                current: current,
+                target: target,
+                updateAvailable: updateAvailable,
+                upToDate: installed && current.length > 0 && target.length > 0 && !updateAvailable && !checkingAgents && !broken,
+                checking: checkingAgents,
+                error: data.error || data.latestError || "",
+                note: data.compatibilityNote || "",
+                installerData: data
+            }
+        }
+        if (kind === "dshDesktop") {
+            const dsh = agents.find(a => a.kind === "dsh")
+            return {
+                managed: false, canInstall: false, canUpdate: false,
+                installed: dsh?.desktopInstalled === true,
+                broken: window.dshDesktopBlocked(),
+                current: dshDesktopVer,
+                target: "", updateAvailable: false, upToDate: false, checking: false,
+                error: "", note: "", installerData: null
+            }
+        }
+        if (kind === "hermes") {
+            const ver = !hermesCli.remote && hermesCli.version && hermesCli.version !== "SSH 远程" ? String(hermesCli.version) : ""
+            return {
+                managed: false, canInstall: false, canUpdate: false,
+                installed: hermesCli.installed === true || hermesReady,
+                broken: hermesCli.cliIssue === "unrunnable",
+                current: ver,
+                target: "", updateAvailable: false, upToDate: false,
+                checking: hermesCli.detecting === true,
+                error: "", note: "", installerData: null
+            }
+        }
+        return {
+            managed: false, canInstall: false, canUpdate: false,
+            installed: false, broken: false, current: "", target: "",
+            updateAvailable: false, upToDate: false, checking: false,
+            error: "", note: "", installerData: null
+        }
+    }
+    readonly property string detailVersionRequirement: {
+        const requirement = host.agentVersionRequirements[window.detailKind]
+        const version = window.formatVersion(requirement?.version)
+        if (!version) return "最低版本未确认"
+        switch (requirement.kind) {
+        case "minimum": return "最低支持 " + version
+        case "exact": return "仅支持 " + version
+        case "embeddedService": return "仅支持内嵌服务 " + version
+        case "localLaunch": return "本机启动需要 " + version + "；已有网关最低版本未确认"
+        case "embeddedServiceMinimum": return "内嵌服务最低 " + version
+        case "localLaunchMinimum": return "本机启动最低 " + version + "；已有网关按协议接入"
+        case "baseline": return "兼容基线 " + version
+        case "reference": return "最低版本未确认 · 接入参考 " + version
+        default: return "最低版本未确认"
+        }
+    }
+    readonly property var detailUpdateAction: {
+        const meta = window.detailVersionMeta
+        const busy = !window.canEditAgent || host.agentInstalling || meta.checking
+        if (!meta.managed) return { visible: false, enabled: false, primary: false, text: "" }
+        const targetLabel = window.formatVersion(meta.target)
+        if (!meta.installed) {
+            if (!meta.canInstall) return { visible: false, enabled: false, primary: false, text: "" }
+            return {
+                visible: true,
+                enabled: !busy,
+                primary: true,
+                text: targetLabel ? "安装 " + targetLabel : "安装最新版本"
+            }
+        }
+        if (meta.broken) {
+            return {
+                visible: true,
+                enabled: !busy,
+                primary: true,
+                text: targetLabel ? "更新到 " + targetLabel : "修复或更新"
+            }
+        }
+        if (meta.updateAvailable) {
+            return {
+                visible: true,
+                enabled: !busy,
+                primary: true,
+                text: "更新到 " + targetLabel
+            }
+        }
+        if (meta.upToDate || meta.checking) {
+            return { visible: false, enabled: false, primary: false, text: "" }
+        }
+        return {
+            visible: true,
+            enabled: !busy,
+            primary: false,
+            text: "更新到最新版本"
+        }
+    }
+    readonly property string detailNoticeText: {
+        const row = window.selectedAgentRow
+        const meta = window.detailVersionMeta
+        if (!row) return ""
+        const statusDetail = window.agentStatus(row).detail || ""
+        if (statusDetail && meta.error && statusDetail !== meta.error) return statusDetail + "\n" + meta.error
+        return statusDetail || meta.error || ""
+    }
+    readonly property string inlineListOwner: page === 2 && detailPowered && host.bridgeReady ? detailProviderGroup : ""
+    // Deferred: loading notifies host state that this owner is itself bound to.
+    onInlineListOwnerChanged: { providerSearch.text = ""; Qt.callLater(loadInlineProviders) }
+    function loadInlineProviders() { if (inlineListOwner) host.loadProviders(inlineListOwner) }
+    readonly property bool canEditProviders: canEditAgent && detailPowered && !detailChange && detailProviderGroup.length > 0 && host.providerKind === detailProviderGroup
+    readonly property bool canReorderProviders: canEditProviders && host.providers.length > 1 && providerSearch.text.trim().length === 0
+    function formatVersion(version) {
+        const text = String(version || "").trim()
+        if (!text) return ""
+        return /^v/i.test(text) ? text : "v" + text
+    }
+    function agentHasUpdate(kind) {
+        if (kind === "claude") return host.claudeInstalled === true && host.claudeUpdateAvailable === true && (host.claudeLatestVersion || "").length > 0
+        const data = host.agents.find(a => a.kind === kind)
+        return Boolean(data && data.installed === true && data.updateAvailable === true && (data.recommendedVersion || data.latestVersion || "").length > 0)
+    }
+    function agentTargetVersion(kind) {
+        if (kind === "claude") return host.claudeLatestVersion || ""
+        const data = host.agents.find(a => a.kind === kind)
+        return data ? (data.recommendedVersion || data.latestVersion || "") : ""
+    }
+    function providerGroup(kind) {
+        return kind === "codexDesktop" ? "codex"
+            : kind === "dshDesktop" ? "dsh"
+            : kind === "kimiCodeDesktop" ? "kimiCode"
+            // A remote Agent reads its own computer's configuration, not this one's.
+            : kind === "hermes" && !!host.hermesRemote.host ? ""
+            : kind === "openclaw" && !!host.openClaw.url && !/^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\/?$/.test(host.openClaw.url) ? ""
+            : ["codex", "claude", "pi", "dsh"].concat(ProviderFlow.nativeKinds).includes(kind) ? kind : ""
+    }
+    function twinKind(kind) {
+        return ({codex: "codexDesktop", codexDesktop: "codex", dsh: "dshDesktop", dshDesktop: "dsh"})[kind] || ""
+    }
+    function variantSymbol(kind) {
+        switch (kind) {
+        case "codex":
+        case "dsh": return "terminal"
+        case "codexDesktop":
+        case "dshDesktop":
+        case "kimiCodeDesktop": return "computer"
+        case "kimiCode": return "web"
+        default: return ""
+        }
+    }
+    function runningSessionsFor(kind) {
+        return window.hostOnline && window.agentEnabled(kind) && host.activeAgentSessions[kind]?.total > 0
+            ? host.activeAgentSessions[kind] : ({total: 0, sessions: []})
+    }
+    function agentStatusWithSessions(state, count) {
+        return count > 0 ? state.text + "，" + count + " 个运行中" : state.text
+    }
+    function groupSessionCount(group) {
+        if (!group) return 0
+        if (group === "codex") return (host.activeAgentSessions["codex"]?.total || 0) + (host.activeAgentSessions["codexDesktop"]?.total || 0)
+        if (group === "dsh") return (host.activeAgentSessions["dsh"]?.total || 0) + (host.activeAgentSessions["dshDesktop"]?.total || 0)
+        return host.activeAgentSessions[group]?.total || 0
+    }
+    function applyAgentSettings(overrides) {
+        const o = overrides || ({})
+        host.saveSettings(
+            host.relayUrl,
+            host.autoStart,
+            o.codex !== undefined ? o.codex : host.codexEnabled,
+            host.hostName,
+            o.dsh !== undefined ? o.dsh : host.dshEnabled,
+            o.dshUrl !== undefined ? o.dshUrl : host.dshWebUrl,
+            o.piIntegration !== undefined ? o.piIntegration : host.piIntegrationEnabled,
+            o.claudeIntegration !== undefined ? o.claudeIntegration : host.claudeIntegrationEnabled,
+            o.kimiSource !== undefined ? o.kimiSource : (host.kimiDesktopSupported ? host.kimiCodeSource : "")
+        )
+    }
+    function choiceFor(kind) { return host.agentChanges[kind] || null }
+    function agentVisualOn(row) {
+        if (!row) return false
+        const change = choiceFor(row.kind)
+        return change ? change.previous : row.enabled === true
+    }
+    function agentFeedbackText() {
+        const kinds = agentFeedback.kinds || []
+        const label = kinds.length > 1 ? kinds.length + " 个 Agent" : agentRows.find(row => row.kind === kinds[0])?.label || "Agent"
+        switch (agentFeedback.status) {
+        case "disabled": return "已停用 " + label
+        case "externalOn": return label + " 已在其他设备启用"
+        case "externalOff": return label + " 已在其他设备停用"
+        case "conflict": return "其他设备已更改，未应用"
+        case "failed": return "未确认，等待电脑同步"
+        default: return ""
+        }
+    }
+    function flipAgent(kind) {
+        const row = agentRows.find(item => item.kind === kind), change = choiceFor(kind)
+        if (canEditAgent && row && (!change || change.withdrawable)) host.setAgentEnabled(kind, !(change ? change.target : row.enabled))
+    }
+    function chooseAgent(kind, modifiers) {
+        const ids = agentRows.map(row => row.kind)
+        if (!ids.includes(kind)) return
+        if (modifiers & Qt.ShiftModifier) {
+            const a = Math.max(0, ids.indexOf(agentSelectionAnchor || detailKind)), b = ids.indexOf(kind)
+            selectedAgents = ids.slice(Math.min(a, b), Math.max(a, b) + 1)
+        } else if (modifiers & (Qt.ControlModifier | Qt.MetaModifier)) {
+            const values = selectedAgents.length ? selectedAgents : [detailKind]
+            selectedAgents = kind === detailKind && !selectedAgents.length ? [kind] : values.includes(kind) ? values.filter(id => id !== kind) : values.concat(kind)
+            agentSelectionAnchor = kind
+        } else { selectedAgents = []; agentSelectionAnchor = kind }
+        selectedAgent = kind; previewProviderId = ""
+    }
+    function goAgent(kind) {
+        selectPage(2)
+        if (kind) chooseAgent(kind, 0)
+        else selectedAgents = []
+        if (scroll.contentItem) scroll.contentItem.contentY = 0
+    }
+    function agentStatus(row) {
+        const change = choiceFor(row.kind)
+        if (change) return {text: change.queued ? "已排队" : "待确认", color: Theme.accent, sync: !change.queued}
+        if (row.kind === "agy" && (host.agySetup.source === "none" || host.agySetup.source === "vaultError"))
+            return {text: host.agySetup.busy ? "准备中" : "待配置", color: Theme.warning, idle: !host.agySetup.busy}
+        if (!row.enabled) return {text: "未启用", color: Theme.inkFaint, idle: true}
+        const agent = window.overviewAgents.find(candidate => candidate.kind === row.kind)
+        const backend = window.backendFor(row.kind)
+        const prep = window.preparationOf(row.kind)
+        if (host.agentInstalling && host.agentInstallKind === row.kind) return {text: window.installationStage(), color: Theme.warning, sync: true}
+        if (prep.state === "error") return {text: "接入失败", color: Theme.danger, detail: prep.message || ""}
+        if (row.kind === "openclaw" && (host.openClaw.invalid || !host.openClaw.url)) return {text: "待配置", color: Theme.warning}
+        if (!host.desiredRunning && !host.resumePending && host.state === "stopped") return {text: "恢复后生效", color: Theme.inkFaint, idle: true}
+        if (window.connectionError) return {text: "等待 Host 连接", color: Theme.warning, idle: true}
+        if (prep.state === "preparing" || window.hostLinking) return {text: "准备中", color: Theme.warning, sync: true}
+        if (row.kind === "codexDesktop" && window.codexDesktopState() === "error") return {text: "接入失败", color: Theme.danger, detail: window.codexDesktopReason()}
+        if (row.kind === "dshDesktop" && window.dshDesktopBlocked()) return {text: window.dshDesktopShortState(), color: Theme.warning}
+        // A confirmed running turn outranks a local CLI detection result (the backend can be remote).
+        if (window.runningSessionsFor(row.kind).total > 0) return {text: "已连接", color: Theme.success}
+        if (window.localServiceAgent(row.kind) && window.startingAgent(row.kind)) return {text: "正在启动", color: Theme.warning, sync: true}
+        if (row.kind === "openclaw" && backend?.reason === "pairing_required") return {text: "待批准", color: Theme.warning, idle: true}
+        if (window.startActionVisible(row.kind) && window.localServiceAgent(row.kind)) return {text: "可启动", color: Theme.inkMuted, idle: true}
+        if (row.kind === "openclaw" && backend?.ready !== true) return {text: window.openClawStateText, color: Theme.inkMuted, idle: true}
+        if (row.kind === "hermes" && !!host.hermesRemote.host && backend?.ready !== true) return {text: "等待接入", color: Theme.inkMuted, idle: true}
+        if (window.isKimiKind(row.kind)) {
+            const state = row.kind === "kimiCodeDesktop" ? host.kimiCodeDesktopState : host.kimiCodeState
+            const busy = state === "starting" || state === "connecting"
+            const blocked = ["not_installed", "ambiguous", "unauthorized", "unsupported", "unsafe", "unavailable"].includes(state)
+            return {text: window.kimiStatusText(row.kind), color: backend?.ready ? Theme.success : busy || blocked ? Theme.warning : Theme.inkMuted,
+                sync: busy, idle: !busy}
+        }
+        if (agent && !agent.passive && agent.installed === false && !window.agentCliDetecting(row.kind)) return {text: "未安装", color: Theme.warning, idle: true}
+        if (agent && agent.broken) return {text: row.kind === "claude" ? "需升级" : "需要修复", color: Theme.warning, detail: window.agentCliHint(agent)}
+        if (backend && backend.ready && window.hostOnline) return {text: "可用", color: Theme.success, idle: true}
+        if (backend && backend.launchable) return {text: "可启动", color: Theme.inkMuted, idle: true}
+        return {text: "等待接入", color: Theme.inkMuted, idle: true}
+    }
+    function askProvider(row) {
+        if (!detailPowered || !detailProviderGroup || host.providerKind !== detailProviderGroup || host.busy || detailChange || !row) return
+        if (row.enabled) {
+            if (ProviderFlow.isNative(detailProviderGroup)) { if (row.canSetDefault) host.setDefaultProvider(row.id) }
+            else if (row.mode === "additive") { window.removeProviderId = row.id; removeProviderDialog.open() }
+        } else if (row.mode === "additive" || window.groupSessionCount(detailProviderGroup) === 0) host.switchProvider(row.id, true)
+        else { agentProviderConfirm.profile = row; agentProviderConfirm.group = detailProviderGroup; agentProviderConfirm.open() }
+    }
     property bool providerFormDirty: false
     property bool loadingProviderDraft: false
     property string pendingPresetId: ""
     property string draggedProviderId: ""
-    readonly property bool officialProvider: ["codex", "claude"].indexOf(providerDraft.kind) >= 0 && providerDraft.official === true
+    readonly property bool officialProvider: ["codex", "claude", "kimiCode"].indexOf(providerDraft.kind) >= 0 && providerDraft.official === true
     readonly property var visibleProviders: host.providers.filter(function(p) { return ProviderFlow.matchesProvider(p, providerSearch.text) })
     function changePreset(id) { if (id === (providerDraft.presetId || "custom")) { presetExpanded.checked = false; return } if (providerFormDirty) { pendingPresetId = id; changePresetDialog.open() } else host.presetProvider(id) }
+    function isDefaultProvider(id) { return (host.providerKind === "pi" && host.piDefaultProvider === id) || host.providers.some(row => row.id === id && row.globalDefault === true) }
+    function providerSubtitle(row) {
+        const details = [row.notes, row.websiteUrl].filter(text => !!text)
+        return details.length ? details.join(" · ") : row.category === "official" || row.official ? "官方配置" : row.id
+    }
     function moveProvider(source, target) { var ids = ProviderFlow.reorderedIds(host.providers, source, target); if (ids !== null) host.reorderProviders(ids) }
     function acceptDiscoveredModels() {
         var selected = fetchedModels.filter(function(model) { return model.selected })
@@ -206,7 +719,7 @@ ApplicationWindow {
         providerKey.text = draft.fields.providerKey
         providerUrl.text = draft.fields.baseUrl; providerApiKey.text = draft.fields.apiKey
         providerModel.text = draft.fields.model || (window.providerDraft.kind === "codex" ? "gpt-5.6-sol" : "")
-        providerApi.model = window.providerDraft.kind === "claude" ? ["anthropic-messages"] : window.providerDraft.kind === "codex" ? ["openai-responses", "openai-completions", "anthropic-messages"] : ["", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai", "bedrock-converse-stream"]
+        providerApi.model = window.providerDraft.kind === "claude" ? ["anthropic-messages"] : window.providerDraft.kind === "codex" ? ["openai-responses", "openai-completions", "anthropic-messages"] : ProviderFlow.apiFormats(window.providerDraft.kind)
         if (providerApi.find(draft.fields.api) < 0) providerApi.model = providerApi.model.concat([draft.fields.api])
         providerApi.currentIndex = Math.max(0, providerApi.find(draft.fields.api))
         var claude = draft.fields.claude || {}
@@ -218,7 +731,7 @@ ApplicationWindow {
         // Keep an independent JS draft, just like rows created by addProviderModel().
         window.providerModels = window.providerDraft.kind === "codex" ? [] : JSON.parse(JSON.stringify(draft.fields.models || []))
         window.explicitProviderModels = draft.fields.models !== undefined
-        if (draft.create && window.providerDraft.kind === "pi") window.providerModels = window.providerModels.map(function(model) { return !model.id ? Object.assign(ProviderFlow.newModel("pi"), model) : model })
+        if (draft.create && ProviderFlow.ownsKey(window.providerDraft.kind)) window.providerModels = window.providerModels.map(function(model) { return !model.id ? Object.assign(ProviderFlow.newModel(window.providerDraft.kind), model) : model })
         codexReasoning.currentIndex = Math.max(0, codexReasoning.find(draft.fields.reasoningEffort || "high"))
         providerJson.text = JSON.stringify(draft.config, null, 2)
         var advanced = draft.config || {}
@@ -279,15 +792,15 @@ ApplicationWindow {
     function buildProviderDraft(basic) {
         var configText = basic ? providerJson.text : window.advancedConfigText()
         if (configText === null) return null
-        var draft = {kind: window.providerDraft.kind, id: window.providerDraft.kind === "pi" ? providerKey.text.trim() : window.providerDraft.id, name: providerName.text, config: configText, create: !!window.providerDraft.create, addToLive: providerAddToLive.checked,
+        var draft = {kind: window.providerDraft.kind, id: ProviderFlow.ownsKey(window.providerDraft.kind) ? providerKey.text.trim() : window.providerDraft.id, name: providerName.text, config: configText, create: !!window.providerDraft.create, addToLive: providerAddToLive.checked,
             metadata: {category: window.officialProvider ? "official" : providerCategory.text, notes: providerNotes.text, websiteUrl: providerWebsite.text, icon: providerIcon.text, sortIndex: Number(providerOrder.text || "0"), commonConfigEnabled: providerCommon.checked}}
         if (draft.kind === "codex") draft.metadata.authBinding = providerAccount.currentValue ? {source:"managed_account",authProvider:"codex_oauth",accountId:providerAccount.currentValue === "$default" ? "" : providerAccount.currentValue} : null
         if (basic) {
             draft.fields = {providerKey: providerKey.text.trim(), baseUrl: providerUrl.text.trim(), apiKey: providerApiKey.text, model: providerModel.text.trim(), api: providerApi.currentText}
             if (draft.kind === "claude") draft.fields.claude = {apiKeyField: claudeCredential.currentText, haiku: claudeHaiku.text.trim(), sonnet: claudeSonnet.text.trim(), opus: claudeOpus.text.trim()}
             if (draft.kind === "codex") draft.fields.reasoningEffort = codexReasoning.currentText
-            if (draft.kind === "pi" || (draft.kind === "dsh" && window.explicitProviderModels)) draft.fields.models = window.providerModels
-            if (draft.kind === "pi" || draft.kind === "codex") {
+            if (ProviderFlow.ownsKey(draft.kind) || (draft.kind === "dsh" && window.explicitProviderModels)) draft.fields.models = window.providerModels
+            if (ProviderFlow.ownsKey(draft.kind) || draft.kind === "codex") {
                 try {
                     draft.fields.headers = JSON.parse(piHeaders.text || "{}")
                     if (draft.kind === "pi") draft.fields.compat = JSON.parse(piCompat.text || "{}")
@@ -313,9 +826,9 @@ ApplicationWindow {
         window.providerFormError = ""
         return draft
     }
-    onVisibleChanged: if (visible) host.refreshRegistrationPolicy()
-    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load() }
-    function openProviders(kind) { page = 2; providersOpen = true; providerSearch.text = ""; host.loadProviders(kind) }
+    onVisibleChanged: if (visible) { host.refreshRegistrationPolicy(); host.checkUpdatesIfStale() }
+    onActiveChanged: if (active) host.checkUpdatesIfStale()
+    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 5) host.loadExtensions() }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -333,7 +846,7 @@ ApplicationWindow {
         if (!host.activated && host.bridgeReady) return "未激活"
         return ({connected: "已连接", connecting: "连接中", reconnecting: "重连中", closed: "已断开", stopped: "已暂停", error: "需要处理"})[host.state] || "正在准备"
     }
-    function agentUpdatesAvailable() { return (host.claudeInstalled && host.claudeUpdateAvailable) || host.agents.some(function(agent) { return agent.installed && agent.updateAvailable }) }
+    function agentUpdatesAvailable() { return (window.agentEnabled("claude") && host.claudeInstalled && host.claudeUpdateAvailable) || host.agents.some(function(agent) { return window.agentEnabled(agent.kind) && agent.installed && agent.updateAvailable }) }
     function androidUpdatesAvailable() { return host.devices.some(function(device) { return device.androidUpdateAvailable }) }
     function pageHasUpdate(index) {
         if (index === 1) return window.androidUpdatesAvailable()
@@ -344,8 +857,8 @@ ApplicationWindow {
     function availableUpdatesText() {
         var updates = []
         if (host.hostUpdateAvailable) updates.push("Orbis Host " + host.hostUpdateVersion)
-        if (host.claudeInstalled && host.claudeUpdateAvailable) updates.push("Claude Code " + host.claudeLatestVersion)
-        host.agents.filter(function(agent) { return agent.installed && agent.updateAvailable }).forEach(function(agent) {
+        if (window.agentEnabled("claude") && host.claudeInstalled && host.claudeUpdateAvailable) updates.push("Claude Code " + host.claudeLatestVersion)
+        host.agents.filter(function(agent) { return window.agentEnabled(agent.kind) && agent.installed && agent.updateAvailable }).forEach(function(agent) {
             updates.push(window.agentName(agent.kind) + " " + (agent.recommendedVersion || agent.latestVersion))
         })
         host.devices.filter(function(device) { return device.androidUpdateAvailable }).forEach(function(device) {
@@ -377,15 +890,16 @@ ApplicationWindow {
         var mb = value / 1048576
         return mb >= 100 ? Math.round(mb) + " MB" : mb.toFixed(1) + " MB"
     }
-    /** 下载已用秒数：npm 不给在途字节，单个大包期间百分比不动，靠它证明“还在下”。 */
-    property int downloadSeconds: 0
-    Timer { interval: 1000; repeat: true; running: host.downloadReceived >= 0 || window.codexTerminalPreparing; onTriggered: window.downloadSeconds = host.downloadReceived >= 0 || window.codexTerminalPreparing ? window.downloadSeconds + 1 : 0 }
-    Connections { target: host; function onChanged() { if (host.downloadReceived < 0 && !window.codexTerminalPreparing) window.downloadSeconds = 0 } }
     /** 下载进度条：知道总大小就给百分比，不知道就只报已下字节 + 一段来回走的色块。 */
     component DownloadBar: ColumnLayout {
+        id: downloadBar
         property string label: ""
         property real received: 0
         property real total: 0
+        property int elapsedSeconds: 0
+        onVisibleChanged: if (!visible) elapsedSeconds = 0
+        onLabelChanged: elapsedSeconds = 0
+        Timer { interval: 1000; repeat: true; running: downloadBar.visible; onTriggered: downloadBar.elapsedSeconds++ }
         readonly property real ratio: total > 0 ? Math.max(0, Math.min(1, received / total)) : 0
         spacing: 6
         RowLayout {
@@ -394,10 +908,10 @@ ApplicationWindow {
             Label {
                 text: total > 0
                     ? window.formatBytes(received) + " / " + window.formatBytes(total) + "（" + Math.floor(ratio * 100) + "%）"
-                    : "已下载 " + window.formatBytes(received)
+                    : received > 0 ? "已下载 " + window.formatBytes(received) : ""
                 color: Theme.inkMuted; font.pixelSize: Theme.caption
             }
-            Label { text: "已用 " + window.downloadSeconds + " 秒"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
+            Label { text: "已用 " + elapsedSeconds + " 秒"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
         }
         Rectangle {
             id: track
@@ -425,6 +939,81 @@ ApplicationWindow {
         Accessible.ignored: true
         Surface { anchors.fill: parent; anchors.margins: -10; margin: 10; cornerRadius: 26; shadowScale: 0.6 }
         SymbolIcon { anchors.centerIn: parent; width: Theme.iconMd; height: Theme.iconMd; name: parent.symbol; color: parent.lit ? Theme.accent : Theme.inkFaint; Behavior on color { enabled: window.motionEnabled; ColorAnimation { duration: Theme.durState } } }
+    }
+    component VariantBadge: Item {
+        id: badge
+        property string kind: ""
+        property bool active: true
+        property int iconSize: 9
+        readonly property string variant: window.variantSymbol(kind)
+        readonly property color strokeColor: active ? Theme.agent(kind) : Theme.inkFaint
+        readonly property string svgBody: {
+            switch (variant) {
+            case "terminal": return '<path d="M5 7l5 5-5 5M12 18h7"/>'
+            case "computer": return '<rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/>'
+            case "web": return '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>'
+            default: return ""
+            }
+        }
+        visible: svgBody.length > 0
+        implicitWidth: 15
+        implicitHeight: 15
+        opacity: active ? 1 : 0.45
+        Accessible.ignored: true
+        Surface {
+            anchors.fill: parent; anchors.margins: -4; margin: 4
+            cornerRadius: badge.width / 2
+            surface: Theme.surfaceLift
+            outerShadowEnabled: badge.active
+            shadowScale: 0.35
+        }
+        Image {
+            anchors.centerIn: parent
+            width: badge.iconSize; height: badge.iconSize
+            sourceSize.width: width * Screen.devicePixelRatio
+            sourceSize.height: height * Screen.devicePixelRatio
+            fillMode: Image.PreserveAspectFit
+            smooth: true
+            source: badge.svgBody.length > 0
+                ? "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="' + badge.strokeColor + '" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">' + badge.svgBody + '</svg>')
+                : ""
+        }
+    }
+    component AgentDisc: Item {
+        id: disc
+        property string kind: ""
+        property bool large: false
+        property bool powered: true
+        property bool showVariant: false
+        readonly property string variant: window.variantSymbol(kind)
+        implicitWidth: large ? 52 : 36
+        implicitHeight: large ? 52 : 36
+        Accessible.ignored: true
+        Surface {
+            anchors.fill: parent; anchors.margins: -8; margin: 8
+            cornerRadius: disc.width / 2; inset: true; shadowScale: disc.large ? 0.5 : 0.35
+        }
+        AgentMark {
+            id: discMark
+            anchors.centerIn: parent
+            width: disc.large ? 26 : 20; height: width
+            kind: disc.kind; visible: hasMark
+            opacity: disc.powered ? 1 : 0.38
+        }
+        SymbolIcon {
+            anchors.centerIn: parent
+            width: disc.large ? 24 : 18; height: width
+            visible: !discMark.hasMark
+            name: "chat_bubble"; color: Theme.inkMuted
+            opacity: disc.powered ? 1 : 0.38
+        }
+        VariantBadge {
+            visible: disc.showVariant && svgBody.length > 0
+            x: parent.width - 12; y: parent.height - 12
+            width: 15; height: 15
+            kind: disc.kind
+            active: disc.powered
+        }
     }
     component ConnectionLine: Item {
         id: link
@@ -488,6 +1077,7 @@ ApplicationWindow {
     component DialogSurface: Surface {
         anchors.fill: parent; anchors.margins: -16; margin: 16
         cornerRadius: Theme.radiusXl; shadowScale: 1
+        surface: Theme.surfaceBase
     }
     component SoftDialog: Dialog {
         id: dialog
@@ -495,7 +1085,7 @@ ApplicationWindow {
         padding: 16
         palette.window: Theme.surfaceBase
         palette.windowText: Theme.ink
-        background: DialogSurface {}
+        background: DialogSurface { floatsOverModal: dialog.modal }
         header: Label {
             text: dialog.title; visible: text.length > 0
             padding: 16; bottomPadding: 16
@@ -534,28 +1124,46 @@ ApplicationWindow {
     component SoftSwitch: Switch {
         id: softSwitch
         property bool marksProviderDirty: true
+        property string agentKind: ""
         readonly property string stateLabel: checked ? "开" : "关"
         Accessible.name: (text || "开关") + "，当前状态：" + stateLabel
         onToggled: if (marksProviderDirty && providerDialog.visible && !window.loadingProviderDraft) window.providerFormDirty = true
         spacing: 12
         implicitHeight: Theme.touchTarget
+        // Design .mini: 44x24 inset pill, 18 knob 3 px in, accent knob when on; the switch trails its label.
+        Layout.fillWidth: true
         indicator: Item {
-            implicitWidth: 64; implicitHeight: 32
-            x: softSwitch.leftPadding; y: (softSwitch.height - height) / 2
-            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusSm; inset: true; shadowScale: 0.4; disabled: !softSwitch.enabled; focused: softSwitch.activeFocus }
+            implicitWidth: 44; implicitHeight: 24
+            x: softSwitch.width - width - softSwitch.rightPadding; y: (softSwitch.height - height) / 2
+            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: 12; inset: true; shadowScale: 0.4; disabled: !softSwitch.enabled; focused: softSwitch.activeFocus }
             Rectangle {
-                width: 24; height: 24; radius: Theme.radiusXs
-                x: softSwitch.checked ? parent.width - width - 4 : 4; y: 4
-                color: softSwitch.enabled ? Theme.surfaceLift : Theme.surfaceBase
+                width: 18; height: 18; radius: 9
+                x: softSwitch.checked ? 23 : 3; y: 3
+                color: softSwitch.checked && softSwitch.enabled ? Theme.accent : softSwitch.enabled ? Theme.surfaceLift : Theme.surfaceBase
                 border.width: softSwitch.enabled ? 0 : 1; border.color: Theme.hairline
-                Behavior on x { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
-                SymbolIcon { anchors.centerIn: parent; width: 16; height: 16; name: softSwitch.checked ? "check" : "close"; color: softSwitch.enabled ? (softSwitch.checked ? Theme.accent : Theme.inkMuted) : Theme.inkFaint }
+                Behavior on x { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durState; easing.type: Easing.OutCubic } }
+                Behavior on color { enabled: window.motionEnabled; ColorAnimation { duration: Theme.durState } }
             }
         }
-        contentItem: Label { text: softSwitch.text; leftPadding: softSwitch.indicator.width + softSwitch.spacing; verticalAlignment: Text.AlignVCenter; color: softSwitch.enabled ? Theme.ink : Theme.inkFaint; font.pixelSize: Theme.body; wrapMode: Text.WordWrap }
+        contentItem: Label {
+            text: softSwitch.text
+            leftPadding: agentMark.hasMark ? agentMark.width + 8 : 0
+            rightPadding: softSwitch.indicator.width + softSwitch.spacing
+            verticalAlignment: Text.AlignVCenter
+            color: softSwitch.enabled ? Theme.ink : Theme.inkFaint
+            font.pixelSize: Theme.body
+            wrapMode: Text.WordWrap
+            AgentMark {
+                id: agentMark
+                anchors.verticalCenter: parent.verticalCenter
+                x: 0
+                kind: softSwitch.agentKind; visible: hasMark
+            }
+        }
     }
     component SoftComboBox: ComboBox {
         id: softCombo
+        property bool inModal: false
         onActivated: if (providerDialog.visible && !window.loadingProviderDraft) window.providerFormDirty = true
         implicitHeight: Theme.fieldHeight
         implicitWidth: 180
@@ -609,9 +1217,11 @@ ApplicationWindow {
             background: Surface {
                 anchors.fill: parent; anchors.margins: -12; margin: 12
                 cornerRadius: Theme.radiusLg; surface: Theme.surfaceBase; shadowScale: 1
+                floatsOverModal: softCombo.inModal
             }
         }
     }
+    component ProviderComboBox: SoftComboBox { inModal: true }
     component SoftCheckBox: CheckBox {
         id: softCheck
         property bool marksProviderDirty: true
@@ -653,21 +1263,159 @@ ApplicationWindow {
     component SoftToolButton: ToolButton {
         id: softTool
         property string symbol: "more_horiz"
-        Accessible.name: text || ({close:"关闭",arrow_upward:"上移",arrow_downward:"下移",more_horiz:"更多"})[symbol] || "操作"
+        Accessible.name: text || ({close:"关闭",arrow_upward:"上移",arrow_downward:"下移",more_horiz:"更多",info:"说明"})[symbol] || "操作"
         implicitWidth: Theme.touchTarget
         implicitHeight: Theme.touchTarget
         hoverEnabled: true
         contentItem: SymbolIcon {
             name: softTool.symbol
-            color: !softTool.enabled ? Theme.inkFaint : Theme.inkMuted
+            color: !softTool.enabled ? Theme.inkFaint : softTool.checked ? Theme.accent : Theme.inkMuted
             scale: softTool.down ? 0.94 : 1
             opacity: softTool.down ? 0.82 : 1
             Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: softTool.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
         }
         background: Surface {
             x: 4 - 8; y: 4 - 8; width: 40 + 16; height: 40 + 16; margin: 8
-            cornerRadius: 20; inset: softTool.down
+            cornerRadius: 20; inset: softTool.down || softTool.checked
             focused: softTool.activeFocus; disabled: !softTool.enabled; hovered: softTool.hovered
+        }
+    }
+    // Quiet in-list controls: one flat target that only gains a fill under the pointer.
+    component RowToolButton: ToolButton {
+        id: rowTool
+        property string symbol: "more_horiz"
+        property string label: ""
+        implicitWidth: 36; implicitHeight: 36
+        hoverEnabled: true
+        Accessible.name: label
+        ToolTip.visible: hovered && label.length > 0; ToolTip.text: label; ToolTip.delay: 500
+        contentItem: Item {
+            SymbolIcon {
+                anchors.centerIn: parent; width: Theme.iconSm; height: Theme.iconSm
+                name: rowTool.symbol; color: !rowTool.enabled ? Theme.inkFaint : rowTool.hovered ? Theme.ink : Theme.inkMuted
+                scale: rowTool.down ? 0.94 : 1
+                Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: rowTool.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+            }
+        }
+        background: Rectangle { radius: Theme.radiusXs; color: rowTool.hovered && rowTool.enabled ? Theme.surfaceTop : "transparent"; border.width: rowTool.visualFocus ? 1 : 0; border.color: Theme.accent }
+    }
+    component RowTextButton: AbstractButton {
+        id: rowText
+        property string symbol: ""
+        implicitHeight: 40; implicitWidth: rowTextContent.implicitWidth + 20
+        hoverEnabled: true
+        Accessible.name: text
+        contentItem: Item {
+            RowLayout {
+                id: rowTextContent
+                anchors.left: parent.left; anchors.leftMargin: 10; anchors.verticalCenter: parent.verticalCenter; spacing: 8
+                SymbolIcon { visible: rowText.symbol.length > 0; name: rowText.symbol; Layout.preferredWidth: Theme.iconXs; Layout.preferredHeight: Theme.iconXs; color: rowTextLabel.color }
+                Label { id: rowTextLabel; text: rowText.text; color: !rowText.enabled ? Theme.inkFaint : rowText.hovered ? Theme.ink : Theme.inkMuted; font.pixelSize: Theme.caption; font.weight: Font.DemiBold; Accessible.ignored: true }
+            }
+        }
+        background: Rectangle { radius: Theme.radiusSm; color: rowText.hovered && rowText.enabled ? Theme.surfaceLift : "transparent"; border.width: rowText.visualFocus ? 1 : 0; border.color: Theme.accent }
+    }
+    component SoftMenuItem: MenuItem {
+        id: softMenuItem
+        property bool danger: false
+        implicitHeight: visible ? 40 : 0
+        leftPadding: 14; rightPadding: 14
+        contentItem: Label { text: softMenuItem.text; verticalAlignment: Text.AlignVCenter; font.pixelSize: Theme.label; color: !softMenuItem.enabled ? Theme.inkFaint : softMenuItem.danger ? Theme.danger : Theme.ink }
+        background: Rectangle { radius: Theme.radiusXs; color: softMenuItem.highlighted && softMenuItem.enabled ? Theme.surfaceTop : "transparent" }
+    }
+    component QuotaMeter: RowLayout {
+        id: meter
+        property string label: ""
+        property var remaining
+        visible: remaining !== undefined && remaining !== null
+        spacing: 6
+        Label { text: meter.label; color: Theme.inkMuted; font.pixelSize: Theme.caption }
+        Rectangle {
+            Layout.fillWidth: true; Layout.minimumWidth: 28; Layout.preferredWidth: 60; Layout.preferredHeight: 5; radius: 2.5; color: Theme.hairline
+            Rectangle {
+                width: parent.width * Math.max(0, Math.min(1, Number(meter.remaining || 0) / 100)); height: parent.height; radius: 2.5
+                color: Number(meter.remaining) <= 20 ? Theme.warning : Theme.agent(window.detailKind)
+            }
+        }
+        Label { text: (meter.remaining || 0) + "%"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
+    }
+    component InfoHintButton: SoftToolButton {
+        property bool expanded: false
+        symbol: "info"
+        checked: expanded
+        onClicked: expanded = !expanded
+        ToolTip.visible: hovered && !expanded
+        ToolTip.text: Accessible.name
+    }
+    // HOST-GATEWAY-MODE-01: one draft choice; only the card's Apply action saves it.
+    component ConnectionModePicker: Control {
+        id: picker
+        property var options: []
+        property int currentIndex: 0
+        signal picked(int index)
+        padding: 4
+        Accessible.role: Accessible.Grouping
+        Accessible.name: "连接方式"
+        ButtonGroup { id: modeGroup }
+        background: Surface {
+            anchors.fill: parent; anchors.margins: -8; margin: 8
+            cornerRadius: Theme.radiusMd; inset: true; disabled: !picker.enabled
+        }
+        contentItem: RowLayout {
+            spacing: 4
+            Repeater {
+                model: picker.options
+                delegate: RadioButton {
+                    id: option
+                    required property int index
+                    required property string modelData
+                    objectName: picker.objectName + "-" + index
+                    Layout.fillWidth: true; Layout.preferredWidth: 1
+                    implicitHeight: Theme.touchTarget
+                    text: modelData
+                    checked: picker.currentIndex === index
+                    ButtonGroup.group: modeGroup
+                    Accessible.role: Accessible.RadioButton
+                    Accessible.name: option.text
+                    hoverEnabled: true
+                    onClicked: if (picker.currentIndex !== index) picker.picked(index)
+                    indicator: null
+                    contentItem: Item {
+                        implicitWidth: optionLabel.implicitWidth + 24
+                        implicitHeight: optionLabel.implicitHeight
+                        Row {
+                            anchors.centerIn: parent; spacing: 8
+                            Accessible.ignored: true
+                            Rectangle {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 16; height: width; radius: width / 2
+                                color: "transparent"
+                                border.color: !option.enabled ? Theme.inkFaint : option.checked ? Theme.accent : Theme.inkMuted
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 8; height: width; radius: width / 2
+                                    visible: option.checked
+                                    color: parent.border.color
+                                }
+                            }
+                            Text {
+                                id: optionLabel
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: option.text; font: option.font
+                                color: !option.enabled ? Theme.inkFaint : option.checked ? Theme.accent : Theme.ink
+                            }
+                        }
+                    }
+                    background: Rectangle {
+                        radius: Theme.radiusSm
+                        color: option.checked || option.down ? Theme.accentSoft
+                            : option.enabled && option.hovered ? Theme.surfaceLift : "transparent"
+                        border.width: option.visualFocus ? 1 : 0
+                        border.color: Theme.accent
+                        Behavior on color { enabled: window.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                    }
+                }
+            }
         }
     }
     Image {
@@ -693,26 +1441,28 @@ ApplicationWindow {
                     Image { source: "qrc:/src/assets/orbis.png"; Layout.preferredWidth: 40; Layout.preferredHeight: 40; smooth: true }
                     EngravedWordmark { text: "Orbis" }
                 }
-                Label { text: "Easy Agents Everywhere"; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.leftMargin: 4; Layout.bottomMargin: 36 }
+                Label { text: "Nothing But the Remote"; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.leftMargin: 4; Layout.bottomMargin: 36 }
                 Repeater {
-                    model: window.pageNames
+                    model: window.sidebarPageOrder
                     delegate: Button {
                         id: pageButton
-                        objectName: "page-button-" + index
-                        property real selectionProgress: window.page === index || down ? 1 : 0
+                        readonly property int pageIndex: Number(modelData)
+                        readonly property string pageTitle: window.pageNames[pageIndex]
+                        objectName: "page-button-" + pageIndex
+                        property real selectionProgress: window.page === pageIndex || down ? 1 : 0
                         Behavior on selectionProgress { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
                         Accessible.role: Accessible.PageTab
-                        Accessible.name: modelData
-                        Accessible.selected: window.page === index
-                        required property string modelData
+                        Accessible.name: pageTitle
+                        Accessible.selected: window.page === pageIndex
+                        required property var modelData
                         required property int index
                         Layout.fillWidth: true; implicitHeight: 48
-                        onClicked: window.selectPage(index)
+                        onClicked: window.selectPage(pageIndex)
                         contentItem: RowLayout {
                             spacing: 15
-                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu"][index]; color: window.page === index ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
-                            Label { text: modelData; color: window.page === index ? Theme.accent : Theme.inkMuted; font.weight: window.page === index ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
-                            Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(index) }
+                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build"][pageButton.pageIndex]; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                            Label { text: pageButton.pageTitle; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; font.weight: window.page === pageButton.pageIndex ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
+                            Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(pageButton.pageIndex) }
                         }
                         background: Item {
                             Surface { anchors.fill: parent; anchors.margins: -12; margin: 12; cornerRadius: Theme.radiusMd; inset: false; opacity: (pageButton.hovered || pageButton.activeFocus ? 1 : 0) * (1 - pageButton.selectionProgress); focused: pageButton.activeFocus }
@@ -722,10 +1472,13 @@ ApplicationWindow {
                 }
                 Item { Layout.fillHeight: true }
                 Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
-                RowLayout {
-                    Layout.topMargin: 14; spacing: 9
-                    StatusDot { color: window.hostOnline ? Theme.success : window.hostLinking ? Theme.warning : Theme.inkFaint; idle: host.state === "stopped" && !host.resumePending; syncing: window.hostLinking }
-                    Label { text: stateText(); color: Theme.inkMuted; font.pixelSize: Theme.caption }
+                StatusLabel {
+                    objectName: "hostConnectionStatus"
+                    Layout.topMargin: 14; Layout.fillWidth: true
+                    text: window.stateText(); font.pixelSize: Theme.caption
+                    dotColor: window.hostOnline ? Theme.success : window.hostLinking ? Theme.warning : Theme.inkFaint
+                    idle: host.state === "stopped" && !host.resumePending
+                    syncing: window.hostLinking
                 }
                 Label { text: Qt.platform.os === "osx" ? "macOS v" + host.version : "Windows v" + host.version; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.bottomMargin: 10 }
             }
@@ -736,13 +1489,98 @@ ApplicationWindow {
                 Layout.fillWidth: true; Layout.preferredHeight: 82; color: Theme.surfaceBase
                 Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 1; color: Theme.hairline }
                 RowLayout {
-                    anchors.fill: parent; anchors.leftMargin: 40; anchors.rightMargin: 40
+                    anchors.fill: parent; anchors.leftMargin: 40; anchors.rightMargin: 40; spacing: 12
                     ColumnLayout {
                         spacing: 7
                         Label { text: window.pageNames[window.page]; font.pixelSize: Theme.display; font.weight: Font.DemiBold; color: Theme.ink }
-                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。"][window.page] }
+                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。"][window.page] }
                     }
                     Item { Layout.fillWidth: true }
+                    // HOST-STAR-01: prominent one-click GitHub Star button in the persistent header bar.
+                    Button {
+                        id: githubStarButton
+                        objectName: "githubStarButton"
+                        readonly property bool starring: host.githubStarState === "starring"
+                        readonly property bool starred: host.githubStarState === "starred"
+                        readonly property bool directGh: host.githubStarState === "notStarred"
+                        implicitHeight: 40
+                        implicitWidth: Math.max(116, starBtnRow.implicitWidth + 28)
+                        enabled: !starring
+                        hoverEnabled: true
+                        font.pixelSize: Theme.label
+                        font.weight: Font.DemiBold
+                        Accessible.role: Accessible.Button
+                        Accessible.name: starred ? "已在 GitHub 为 Orbis 点 Star" : "在 GitHub 上为 Orbis 点 Star"
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 300
+                        ToolTip.text: starred ? "感谢支持！点击打开 GitHub 仓库"
+                            : directGh ? "一键通过 GitHub CLI 为 Orbis 点 Star"
+                            : "在 GitHub 上为 Orbis 点 Star"
+                        onClicked: host.starOnGitHub()
+                        HoverHandler { cursorShape: githubStarButton.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                        contentItem: Item {
+                            implicitWidth: starBtnRow.implicitWidth
+                            implicitHeight: Math.max(20, starBtnCaption.implicitHeight)
+                            scale: githubStarButton.down ? 0.94 : 1
+                            opacity: githubStarButton.down ? 0.82 : 1
+                            Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: githubStarButton.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+                            Row {
+                                id: starBtnRow
+                                anchors.centerIn: parent
+                                spacing: 7
+                                Item {
+                                    width: 16; height: 16
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    SymbolIcon {
+                                        anchors.fill: parent
+                                        visible: !githubStarButton.starring
+                                        name: "star.fill"
+                                        color: Theme.warning
+                                    }
+                                    Canvas {
+                                        id: starSpinner
+                                        anchors.centerIn: parent; width: 16; height: 16
+                                        visible: githubStarButton.starring
+                                        property color color: Theme.warning
+                                        onColorChanged: requestPaint()
+                                        onPaint: {
+                                            var ctx = getContext("2d")
+                                            ctx.clearRect(0, 0, width, height)
+                                            ctx.strokeStyle = color
+                                            ctx.lineWidth = 2; ctx.lineCap = "round"
+                                            ctx.beginPath()
+                                            ctx.arc(width / 2, height / 2, width / 2 - 2, -Math.PI / 2, Math.PI)
+                                            ctx.stroke()
+                                        }
+                                        RotationAnimator on rotation {
+                                            from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite
+                                            running: starSpinner.visible && window.motionEnabled
+                                        }
+                                        Accessible.ignored: true
+                                    }
+                                }
+                                MotionText {
+                                    id: starBtnCaption
+                                    objectName: "githubStarCaption"
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: githubStarButton.starring ? "正在 Star…"
+                                        : githubStarButton.starred ? "已 Star"
+                                        : "Star on GitHub"
+                                    font: githubStarButton.font
+                                    color: githubStarButton.starred ? Theme.success : Theme.ink
+                                    Accessible.ignored: true
+                                }
+                            }
+                        }
+                        background: Surface {
+                            anchors.fill: parent; anchors.margins: -10; margin: 10
+                            cornerRadius: 20
+                            inset: githubStarButton.down || githubStarButton.starred
+                            focused: githubStarButton.activeFocus
+                            hovered: githubStarButton.hovered
+                            shadowScale: githubStarButton.starred ? 0.35 : 0.7
+                        }
+                    }
                     Rectangle {
                         implicitWidth: statusLabel.implicitWidth + 32; implicitHeight: 32; radius: 16
                         color: host.state === "connected" ? Theme.surfaceBase : Theme.surfaceBase
@@ -751,7 +1589,7 @@ ApplicationWindow {
                 }
             }
             Rectangle {
-                visible: host.message.length > 0
+                visible: host.message.length > 0 && !(window.page === 0 && window.connectionError && host.activated)
                 Layout.fillWidth: true; Layout.leftMargin: 40; Layout.rightMargin: 40; Layout.bottomMargin: 16
                 implicitHeight: messageLabel.implicitHeight + 24; radius: Theme.radiusMd; color: Theme.surfaceBase
                 RowLayout {
@@ -760,19 +1598,35 @@ ApplicationWindow {
                     SoftToolButton { symbol: "close"; onClicked: host.clearMessage(); implicitWidth: Theme.touchTarget; implicitHeight: Theme.touchTarget; Accessible.name: "关闭提示" }
                 }
             }
-            Rectangle {
-                visible: !window.updateNoticeDismissed && (host.hostUpdateAvailable || window.agentUpdatesAvailable() || window.androidUpdatesAvailable())
+            Item {
+                visible: window.page === 0 && !window.updateNoticeDismissed && (host.hostUpdateAvailable || window.agentUpdatesAvailable() || window.androidUpdatesAvailable())
                 Layout.fillWidth: true; Layout.leftMargin: 40; Layout.rightMargin: 40; Layout.bottomMargin: 14
-                implicitHeight: updateNoticeRow.implicitHeight + 22; radius: Theme.radiusMd; color: Theme.surfaceBase
+                implicitHeight: Math.max(56, updateNoticeRow.implicitHeight + 16)
+                Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35 }
                 RowLayout {
                     id: updateNoticeRow
-                    anchors.fill: parent; anchors.leftMargin: 14; anchors.rightMargin: 10; anchors.topMargin: 8; anchors.bottomMargin: 8; spacing: 12
+                    anchors.fill: parent; anchors.leftMargin: 20; anchors.rightMargin: 6; anchors.topMargin: 8; anchors.bottomMargin: 8; spacing: 12
+                    SymbolIcon { name: "info"; color: Theme.warning; Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
                     Label { text: "发现可用更新：" + window.availableUpdatesText(); Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.warning; font.pixelSize: Theme.label }
                     ActionButton { text: "更新 Host"; visible: host.hostUpdateAvailable; enabled: !host.busy; onClicked: host.updateHost() }
-                    ActionButton { text: "查看 Agent"; visible: window.agentUpdatesAvailable(); onClicked: window.selectPage(2) }
-                    ActionButton { text: "查看设备"; visible: window.androidUpdatesAvailable(); onClicked: window.selectPage(1) }
+                    ActionButton { text: "查看"; visible: !host.hostUpdateAvailable && (window.agentUpdatesAvailable() || window.androidUpdatesAvailable()); onClicked: { if (window.agentUpdatesAvailable()) window.goAgent(host.claudeUpdateAvailable && window.agentEnabled("claude") ? "claude" : host.agents.find(agent => agent.updateAvailable && window.agentEnabled(agent.kind))?.kind || ""); else window.selectPage(1) } }
                     SoftToolButton { symbol: "close"; onClicked: window.updateNoticeDismissed = true; implicitWidth: Theme.touchTarget; implicitHeight: Theme.touchTarget; Accessible.name: "关闭更新提示" }
                 }
+            }
+            // HOST-DOWNLOAD-01: active downloads stay visible when navigating away from their entry point.
+            DownloadBar {
+                objectName: "agentDownloadProgress"
+                visible: host.downloadReceived >= 0
+                label: host.downloadLabel + " 下载"
+                received: host.downloadReceived; total: host.downloadTotal
+                Layout.fillWidth: true; Layout.leftMargin: 40; Layout.rightMargin: 40; Layout.bottomMargin: 14
+            }
+            DownloadBar {
+                objectName: "hostUpdateDownloadProgress"
+                visible: host.hostUpdateReceived >= 0
+                label: "Host 更新"
+                received: host.hostUpdateReceived; total: host.hostUpdateTotal
+                Layout.fillWidth: true; Layout.leftMargin: 40; Layout.rightMargin: 40; Layout.bottomMargin: 14
             }
             ScrollView {
                 id: scroll; objectName: "pageScroll"
@@ -793,7 +1647,69 @@ ApplicationWindow {
                     ColumnLayout {
                         visible: window.page === 0
                         Layout.fillWidth: true; spacing: 20
-                        // HOST-GUIDE-01: activation is the first step, so it leads until it is done.
+                        // HOST-GUIDE-01: once set up, a temporary disconnect does not reopen the guide.
+                        Card {
+                            objectName: "overviewGuide"
+                            visible: !window.setupComplete && window.setupStep >= 0
+                            Layout.fillWidth: true
+                            padding: 16
+                            contentWidth: availableWidth
+                            contentHeight: guideStepsRow.implicitHeight
+                            RowLayout {
+                                id: guideStepsRow
+                                width: parent.width; spacing: 0
+                                Repeater {
+                                    model: ["激活", "连接", "添加手机", "启用 Agent", "安装 Agent"]
+                                    delegate: Item {
+                                        id: stepItem
+                                        required property int index
+                                        required property string modelData
+                                        readonly property bool done: index < window.setupStep
+                                        readonly property bool current: index === window.setupStep
+                                        Layout.fillWidth: true; implicitHeight: 46
+                                        Rectangle {
+                                            visible: stepItem.index > 0
+                                            x: -parent.width / 2 + 12; y: 8
+                                            width: Math.max(0, parent.width - 24); height: 2
+                                            color: stepItem.done ? Qt.alpha(Theme.success, 0.45) : Theme.hairline
+                                        }
+                                        ColumnLayout {
+                                            anchors.fill: parent; spacing: 8
+                                            Item {
+                                                Layout.alignment: Qt.AlignHCenter
+                                                Layout.preferredWidth: 18; Layout.preferredHeight: 18
+                                                Surface {
+                                                    anchors.fill: parent; anchors.margins: -6; margin: 6
+                                                    cornerRadius: 9; inset: true; shadowScale: 0.35
+                                                }
+                                                Rectangle {
+                                                    visible: stepItem.current
+                                                    anchors.fill: parent; anchors.margins: -2
+                                                    radius: 11; color: "transparent"
+                                                    border.width: 2; border.color: Theme.accent
+                                                }
+                                                Rectangle {
+                                                    visible: stepItem.done
+                                                    anchors.centerIn: parent
+                                                    width: 8; height: 8; radius: 4
+                                                    color: Theme.success
+                                                }
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true
+                                                horizontalAlignment: Text.AlignHCenter
+                                                text: stepItem.modelData
+                                                color: stepItem.current ? Theme.accent : stepItem.done ? Theme.inkMuted : Theme.inkFaint
+                                                font.pixelSize: Theme.caption
+                                                font.weight: stepItem.current ? Font.DemiBold : Font.Normal
+                                                elide: Text.ElideRight
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Activation leads until it is done.
                         RowLayout {
                             visible: !host.activated && !host.credentialsLoading
                             Layout.fillWidth: true; spacing: 20
@@ -846,7 +1762,11 @@ ApplicationWindow {
                                             Label { text: window.activityText; color: Theme.inkMuted; font.pixelSize: Theme.caption; elide: Text.ElideRight; Layout.fillWidth: true }
                                         }
                                     }
-                                    ConnectionLine { Layout.fillWidth: true; Layout.minimumWidth: 60 }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; Layout.minimumWidth: 60; spacing: 2
+                                        ConnectionLine { Layout.fillWidth: true }
+                                        Hint { visible: window.publicPath.length > 0; text: window.publicPath; Layout.alignment: Qt.AlignHCenter }
+                                    }
                                     ColumnLayout {
                                         spacing: 4; Layout.preferredWidth: 110
                                         RowLayout {
@@ -859,14 +1779,56 @@ ApplicationWindow {
                                     NodeDisc { symbol: "smartphone"; lit: window.hostOnline && window.onlineDevices > 0 }
                                 }
                                 RowLayout {
+                                    visible: window.connectionError && host.activated; Layout.fillWidth: true
+                                    Hint { text: host.message || "无法连接 Host"; color: Theme.danger; Layout.fillWidth: true }
+                                    ActionButton { text: "诊断"; onClicked: window.selectPage(4) }
+                                    ActionButton { objectName: "overviewRetry"; text: "重试"; primary: true; enabled: host.connectionBlockReason.length === 0; onClicked: host.startHost() }
+                                }
+                                Flow {
+                                    objectName: "overviewDevices"
+                                    visible: host.devices.length > 0; Layout.fillWidth: true; spacing: 8
+                                    Repeater {
+                                        model: deviceRows.keys
+                                        delegate: AbstractButton {
+                                            id: deviceChip
+                                            required property string modelData
+                                            readonly property var device: deviceRows.row(modelData) || ({deviceId: modelData})
+                                            objectName: "overviewDevice-" + modelData
+                                            readonly property string path: window.hostOnline ? (device.path || "offline") : "offline"
+                                            readonly property string pathLabel: path === "lan" ? "局域网" : path === "relay" ? "中继" : device.lastSeen ? "离线 · " + new Date(device.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "离线"
+                                            implicitHeight: 32
+                                            implicitWidth: chipRow.implicitWidth + 24
+                                            hoverEnabled: true
+                                            Accessible.name: (device.label || "手机") + "，" + pathLabel
+                                            onClicked: window.selectPage(1)
+                                            background: Rectangle {
+                                                radius: 16
+                                                color: Theme.surfaceLift
+                                                border.width: deviceChip.activeFocus ? 1.5 : 0
+                                                border.color: Theme.accent
+                                            }
+                                            contentItem: RowLayout {
+                                                id: chipRow
+                                                anchors.centerIn: parent; spacing: 8
+                                                StatusLabel {
+                                                    objectName: "overviewDeviceStatus"
+                                                    text: deviceChip.device.label || "手机"; color: Theme.ink; font.pixelSize: Theme.caption
+                                                    dotDiameter: 6; dotColor: deviceChip.path === "offline" ? Theme.inkFaint : Theme.success
+                                                }
+                                                Label { text: deviceChip.pathLabel; color: Theme.inkMuted; font.pixelSize: Theme.caption }
+                                            }
+                                        }
+                                    }
+                                }
+                                RowLayout {
                                     // While the saved activation is still being read, keep Connect visible and say why it waits.
-                                    visible: host.activated || host.credentialsLoading
+                                    visible: (host.activated || host.credentialsLoading) && !window.connectionError
                                     Layout.fillWidth: true; spacing: 12
                                     Item { Layout.fillWidth: true }
                                     ActionButton {
                                         objectName: "overviewConnection"
                                         text: host.desiredRunning || host.resumePending ? "暂停连接" : "开始连接"
-                                        primary: window.nextStep === "connect"
+                                        primary: window.nextStep === "connect" && !window.hostLinking
                                         enabled: !host.resumePending && (host.desiredRunning || host.connectionBlockReason.length === 0)
                                         loading: window.activityKinds.indexOf("connect") >= 0
                                         onClicked: { if (host.desiredRunning) host.stopHost(); else host.startHost() }
@@ -885,86 +1847,394 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             ColumnLayout {
                                 anchors.fill: parent; spacing: 6
-                                Heading { text: "Agent"; Layout.bottomMargin: 6 }
+                                RowLayout {
+                                    Layout.fillWidth: true; Layout.bottomMargin: 6
+                                    Heading { text: "Agent" }
+                                    Hint { text: window.enabledAgentCount + " / " + window.agentRows.length + " 已启用"; Layout.fillWidth: true }
+                                    ActionButton { text: "管理"; onClicked: window.goAgent("") }
+                                }
+                                RowLayout {
+                                    visible: window.overviewAgents.length === 0; Layout.fillWidth: true
+                                    Hint { text: window.agentRows.length ? "还没有启用的 Agent" : "正在读取 Agent"; Layout.fillWidth: true }
+                                    ActionButton { objectName: "overviewEnableAgents"; text: "启用 Agent"; visible: window.agentRows.length > 0; primary: window.nextStep === "enable"; onClicked: window.goAgent("") }
+                                }
                                 Repeater {
-                                    model: window.overviewAgents
-                                    delegate: RowLayout {
+                                    model: overviewRows.keys
+                                    delegate: Item {
                                         id: agentRow
-                                        required property var modelData
-                                        readonly property var backend: window.backendFor(modelData.kind)
+                                        objectName: "overviewAgentRow-" + modelData
+                                        required property string modelData
+                                        readonly property var agent: overviewRows.row(modelData) || ({kind: modelData, name: ""})
+                                        readonly property var backend: window.backendFor(agent.kind)
                                         readonly property int sessions: window.hostOnline && backend ? backend.runtimeCount : 0
-                                        readonly property bool reachable: window.agentReachable(modelData)
-                                        readonly property bool installable: modelData.data !== undefined
-                                        Layout.fillWidth: true; Layout.preferredHeight: Theme.controlHeight + 8; spacing: 14
+                                        readonly property bool reachable: window.agentReachable(agent)
+                                        readonly property string cliHint: window.agentCliHint(agent)
+                                        // CODEX-DESKTOP-MAC-RECOVERY-01: local opening remains available even without phone attachment.
+                                        readonly property bool desktopNotice: agent.kind === "codexDesktop" && window.codexDesktopNeedsAttention
+                                        readonly property bool pathAction: !!cliHint || !!host.agentEntryOverrides[agent.kind]
+                                        readonly property bool installable: agent.data !== undefined
+                                        Layout.fillWidth: true; Layout.preferredHeight: Theme.controlHeight + 8
+                                        implicitWidth: overviewRowContent.implicitWidth
+                                        implicitHeight: Math.max(Theme.controlHeight + 8, overviewRowContent.implicitHeight)
                                         Accessible.role: Accessible.ListItem
-                                        Accessible.name: modelData.name + "，" + window.agentPhoneState(modelData, sessions)
-                                        Item {
-                                            Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd
-                                            opacity: agentRow.modelData.installed ? 1 : 0.4
-                                            AgentMark { objectName: "overviewAgentMark-" + agentRow.modelData.kind; anchors.fill: parent; visible: !!agentRow.modelData.mark; kind: agentRow.modelData.mark || "" }
-                                            SymbolIcon { anchors.fill: parent; visible: !agentRow.modelData.mark; name: agentRow.modelData.symbol || ""; color: agentRow.modelData.tint || Theme.agentCodex }
-                                        }
-                                        Label { text: agentRow.modelData.name; color: agentRow.modelData.installed ? Theme.ink : Theme.inkFaint; font.pixelSize: Theme.body; elide: Text.ElideRight; Layout.fillWidth: true }
-                                        Item {
-                                            objectName: "overviewAgentState-" + agentRow.modelData.kind
-                                            Layout.preferredWidth: 72; Layout.preferredHeight: Theme.touchTarget
-                                            visible: agentRow.modelData.installed
-                                            ToolTip.visible: phoneStateHover.hovered; ToolTip.delay: 300
-                                            ToolTip.text: window.agentPhoneState(agentRow.modelData, agentRow.sessions)
-                                            HoverHandler { id: phoneStateHover }
-                                            RowLayout {
-                                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
-                                                SymbolIcon { visible: agentRow.sessions > 0; name: "chat_bubble"; color: Theme.success; Layout.preferredWidth: Theme.iconXs; Layout.preferredHeight: Theme.iconXs }
-                                                MotionText { objectName: "overviewAgentSessions-" + agentRow.modelData.kind; visible: agentRow.sessions > 0; roll: true; text: String(agentRow.sessions); color: Theme.success; font.pixelSize: Theme.label; font.weight: Font.DemiBold; Layout.rightMargin: 6 }
-                                                StatusDot {
-                                                    readonly property bool preparing: window.preparing(agentRow.modelData.kind)
-                                                    color: agentRow.modelData.broken ? Theme.warning : agentRow.reachable ? Theme.success : window.hostLinking || preparing ? Theme.warning : Theme.inkFaint
-                                                    idle: !agentRow.modelData.broken && !agentRow.reachable && !window.hostLinking && !preparing
-                                                    syncing: !agentRow.modelData.broken && (window.hostLinking || preparing)
-                                                }
+                                        Accessible.name: agent.name + "，" + window.agentPhoneState(agent, sessions)
+                                        Accessible.onPressAction: window.goAgent(agentRow.agent.kind)
+                                        activeFocusOnTab: true
+                                        HoverHandler { id: overviewRowHover }
+                                        TapHandler {
+                                            onTapped: point => {
+                                                const x = point.position.x
+                                                const statusX = overviewRowContent.x + overviewAgentStatus.x
+                                                const actionX = overviewRowContent.x + overviewAgentAction.x
+                                                if (x < statusX || (x > statusX + overviewAgentStatus.width && (!overviewAgentAction.visible || x < actionX))) window.goAgent(agentRow.agent.kind)
                                             }
                                         }
-                                        ActionButton {
-                                            objectName: "overviewAgent-" + agentRow.modelData.kind
-                                            Layout.preferredWidth: 112
-                                            text: agentRow.installable && (!agentRow.modelData.installed || agentRow.modelData.broken) ? (agentRow.modelData.broken ? "修复" : "安装") : "打开"
-                                            primary: agentRow.modelData.installed && (!agentRow.modelData.broken || agentRow.modelData.opensToFix === true) ? window.nextStep === "open" : agentRow.installable && window.nextStep === "install"
-                                            enabled: host.bridgeReady && !host.busy && (agentRow.modelData.installed || agentRow.installable)
-                                            loading: host.agentInstalling && host.agentInstallKind === agentRow.modelData.kind
-                                                || agentRow.modelData.kind === "dshDesktop" && host.dshDesktopOpen !== "idle"
-                                            Accessible.name: text + " " + agentRow.modelData.name
-                                            onClicked: {
-                                                if (agentRow.installable && (!agentRow.modelData.installed || agentRow.modelData.broken)) window.showAgentInstaller(agentRow.modelData.data)
-                                                else window.openOverviewAgent(agentRow.modelData.kind)
+                                        Keys.onReturnPressed: window.goAgent(agentRow.agent.kind)
+                                        Keys.onSpacePressed: window.goAgent(agentRow.agent.kind)
+                                        // Keep the hover pill out of the RowLayout; a direct child with anchors.fill
+                                        // turns into a layout column on hover and squeezes the row content sideways.
+                                        Rectangle {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: -8; anchors.rightMargin: -8
+                                            radius: Theme.radiusSm
+                                            color: Theme.surfaceLift
+                                            visible: overviewRowHover.hovered || agentRow.activeFocus
+                                        }
+                                        RowLayout {
+                                            id: overviewRowContent
+                                            anchors.fill: parent; spacing: 14
+                                            Item {
+                                                Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd
+                                                Item {
+                                                    anchors.fill: parent
+                                                    opacity: agentRow.agent.installed === false ? 0.4 : 1
+                                                    AgentMark {
+                                                        id: overviewMark
+                                                        objectName: "overviewAgentMark-" + agentRow.agent.kind
+                                                        anchors.fill: parent; kind: agentRow.agent.kind; visible: hasMark
+                                                    }
+                                                    SymbolIcon { anchors.fill: parent; visible: !overviewMark.hasMark; name: "chat_bubble"; color: Theme.inkMuted }
+                                                }
+                                                VariantBadge {
+                                                    x: parent.width - 9; y: parent.height - 9
+                                                    width: 13; height: 13; iconSize: 8
+                                                    kind: agentRow.agent.kind
+                                                    active: agentRow.agent.installed !== false
+                                                }
+                                            }
+                                            Label { text: agentRow.agent.name; color: agentRow.agent.installed === false ? Theme.inkFaint : Theme.ink; font.pixelSize: Theme.body; elide: Text.ElideRight; Layout.fillWidth: true }
+                                            Item {
+                                                id: overviewAgentStatus
+                                                Layout.preferredWidth: Math.max(72, agentStatusRow.implicitWidth); Layout.preferredHeight: Theme.touchTarget
+                                                RowLayout {
+                                                    id: agentStatusRow
+                                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
+                                                    SymbolIcon { visible: agentRow.sessions > 0; name: "chat_bubble"; color: Theme.success; Layout.preferredWidth: Theme.iconXs; Layout.preferredHeight: Theme.iconXs }
+                                                    MotionText { objectName: "overviewAgentSessions-" + agentRow.agent.kind; visible: agentRow.sessions > 0; roll: true; text: String(agentRow.sessions); color: Theme.success; font.pixelSize: Theme.label; font.weight: Font.DemiBold; Layout.rightMargin: 6 }
+                                                    Label {
+                                                        objectName: agentRow.agent.kind === "codexDesktop" ? "overviewCodexDesktopNotice" : ""
+                                                        visible: agentRow.desktopNotice
+                                                        text: visible ? window.codexDesktopLabel() : ""
+                                                        color: window.codexDesktopColor(); font.pixelSize: Theme.label
+                                                    }
+                                                    Label { visible: !agentRow.desktopNotice; text: window.agentPhoneState(agentRow.agent, 0); color: window.agentPhoneStateColor(agentRow.agent); font.pixelSize: Theme.label }
+                                                    Item {
+                                                        id: agentState
+                                                        objectName: "overviewAgentState-" + agentRow.agent.kind
+                                                        readonly property bool hintVisible: agentHint.visible
+                                                        readonly property bool preparing: window.preparing(agentRow.agent.kind)
+                                                        readonly property bool canEdit: agentRow.pathAction && !host.busy && !window.agentCliDetecting(agentRow.agent.kind)
+                                                        readonly property bool canAct: canEdit || agentRow.desktopNotice
+                                                        readonly property string detail: agentRow.desktopNotice ? window.codexDesktopReason()
+                                                            : agentRow.cliHint || window.agentPhoneState(agentRow.agent, agentRow.sessions)
+                                                                + (agentRow.pathAction && canEdit ? "。点击圆点管理 CLI 路径。" : "")
+                                                        function activate() {
+                                                            if (agentRow.desktopNotice) window.goAgent("codexDesktop")
+                                                            else if (canEdit) window.showAgentEntry(agentRow.agent)
+                                                        }
+                                                        Layout.preferredWidth: Theme.touchTarget; Layout.preferredHeight: Theme.touchTarget
+                                                        activeFocusOnTab: canAct
+                                                        Accessible.role: canAct ? Accessible.Button : Accessible.StaticText
+                                                        Accessible.name: agentRow.agent.name + "，" + detail
+                                                        Accessible.description: agentRow.desktopNotice ? "查看 Agent 接入情况" : canEdit && !agentRow.cliHint ? "管理手动指定的 CLI 路径" : ""
+                                                        Accessible.onPressAction: agentState.activate()
+                                                        ToolTip {
+                                                            id: agentHint
+                                                            objectName: "overviewAgentHint-" + agentRow.agent.kind
+                                                            visible: dotHover.hovered || (agentState.canAct && agentState.activeFocus)
+                                                            delay: 300; width: Math.min(implicitWidth, 320); text: agentState.detail
+                                                        }
+                                                        HoverHandler { id: dotHover; cursorShape: agentState.canAct ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                                                        TapHandler { enabled: agentState.canAct; onTapped: agentState.activate() }
+                                                        Keys.onReturnPressed: agentState.activate()
+                                                        Keys.onSpacePressed: agentState.activate()
+                                                        Rectangle { anchors.fill: parent; radius: Theme.radiusSm; color: "transparent"; border.color: Theme.accent; visible: agentState.activeFocus && agentState.canAct }
+                                                        StatusDot {
+                                                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                                            color: agentRow.desktopNotice ? window.codexDesktopColor() : agentRow.cliHint || agentRow.agent.broken ? Theme.warning : agentRow.reachable ? Theme.success : window.hostLinking || agentState.preparing ? Theme.warning : Theme.inkFaint
+                                                            idle: !agentRow.desktopNotice && !agentRow.agent.broken && !agentRow.reachable && (agentRow.agent.installed === false || agentRow.agent.installed === true && !window.hostLinking && !agentState.preparing)
+                                                            syncing: !agentRow.desktopNotice && !agentRow.cliHint && !agentRow.agent.broken && (window.hostLinking || agentState.preparing || window.agentCliDetecting(agentRow.agent.kind))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Item { visible: agentRow.agent.passive === true && !overviewAgentAction.visible; Layout.preferredWidth: 112 }
+                                            ActionButton {
+                                                id: overviewAgentAction
+                                                objectName: "overviewAgent-" + agentRow.agent.kind
+                                                visible: agentRow.agent.passive !== true || window.startActionVisible(agentRow.agent.kind)
+                                                    || window.openCodeTerminalAvailable(agentRow.agent.kind)
+                                                Layout.preferredWidth: 112
+                                                text: window.overviewAgentActionText(agentRow.agent, agentRow.installable)
+                                                primary: window.overviewAgentActionPrimary(agentRow.agent, agentRow.installable)
+                                                enabled: window.overviewAgentActionEnabled(agentRow.agent, agentRow.installable)
+                                                loading: host.agentInstalling && host.agentInstallKind === agentRow.agent.kind
+                                                    || agentRow.agent.kind === "dshDesktop" && host.dshDesktopOpen !== "idle"
+                                                    || window.startingAgent(agentRow.agent.kind)
+                                                Accessible.name: text + " " + agentRow.agent.name
+                                                onClicked: {
+                                                    if (agentRow.installable && (agentRow.agent.installed === false || agentRow.agent.broken)) window.showAgentInstaller(agentRow.agent.data)
+                                                    else window.openOverviewAgent(agentRow.agent.kind)
+                                                }
                                             }
                                         }
                                     }
                                 }
-                                DownloadBar { visible: host.downloadReceived >= 0 && host.agentInstalling; label: window.agentName(host.agentInstallKind) + " 下载"; received: host.downloadReceived; total: host.downloadTotal; Layout.fillWidth: true; Layout.topMargin: 6 }
                                 // 终端接入的配套包不在启动关键路径上：手机已经能连，这里只显示它还差多少。
                                 DownloadBar {
-                                    visible: window.codexTerminalPreparing && window.codexTerminalState.receivedBytes > 0
+                                    visible: window.agentEnabled("codex") && window.codexTerminalPreparing && window.codexTerminalState.receivedBytes !== undefined
                                     label: "Codex 终端接入"
                                     received: window.codexTerminalState.receivedBytes || 0
                                     total: window.codexTerminalState.totalBytes || 0
-                                    Layout.fillWidth: true; Layout.topMargin: 6
+                                    Layout.fillWidth: true; Layout.leftMargin: 36; Layout.topMargin: 6
                                 }
-                                Hint { visible: window.codexTerminalState.state === "error"; text: "Codex 终端接入未就绪，Codex 会话暂时不可用"; Layout.fillWidth: true; Layout.topMargin: 6 }
+                                Hint { visible: window.agentEnabled("codex") && window.codexTerminalState.state === "error"; text: "Codex 终端接入未就绪，Codex 会话暂时不可用"; Layout.fillWidth: true; Layout.topMargin: 6 }
                                 // HOST-PREP-04: a failed automatic registration only affects Claude Code started in a terminal.
-                                Hint { visible: window.preparationOf("claude").state === "error"; text: "Claude Code 插件未登记，终端里运行的 Claude Code 暂时不会连接 Orbis"; Layout.fillWidth: true; Layout.topMargin: 6 }
+                                Hint { visible: window.agentEnabled("claude") && window.preparationOf("claude").state === "error"; text: "Claude Code 插件未登记，终端里运行的 Claude Code 暂时不会连接 Orbis"; Layout.fillWidth: true; Layout.topMargin: 6 }
                             }
                         }
                     }
 
                     ColumnLayout {
+                        id: devicesPage
                         visible: window.page === 1; Layout.fillWidth: true; spacing: 16
+                        readonly property bool hasAndroidDownload: host.appDownloadQr.length > 0
+                        readonly property bool hasIosDownload: host.iosAppDownloadQr.length > 0
+                        readonly property bool mobileDownloadAvailable: hasAndroidDownload || hasIosDownload
                         RowLayout {
-                            Layout.fillWidth: true
+                            Layout.fillWidth: true; spacing: 12
                             Heading { text: "已配对设备" }
                             Item { Layout.fillWidth: true }
-                            // HOST-IOS-DOWNLOAD-01: both platforms share the download dialog with their own QR target.
-                            ActionButton { objectName: "downloadAndroidClient"; text: window.androidUpdatesAvailable() ? "更新Android客户端" : "下载Android客户端"; visible: host.appDownloadQr.length > 0; onClicked: { appDownloadDialog.platform = "android"; appDownloadDialog.open() } }
-                            ActionButton { objectName: "downloadIosClient"; text: "下载iOS客户端"; visible: host.iosAppDownloadQr.length > 0; onClicked: { appDownloadDialog.platform = "ios"; appDownloadDialog.open() } }
+                            // HOST-MOBILE-DOWNLOAD-02: single "下载移动端" button opens a dropdown menu for Android and iOS QR dialogs.
+                            Button {
+                                id: downloadMobileButton
+                                objectName: "downloadMobileClient"
+                                visible: devicesPage.mobileDownloadAvailable
+                                implicitHeight: Theme.controlHeight
+                                implicitWidth: Math.max(100, contentItem.implicitWidth + 32)
+                                font.pixelSize: Theme.body
+                                font.weight: Font.DemiBold
+                                hoverEnabled: true
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "下载移动端"
+                                Accessible.checked: mobileDownloadMenu.visible
+                                onClicked: mobileDownloadMenu.visible ? mobileDownloadMenu.close() : mobileDownloadMenu.open()
+                                contentItem: Item {
+                                    implicitWidth: mobileBtnRow.implicitWidth
+                                    implicitHeight: Math.max(24, mobileBtnLabel.implicitHeight)
+                                    scale: downloadMobileButton.down ? 0.94 : 1
+                                    opacity: downloadMobileButton.down ? 0.82 : 1
+                                    Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: downloadMobileButton.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+                                    Row {
+                                        id: mobileBtnRow
+                                        anchors.centerIn: parent
+                                        spacing: 8
+                                        SymbolIcon {
+                                            width: 18; height: 18
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            name: "download"
+                                            color: mobileDownloadMenu.visible ? Theme.accent : Theme.ink
+                                        }
+                                        MotionText {
+                                            id: mobileBtnLabel
+                                            objectName: "downloadMobileCaption"
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "下载移动端"
+                                            font: downloadMobileButton.font
+                                            color: mobileDownloadMenu.visible ? Theme.accent : Theme.ink
+                                            Accessible.ignored: true
+                                        }
+                                        Rectangle {
+                                            objectName: "downloadMobileUpdateDot"
+                                            visible: window.androidUpdatesAvailable()
+                                            width: 8; height: 8; radius: 4
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            color: Theme.warning
+                                        }
+                                        SymbolIcon {
+                                            id: mobileBtnChevron
+                                            objectName: "downloadMobileChevron"
+                                            width: 18; height: 18
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            name: "keyboard_arrow_down"
+                                            color: mobileDownloadMenu.visible ? Theme.accent : Theme.inkMuted
+                                            rotation: mobileDownloadMenu.visible ? 180 : 0
+                                            Behavior on rotation { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durPanel; easing.type: Easing.OutCubic } }
+                                        }
+                                    }
+                                }
+                                background: Surface {
+                                    anchors.fill: parent; anchors.margins: -12; margin: 12
+                                    inset: mobileDownloadMenu.visible || downloadMobileButton.down
+                                    focused: downloadMobileButton.activeFocus
+                                    hovered: downloadMobileButton.hovered
+                                }
+                                Popup {
+                                    id: mobileDownloadMenu
+                                    objectName: "mobileDownloadMenu"
+                                    readonly property int orbisSurfaceLevel: 0
+                                    parent: downloadMobileButton
+                                    focus: true
+                                    width: Math.max(downloadMobileButton.width, 224)
+                                    x: downloadMobileButton.width - width
+                                    y: downloadMobileButton.height + 8
+                                    padding: 8
+                                    transformOrigin: Item.TopRight
+                                    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                                    onOpened: forceActiveFocus()
+                                    enter: Transition {
+                                        ParallelAnimation {
+                                            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: window.motionEnabled ? Theme.durPanel : 0; easing.type: Easing.OutCubic }
+                                            NumberAnimation { property: "scale"; from: 0.96; to: 1; duration: window.motionEnabled ? Theme.durPanel : 0; easing.type: Easing.OutCubic }
+                                        }
+                                    }
+                                    exit: Transition {
+                                        ParallelAnimation {
+                                            NumberAnimation { property: "opacity"; from: 1; to: 0; duration: window.motionEnabled ? Theme.durExit : 0; easing.type: Easing.InCubic }
+                                            NumberAnimation { property: "scale"; from: 1; to: 0.96; duration: window.motionEnabled ? Theme.durExit : 0; easing.type: Easing.InCubic }
+                                        }
+                                    }
+                                    background: Surface {
+                                        objectName: "mobileDownloadMenuSurface"
+                                        anchors.fill: parent; anchors.margins: -16; margin: 16
+                                        cornerRadius: Theme.radiusLg; surface: Theme.surfaceBase; shadowScale: 1
+                                    }
+                                    contentItem: ColumnLayout {
+                                        spacing: 4
+                                        ItemDelegate {
+                                            id: androidMenuItem
+                                            objectName: "downloadAndroidClient"
+                                            visible: devicesPage.hasAndroidDownload
+                                            Layout.fillWidth: true
+                                            implicitHeight: Theme.controlHeight
+                                            leftPadding: 12; rightPadding: 12
+                                            topPadding: 0; bottomPadding: 0
+                                            hoverEnabled: true
+                                            Accessible.name: window.androidUpdatesAvailable() ? "Android，有可用更新" : "Android"
+                                            onClicked: {
+                                                mobileDownloadMenu.close()
+                                                appDownloadDialog.platform = "android"
+                                                appDownloadDialog.open()
+                                            }
+                                            contentItem: Item {
+                                                implicitWidth: androidItemRow.implicitWidth
+                                                implicitHeight: Theme.controlHeight
+                                                scale: androidMenuItem.down ? 0.94 : 1
+                                                opacity: androidMenuItem.down ? 0.82 : 1
+                                                Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: androidMenuItem.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+                                                RowLayout {
+                                                    id: androidItemRow
+                                                    anchors.fill: parent
+                                                    spacing: 8
+                                                    SymbolIcon {
+                                                        Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
+                                                        name: "qr_code_scanner"
+                                                        color: Theme.inkMuted
+                                                    }
+                                                    Label {
+                                                        objectName: "downloadAndroidLabel"
+                                                        text: "Android"
+                                                        color: Theme.ink
+                                                        font.pixelSize: Theme.body; font.weight: Font.Normal
+                                                        Layout.fillWidth: true
+                                                    }
+                                                    StatusLabel {
+                                                        objectName: "androidDownloadUpdateBadge"
+                                                        visible: window.androidUpdatesAvailable()
+                                                        text: "更新"; color: Theme.warning; dotColor: Theme.warning
+                                                    }
+                                                }
+                                            }
+                                            background: Surface {
+                                                objectName: "downloadAndroidSurface"
+                                                anchors.fill: parent; anchors.margins: -4; margin: 4
+                                                cornerRadius: Theme.radiusMd
+                                                shadowScale: 0.4
+                                                inset: androidMenuItem.down
+                                                flat: !androidMenuItem.down
+                                                focused: androidMenuItem.activeFocus
+                                                surface: androidMenuItem.down ? Theme.surfaceBase : androidMenuItem.hovered ? Theme.surfaceLift : Theme.surfaceBase
+                                            }
+                                        }
+                                        ItemDelegate {
+                                            id: iosMenuItem
+                                            objectName: "downloadIosClient"
+                                            visible: devicesPage.hasIosDownload
+                                            Layout.fillWidth: true
+                                            implicitHeight: Theme.controlHeight
+                                            leftPadding: 12; rightPadding: 12
+                                            topPadding: 0; bottomPadding: 0
+                                            hoverEnabled: true
+                                            Accessible.name: "iOS TestFlight"
+                                            onClicked: {
+                                                mobileDownloadMenu.close()
+                                                appDownloadDialog.platform = "ios"
+                                                appDownloadDialog.open()
+                                            }
+                                            contentItem: Item {
+                                                implicitWidth: iosItemRow.implicitWidth
+                                                implicitHeight: Theme.controlHeight
+                                                scale: iosMenuItem.down ? 0.94 : 1
+                                                opacity: iosMenuItem.down ? 0.82 : 1
+                                                Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: iosMenuItem.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+                                                RowLayout {
+                                                    id: iosItemRow
+                                                    anchors.fill: parent
+                                                    spacing: 8
+                                                    SymbolIcon {
+                                                        Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
+                                                        name: "qr_code_scanner"
+                                                        color: Theme.inkMuted
+                                                    }
+                                                    Label {
+                                                        objectName: "downloadIosLabel"
+                                                        text: "iOS"
+                                                        color: Theme.ink
+                                                        font.pixelSize: Theme.body; font.weight: Font.Normal
+                                                        Layout.fillWidth: true
+                                                    }
+                                                    Label {
+                                                        objectName: "downloadIosHint"
+                                                        text: "TestFlight"
+                                                        color: Theme.inkMuted
+                                                        font.pixelSize: Theme.label; font.weight: Font.Normal
+                                                    }
+                                                }
+                                            }
+                                            background: Surface {
+                                                objectName: "downloadIosSurface"
+                                                anchors.fill: parent; anchors.margins: -4; margin: 4
+                                                cornerRadius: Theme.radiusMd
+                                                shadowScale: 0.4
+                                                inset: iosMenuItem.down
+                                                flat: !iosMenuItem.down
+                                                focused: iosMenuItem.activeFocus
+                                                surface: iosMenuItem.down ? Theme.surfaceBase : iosMenuItem.hovered ? Theme.surfaceLift : Theme.surfaceBase
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             ActionButton { text: "添加手机"; symbol: "add"; primary: true; enabled: host.state === "connected" && !host.busy; onClicked: host.pair() }
                         }
                         Card {
@@ -972,159 +2242,1290 @@ ApplicationWindow {
                             Heading { text: "还没有连接的手机" }
                         }
                         Repeater {
-                            model: host.devices
+                            model: deviceRows.keys
                             delegate: Card {
-                                required property var modelData
+                                required property string modelData
+                                readonly property var device: deviceRows.row(modelData) || ({deviceId: modelData})
+                                objectName: "deviceCard-" + modelData
                                 Layout.fillWidth: true
                                 RowLayout {
                                     anchors.fill: parent; spacing: 20
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 8
-                                        Heading { text: modelData.label || "手机（" + modelData.deviceId.slice(0, 8) + "）"; font.pixelSize: Theme.body }
-                                        Hint { text: "连接方式：" + (({lan: "局域网直连", relay: "中继", offline: "离线"})[modelData.path || "offline"]) }
-                                        Hint { text: modelData.lastSeen ? "最近连接：" + new Date(modelData.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "配对时间：" + new Date(modelData.createdAt * 1000).toLocaleDateString(); font.pixelSize: Theme.caption }
-                                        Hint { visible: modelData.androidUpdateAvailable; text: "Android " + modelData.appVersion + " → " + modelData.latestAndroidVersion; color: Theme.warning }
+                                        Heading { text: device.label || "手机（" + device.deviceId.slice(0, 8) + "）"; font.pixelSize: Theme.body }
+                                        Hint { text: "连接方式：" + (({lan: "局域网直连", relay: "中继", offline: "离线"})[device.path || "offline"]) }
+                                        Hint { text: device.lastSeen ? "最近连接：" + new Date(device.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "配对时间：" + new Date(device.createdAt * 1000).toLocaleDateString(); font.pixelSize: Theme.caption }
+                                        Hint { visible: !!device.androidUpdateAvailable; text: "Android " + device.appVersion + " → " + device.latestAndroidVersion; color: Theme.warning }
                                     }
-                                    ActionButton { text: "重命名"; enabled: host.bridgeReady && !host.busy; onClicked: { window.revokeId = modelData.deviceId; deviceNameField.text = modelData.label || ""; renameDialog.open() } }
-                                    ActionButton { text: "撤销配对"; danger: true; enabled: host.bridgeReady && !host.busy; onClicked: { window.revokeId = modelData.deviceId; revokeDialog.open() } }
+                                    ActionButton { text: "重命名"; enabled: host.bridgeReady && !host.busy; onClicked: { window.revokeId = device.deviceId; deviceNameField.text = device.label || ""; renameDialog.open() } }
+                                    ActionButton { text: "撤销配对"; danger: true; enabled: host.bridgeReady && !host.busy; onClicked: { window.revokeId = device.deviceId; revokeDialog.open() } }
                                 }
                             }
                         }
                     }
 
                     ColumnLayout {
-                        visible: window.page === 2 && !window.providersOpen; Layout.fillWidth: true; spacing: 16
-                        RowLayout { Layout.fillWidth: true; Heading { text: "你的 Agent" } Item { Layout.fillWidth: true } ActionButton { text: "检查更新"; enabled: host.bridgeReady && !host.busy && window.activityKinds.indexOf("agents") < 0; loading: window.activityKinds.indexOf("agents") >= 0; onClicked: host.detectAgents(true) } }
-                        RowLayout { Layout.fillWidth: true
-                            ActionButton { text: "全部更新到最新（" + window.batchAgentTargets().length + "）"; enabled: host.bridgeReady && !host.busy && window.batchAgentTargets().length > 0; onClicked: window.showAgentBatch() }
-                            Item { Layout.fillWidth: true }
-                        }
-                        RowLayout { visible: host.agentInstalling; Layout.fillWidth: true
-                            BusyIndicator { running: visible; Layout.preferredWidth: 30; Layout.preferredHeight: 30 }
-                            Hint { text: window.agentName(host.agentInstallKind) + "，" + window.installationStage() + (host.agentInstallVersion ? "，" + host.agentInstallVersion : ""); Layout.fillWidth: true }
-                            ActionButton { text: "取消安装"; enabled: host.bridgeReady && host.agentInstallStage !== "cancelling" && host.agentInstallStage !== "restarting"; danger: true; onClicked: host.cancelInstall() }
-                        }
-                        DownloadBar { visible: host.downloadReceived >= 0; label: window.agentName(host.agentInstallKind) + " 下载"; received: host.downloadReceived; total: host.downloadTotal; Layout.fillWidth: true }
-                        Repeater {
-                            model: host.agents
-                            delegate: Card {
-                                required property var modelData
-                                Layout.fillWidth: true
-                                ColumnLayout {
-                                    anchors.fill: parent; spacing: 15
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        Heading { text: window.agentName(modelData.kind); color: Theme.agent(modelData.kind) }
-                                        Item { Layout.fillWidth: true }
-                                        Hint { text: modelData.installed ? "可用" : modelData.installedButBroken ? "已安装（需要修复）" : "尚未安装"; color: modelData.installed ? Theme.success : Theme.inkMuted }
-                                    }
-                                    Hint { text: "当前 " + (modelData.version || "—") + "，最新 " + (modelData.latestVersion || "未知") + (modelData.updateAvailable ? "，有可用更新" : ""); Layout.fillWidth: true; color: modelData.updateAvailable ? Theme.warning : Theme.inkMuted }
-                                    Hint { visible: !!modelData.error || !!modelData.latestError; text: modelData.error || modelData.latestError || ""; Layout.fillWidth: true; color: Theme.warning }
-                                    Hint { visible: !!modelData.compatibilityNote; text: modelData.compatibilityNote || ""; Layout.fillWidth: true }
-                                    RowLayout {
-                                        spacing: 10
-                                        ActionButton { text: modelData.installedButBroken ? "修复到最新版本" : !modelData.installed ? "安装最新版本" : !modelData.latestVersion || modelData.updateAvailable ? "更新到最新版本" : "已是最新版本"; enabled: host.bridgeReady && !host.busy && (!modelData.installed || !modelData.latestVersion || modelData.updateAvailable || modelData.installedButBroken); onClicked: window.showAgentInstaller(modelData) }
-                                        ActionButton { text: "供应商配置"; enabled: host.bridgeReady && !host.busy; onClicked: window.openProviders(modelData.kind) }
-                                        ActionButton { objectName: "restartDshServer"; text: "重启 DSH Server"; visible: modelData.kind === "dsh"; enabled: host.bridgeReady && !host.busy && !host.agentInstalling && modelData.installed; loading: window.activityKinds.indexOf("dsh") >= 0; onClicked: restartDshDialog.open() }
-                                    }
-                                }
-                            }
-                        }
-                        Card { Layout.fillWidth: true
-                            ColumnLayout { anchors.fill: parent; spacing: 12
-                                RowLayout { Layout.fillWidth: true
-                                    Heading { text: "Claude Code"; color: Theme.agentClaude }
-                                    Item { Layout.fillWidth: true }
-                                    Hint { text: window.claudeStateText(); color: host.claudeInstalled && !host.claudeCompatible ? Theme.warning : Theme.inkMuted }
-                                }
-                                Hint { objectName: "claudeVersions"; text: "当前 " + (host.claudeVersion || "—") + "，最新 " + (host.claudeLatestChecking ? "查询中" : host.claudeLatestVersion || "未知") + (host.claudeUpdateAvailable ? "，有可用更新" : ""); Layout.fillWidth: true; color: host.claudeUpdateAvailable ? Theme.warning : Theme.inkMuted }
-                                Hint { visible: !!host.claudeVersionError; text: host.claudeVersionError; Layout.fillWidth: true; color: Theme.warning }
-                                Hint { visible: !!host.claudeLatestError; text: host.claudeLatestError; Layout.fillWidth: true; color: Theme.warning }
-                                Hint { text: "供应商切换后，请重新打开 Claude Code 会话。"; Layout.fillWidth: true }
-                                RowLayout {
-                                    // HOST-CLAUDE-UPDATE-02: show the official latest and verify the selected launcher after updating.
-                                    ActionButton { objectName: "updateClaude"; text: host.claudeLatestVersion && !host.claudeUpdateAvailable && !!host.claudeVersion ? "已是最新版本" : "更新到最新版本"; enabled: host.bridgeReady && !host.busy && host.claudeInstalled && !host.claudeDetecting && !host.claudeLatestChecking && (!host.claudeLatestVersion || host.claudeUpdateAvailable || !host.claudeVersion); loading: host.agentInstalling && host.agentInstallKind === "claude"; onClicked: window.showAgentInstaller({kind: "claude", installed: true, version: host.claudeVersion, latestVersion: host.claudeLatestVersion}) }
-                                    ActionButton { text: "供应商配置"; enabled: host.bridgeReady && !host.busy; onClicked: window.openProviders("claude") }
-                                    ActionButton { text: "打开 Claude Code"; enabled: host.bridgeReady && !host.busy && host.claudeInstalled; onClicked: host.openAgentTui("claude") }
-                                }
-                            }
-                        }
-                        // 以前这里写死“正在检测 Agent…”，但 busy 也包含激活、切中继、保存供应商；
-                        // 统一读活动文案，并只在 Agent 页保留（其余页由概览、对话框自己负责）。
-                        Hint { visible: window.activityText.length > 0 && !host.agentInstalling; text: window.activityText; Layout.fillWidth: true }
-                    }
-
-                    ColumnLayout {
-                        visible: window.page === 2 && window.providersOpen; Layout.fillWidth: true; spacing: 16
+                        visible: window.page === 2; Layout.fillWidth: true; spacing: 16
                         RowLayout {
-                            Layout.fillWidth: true
-                            ActionButton { text: "‹ Agent"; onClicked: window.providersOpen = false }
-                            Heading { text: ({pi: "Pi", codex: "Codex", claude: "Claude Code", dsh: "DeepSeek Harness"})[host.providerKind] + " 供应商" }
+                            Layout.fillWidth: true; spacing: 12
+                            Heading { text: "Agent"; font.pixelSize: Theme.display }
+                            Hint { text: window.enabledAgentCount + " / " + window.agentRows.length + " 已启用"; visible: window.agentRows.length > 0 }
                             Item { Layout.fillWidth: true }
-                        }
-                        Flow {
-                            Layout.fillWidth: true; spacing: 14
-                            ActionButton { text: "刷新"; enabled: !host.busy; onClicked: host.loadProviders(host.providerKind) }
-                            ActionButton { text: "通用配置"; visible: host.providerKind === "codex"; enabled: !host.busy; onClicked: host.loadCodexPreferences() }
-                            ActionButton { text: "账号管理"; visible: host.providerKind === "codex"; enabled: !host.busy; onClicked: { host.clearMessage(); host.oauthAccount("list"); oauthDialog.open() } }
-                            ActionButton { text: "添加供应商"; symbol: "add"; primary: true; enabled: !host.busy; onClicked: host.editProvider("") }
-                        }
-                        RowLayout { Layout.fillWidth: true
-                            Field { id: providerSearch; objectName: "providerSearch"; Layout.fillWidth: true; placeholderText: "搜索名称、标识、备注或网站"; Accessible.name: "搜索供应商" }
-                            Hint { text: String(window.visibleProviders.length) + " / " + host.providers.length }
-                        }
-                        Card {
-                            visible: host.providers.length === 0; Layout.fillWidth: true
-                            ColumnLayout { anchors.fill: parent; spacing: 12
-                                Heading { text: "添加第一个供应商" }
+                            RowLayout {
+                                objectName: "agentBulkBar"
+                                visible: window.selectedAgents.length >= 2; spacing: 8
+                                Hint { text: "已选 " + window.selectedAgents.length + " 项" }
+                                ActionButton { text: "启用"; enabled: window.canEditAgent && window.selectedAgents.some(kind => !window.agentEnabled(kind)) && !window.selectedAgents.some(kind => window.choiceFor(kind)); onClicked: host.setAgentsEnabled(window.selectedAgents, true) }
+                                ActionButton { text: "停用"; enabled: window.canEditAgent && window.selectedAgents.some(kind => window.agentEnabled(kind)) && !window.selectedAgents.some(kind => window.choiceFor(kind)); onClicked: host.setAgentsEnabled(window.selectedAgents, false) }
+                                SoftToolButton { symbol: "close"; Accessible.name: "取消多选"; onClicked: window.selectedAgents = [] }
                             }
+                            ActionButton { objectName: "openExtensionsShortcut"; text: "Skill 与 MCP"; symbol: "build"; enabled: host.bridgeReady; onClicked: window.selectPage(5) }
+                            ActionButton { text: "检查更新"; enabled: host.bridgeReady && !host.busy && window.activityKinds.indexOf("agents") < 0; loading: window.activityKinds.indexOf("agents") >= 0; onClicked: host.detectAgents(true) }
+                            ActionButton { text: "全部更新到最新（" + window.batchAgentTargets().length + "）"; visible: window.batchAgentTargets().length > 0; enabled: window.canEditAgent; onClicked: window.showAgentBatch() }
                         }
-                        Hint { visible: host.providers.length > 0 && window.visibleProviders.length === 0; text: "没有匹配的供应商"; Layout.fillWidth: true }
-                        Repeater {
-                            model: window.visibleProviders
-                            delegate: Card {
-                                id: providerCard
-                                required property var modelData
-                                required property int index
-                                Layout.fillWidth: true
-                                contentHeight: providerCardContent.implicitHeight
-                                Rectangle { anchors.fill: parent; color: "transparent"; border.color: Theme.accent; border.width: 2; radius: Theme.radiusLg; visible: providerDrop.containsDrag }
-                                DropArea { id: providerDrop; anchors.fill: parent; keys: ["provider-card"]; enabled: !host.busy && providerSearch.text.trim().length === 0
-                                    onDropped: function(drop) { window.moveProvider(window.draggedProviderId, providerCard.modelData.id); drop.acceptProposedAction() }
-                                }
-                                ColumnLayout { id: providerCardContent; anchors.fill: parent; spacing: 12
-                                  RowLayout { Layout.fillWidth: true; spacing: 12
-                                    Item { Layout.preferredWidth: 30; Layout.preferredHeight: 40
-                                        SymbolIcon { id: providerDrag; objectName: "providerDragHandle-" + modelData.id; anchors.centerIn: parent; name: "more_horiz"; width: Theme.iconMd; height: Theme.iconMd; rotation: 90; color: dragMouse.enabled ? Theme.inkMuted : Theme.inkFaint
-                                            Drag.active: dragMouse.drag.active; Drag.source: providerCard; Drag.keys: ["provider-card"]; Drag.hotSpot.x: width / 2; Drag.hotSpot.y: height / 2
-                                            MouseArea { id: dragMouse; anchors.fill: parent; enabled: !host.busy && providerSearch.text.trim().length === 0; cursorShape: Qt.OpenHandCursor; drag.target: providerDrag
-                                                onPressed: { window.draggedProviderId = modelData.id; providerDrag.anchors.centerIn = undefined }
-                                                onReleased: { providerDrag.Drag.drop(); providerDrag.anchors.centerIn = providerDrag.parent; window.draggedProviderId = "" }
-                                                onCanceled: { providerDrag.anchors.centerIn = providerDrag.parent; window.draggedProviderId = "" }
+                        Hint { visible: host.bridgeReady && !window.agentRows.length; text: "无法读取 Agent 设置，请检查 Host 状态目录后重启 Host。"; Layout.fillWidth: true }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 20
+                            ColumnLayout {
+                                Layout.fillWidth: false; Layout.preferredWidth: 312; Layout.minimumWidth: 255; Layout.maximumWidth: 312; Layout.alignment: Qt.AlignTop; spacing: 10
+                                Card {
+                                    id: agentRail
+                                    objectName: "agentRail"
+                                    padding: 8; Layout.fillWidth: true; activeFocusOnTab: true
+                                    Accessible.role: Accessible.List
+                                    Accessible.name: "Agent"
+                                    Keys.onPressed: event => {
+                                        const ids = window.agentRows.map(row => row.kind)
+                                        if (!ids.length) return
+                                        if (event.key === Qt.Key_Up || event.key === Qt.Key_Down || event.key === Qt.Key_Home || event.key === Qt.Key_End) {
+                                            const i = Math.max(0, ids.indexOf(window.detailKind))
+                                            window.chooseAgent(ids[event.key === Qt.Key_Home ? 0 : event.key === Qt.Key_End ? ids.length - 1 : Math.max(0, Math.min(ids.length - 1, i + (event.key === Qt.Key_Down ? 1 : -1)))], event.modifiers)
+                                        } else if (event.key === Qt.Key_Space) window.flipAgent(window.detailKind)
+                                        else if (event.key === Qt.Key_Escape) window.selectedAgents = []
+                                        else return
+                                        event.accepted = true
+                                    }
+                                    ColumnLayout {
+                                        anchors.fill: parent; spacing: 2
+                                        Repeater {
+                                            model: railRows.keys
+                                            delegate: Item {
+                                                id: railRow
+                                                required property string modelData
+                                                readonly property var agent: railRows.row(modelData) || ({kind: modelData, label: ""})
+                                                readonly property string kind: modelData
+                                                readonly property bool chosen: window.detailKind === kind
+                                                readonly property bool multi: window.selectedAgents.includes(kind)
+                                                readonly property var change: window.choiceFor(kind)
+                                                readonly property var state: window.agentStatus(agent)
+                                                readonly property int sessions: window.runningSessionsFor(kind).total
+                                                readonly property bool hasUpdate: railRow.agent.enabled === true && (railRow.kind === "claude"
+                                                    ? (host.claudeInstalled && host.claudeUpdateAvailable && host.claudeLatestVersion.length > 0)
+                                                    : Boolean(host.agents.find(a => a.kind === railRow.kind)?.installed && host.agents.find(a => a.kind === railRow.kind)?.updateAvailable))
+                                                readonly property string subText: window.agentStatusWithSessions(state, sessions)
+                                                objectName: "agent-rail-" + kind
+                                                Layout.fillWidth: true; Layout.preferredHeight: 56
+                                                Accessible.role: Accessible.ListItem
+                                                Accessible.name: agent.label + "，" + subText + (hasUpdate ? "，有可用更新" : "")
+                                                Accessible.onPressAction: window.chooseAgent(kind, 0)
+                                                Rectangle {
+                                                    anchors.fill: parent; radius: Theme.radiusMd
+                                                    color: railRow.chosen || rowHover.hovered ? Theme.surfaceLift : "transparent"
+                                                    border.color: Theme.accent; border.width: railRow.multi || railRow.chosen && agentRail.activeFocus ? 1.5 : 0
+                                                }
+                                                Rectangle {
+                                                    x: 2; y: railRow.kind === "codex" || railRow.kind === "dsh" ? parent.height / 2 : 0
+                                                    radius: 1; width: 2; height: parent.height / 2 + 1; color: Theme.hairline
+                                                    visible: ["codex", "codexDesktop", "dsh", "dshDesktop"].includes(railRow.kind)
+                                                }
+                                                HoverHandler { id: rowHover }
+                                                TapHandler { acceptedButtons: Qt.RightButton; onTapped: { window.chooseAgent(railRow.kind, 0); agentMenu.popup() } }
+                                                Menu {
+                                                    id: agentMenu
+                                                    MenuItem { text: railRow.change && railRow.change.withdrawable ? "撤回排队" : railRow.agent.enabled ? "停用" : "启用"; enabled: window.canEditAgent && (!railRow.change || railRow.change.withdrawable); onTriggered: window.flipAgent(railRow.kind) }
+                                                    MenuItem { text: "复制诊断信息"; onTriggered: host.copyDiagnostics() }
+                                                }
+                                                RowLayout {
+                                                    anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 10; spacing: 11
+                                                    id: railControls
+                                                    AgentDisc { kind: railRow.kind; powered: window.agentVisualOn(railRow.agent); showVariant: true }
+                                                    ColumnLayout {
+                                                        Layout.fillWidth: true; spacing: 1
+                                                        RowLayout {
+                                                            Layout.fillWidth: true; spacing: 6
+                                                            Label { text: railRow.agent.label; font.pixelSize: Theme.body; color: Theme.ink; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                            Rectangle {
+                                                                objectName: "agentRailUpdateDot-" + railRow.kind
+                                                                visible: railRow.hasUpdate
+                                                                Layout.preferredWidth: 6; Layout.preferredHeight: 6; radius: 3
+                                                                color: Theme.warning
+                                                            }
+                                                        }
+                                                        Label { text: railRow.subText; font.pixelSize: Theme.caption; color: railRow.state.color; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                    }
+                                                    AgentLatch {
+                                                        id: railLatch
+                                                        objectName: "enableAgent-" + railRow.kind
+                                                        Accessible.name: railRow.agent.label
+                                                        powered: window.agentVisualOn(railRow.agent); change: railRow.change; tint: Theme.agent(railRow.kind)
+                                                        failed: window.agentFeedback.status === "conflict" && (window.agentFeedback.kinds || []).includes(railRow.kind)
+                                                        enabled: window.canEditAgent && (!change || change.withdrawable)
+                                                        onClicked: window.flipAgent(railRow.kind)
+                                                    }
+                                                }
+                                                // The latch and the row own disjoint hit regions, including when the latch is waiting.
+                                                Item {
+                                                    anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                                                    width: railControls.x + railLatch.x
+                                                    TapHandler { onTapped: point => { window.chooseAgent(railRow.kind, point.modifiers); agentRail.forceActiveFocus() } }
+                                                }
                                             }
                                         }
                                     }
-                                    ColumnLayout { Layout.fillWidth: true
-                                        Heading { text: modelData.name; font.pixelSize: Theme.body; color: Theme.agent(modelData.kind || host.providerKind); Layout.fillWidth: true; elide: Text.ElideRight }
-                                        Hint { text: (modelData.enabled ? (modelData.mode === "additive" ? "已启用" : "当前使用") : "未启用") + (modelData.globalDefault ? "（Pi 全局默认）" : ""); color: modelData.enabled ? Theme.success : Theme.inkMuted }
-                                        Hint { text: modelData.notes || ""; visible: text.length > 0; Layout.fillWidth: true }
+                                }
+                            }
+                            Card {
+                                id: agentDetail
+                                objectName: "agentDetail"
+                                visible: window.selectedAgentRow !== null; Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.minimumWidth: 390; Layout.alignment: Qt.AlignTop
+                                padding: 20
+                                contentWidth: availableWidth
+                                contentHeight: Math.max(520, detailColumn.implicitHeight)
+                                ColumnLayout {
+                                    id: detailColumn
+                                    width: parent.width; spacing: 16
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 14
+                                        AgentDisc { kind: window.detailKind; large: true; powered: window.agentVisualOn(window.selectedAgentRow) }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; spacing: 3
+                                            Heading { objectName: "agentDetailTitle"; text: window.selectedAgentRow ? window.selectedAgentRow.label : ""; font.pixelSize: Theme.title; Layout.fillWidth: true; elide: Text.ElideRight }
+                                            RowLayout {
+                                                id: detailMetaRow
+                                                objectName: "agentDetailMeta"
+                                                Layout.fillWidth: true; spacing: 6
+                                                readonly property int runCount: window.detailSessions.total
+                                                readonly property var state: window.selectedAgentRow ? window.agentStatus(window.selectedAgentRow) : ({text: "", color: Theme.inkMuted})
+                                                Label {
+                                                    objectName: "agentDetailState"
+                                                    text: window.agentStatusWithSessions(detailMetaRow.state, detailMetaRow.runCount)
+                                                    color: detailMetaRow.state.color
+                                                    font.pixelSize: Theme.label
+                                                }
+                                                Label {
+                                                    objectName: "agentDetailVersion"
+                                                    visible: window.detailPowered && window.detailVersionMeta.current.length > 0
+                                                    text: "· " + window.formatVersion(window.detailVersionMeta.current)
+                                                    color: Theme.inkMuted
+                                                    font.pixelSize: Theme.label
+                                                }
+                                                Label {
+                                                    objectName: "agentDetailVersionState"
+                                                    visible: window.detailPowered && window.detailVersionMeta.managed
+                                                        && (window.detailVersionMeta.checking || window.detailVersionMeta.upToDate)
+                                                    text: window.detailVersionMeta.checking ? "· 检查更新中" : "· 已是最新"
+                                                    color: Theme.inkFaint
+                                                    font.pixelSize: Theme.label
+                                                }
+                                                Item { Layout.fillWidth: true }
+                                            }
+                                        }
+                                        InfoHintButton {
+                                            id: agentVersionInfo
+                                            objectName: "agentVersionInfo"
+                                            visible: window.selectedAgentRow !== null
+                                            Accessible.name: "版本要求"
+                                            Connections {
+                                                target: window
+                                                function onDetailKindChanged() { agentVersionInfo.expanded = false }
+                                                function onPageChanged() { agentVersionInfo.expanded = false }
+                                            }
+                                        }
+                                        AgentLatch { objectName: "detailAgentLatch"; large: true; powered: window.agentVisualOn(window.selectedAgentRow); change: window.detailChange; tint: Theme.agent(window.detailKind); enabled: window.canEditAgent && (!change || change.withdrawable); Accessible.name: window.selectedAgentRow ? window.selectedAgentRow.label : "Agent"; onClicked: window.flipAgent(window.detailKind) }
                                     }
-                                    ActionButton { text: modelData.enabled ? (modelData.mode === "additive" ? "移除" : "已在用") : "启用"; primary: !modelData.enabled; enabled: !host.busy && (!modelData.enabled || modelData.mode === "additive"); onClicked: { if (modelData.enabled) { window.removeProviderId = modelData.id; removeProviderDialog.open() } else host.switchProvider(modelData.id, true) } }
-                                    ActionButton { text: "编辑"; enabled: !host.busy; onClicked: host.editProvider(modelData.id) }
-                                    ActionButton { text: "复制"; enabled: !host.busy; onClicked: host.copyProvider(modelData.id) }
-                                    ActionButton { text: "删除"; danger: true; enabled: !host.busy && (!modelData.enabled || modelData.mode === "additive"); onClicked: { window.deleteProviderId = modelData.id; deleteProviderDialog.open() } }
-                                  }
-                                  RowLayout { Layout.fillWidth: true; spacing: 10
-                                    Hint { text: modelData.websiteUrl || modelData.id; Layout.fillWidth: true }
-                                    ActionButton { text: "检测连通"; loading: host.checkingProviderIds.indexOf(modelData.id) >= 0; visible: modelData.category !== "official"; enabled: !host.busy && host.checkingProviderIds.indexOf(modelData.id) < 0; onClicked: host.checkProvider(modelData.id) }
-                                    ActionButton { text: "查询订阅配额"; visible: modelData.enabled && modelData.subscriptionSupported === true; enabled: !host.busy; onClicked: host.querySubscription(modelData.id) }
-                                    SoftToolButton { symbol: "arrow_upward"; enabled: !host.busy && providerSearch.text.trim().length === 0 && index > 0; onClicked: window.moveProvider(modelData.id, window.visibleProviders[index - 1].id); ToolTip.visible: hovered; ToolTip.text: "上移" }
-                                    SoftToolButton { symbol: "arrow_downward"; enabled: !host.busy && providerSearch.text.trim().length === 0 && index + 1 < window.visibleProviders.length; onClicked: window.moveProvider(modelData.id, window.visibleProviders[index + 1].id); ToolTip.visible: hovered; ToolTip.text: "下移" }
-                                  }
+                                    Hint {
+                                        objectName: "agentVersionRequirement"
+                                        visible: agentVersionInfo.visible && agentVersionInfo.expanded
+                                        text: window.detailVersionRequirement
+                                        Layout.fillWidth: true
+                                    }
+                                    RowLayout {
+                                        visible: window.agentFeedbackText().length > 0 || host.agentChoicesNeedRetry
+                                        Layout.fillWidth: true
+                                        Hint { text: window.agentFeedbackText() || "无法读取 Agent 设置"; Layout.fillWidth: true }
+                                        ActionButton { text: "重新读取"; visible: host.agentChoicesNeedRetry; onClicked: host.refreshAgentChoices() }
+                                        ActionButton {
+                                            text: "撤销"; visible: window.agentFeedback.status === "disabled" && window.agentFeedback.revision === host.agentEnablement.revision
+                                            enabled: window.canEditAgent; onClicked: { const receipt = window.agentFeedback; window.agentFeedback = ({}); host.setAgentsEnabled(receipt.kinds, true, receipt.revision) }
+                                        }
+                                    }
+                                    ColumnLayout {
+                                        id: agyCard
+                                        objectName: "agySetupCard"
+                                        visible: window.detailKind === "agy" && !!source && source !== "unsupported"
+                                        Layout.fillWidth: true; spacing: 8
+                                        readonly property string source: host.agySetup.source || ""
+                                        readonly property string verification: host.agySetup.verification || ""
+                                        readonly property bool checking: host.agySetup.busy === true
+                                        readonly property bool signingIn: host.agySetup.loginInProgress === true
+                                        readonly property string appliedMethod: host.agySetup.authMethod || "oauth-personal"
+                                        readonly property bool appliedGoogle: appliedMethod === "oauth-personal" || appliedMethod === "oauth-business"
+                                        readonly property bool editable: source === "saved" || source === "none" || source === "vaultError"
+                                        readonly property var backend: window.backendFor("agy")
+                                        property string selectedAuthMethod: appliedMethod
+                                        onAppliedMethodChanged: selectedAuthMethod = appliedMethod
+                                        onSelectedAuthMethodChanged: if (agyCandidate) agyCandidate.clear()
+                                        readonly property bool googleLogin: selectedAuthMethod === "oauth-personal" || selectedAuthMethod === "oauth-business"
+                                        readonly property bool businessLogin: selectedAuthMethod === "oauth-business"
+                                        readonly property bool projectAuth: businessLogin || selectedAuthMethod === "agent-platform"
+                                        readonly property string credentialMessage: {
+                                            switch (verification) {
+                                            case "invalid": return "认证设置无效，请检查输入。"
+                                            case "candidateRejected": return "Google 未接受这组凭据；原配置未更改。"
+                                            case "rejected": return "Google 未接受已配置的凭据，请检查权限或更换。"
+                                            case "unavailable": return "暂时无法验证，请检查网络后重试。"
+                                            case "vaultError": return "无法访问系统凭据存储，请授权后重试。"
+                                            case "applyError": return "无法应用认证设置，请重试。"
+                                            case "loginFailed": return "Antigravity CLI 未确认登录，请重试。"
+                                            case "loginRequired": return "登录后粘贴 Antigravity 页面显示的代码。"
+                                            default: return ""
+                                            }
+                                        }
+                                        onVisibleChanged: if (!visible) {
+                                            if (agyCandidate) agyCandidate.clear()
+                                            if (agyLoginCode) agyLoginCode.clear()
+                                            if (signingIn) host.cancelAgyLogin()
+                                        }
+                                        RowLayout {
+                                            Heading { text: "接入" }
+                                            Item { Layout.fillWidth: true }
+                                            InfoHintButton { id: agyHelp; Accessible.name: "Antigravity 认证说明" }
+                                        }
+                                        Hint {
+                                            visible: agyHelp.expanded
+                                            text: "Google 账号使用订阅；可在官方 CLI 输入 /usage 查看用量。API Key 和 Agent Platform 按用量计费。"
+                                            Layout.fillWidth: true
+                                        }
+                                        RowLayout {
+                                            Layout.fillWidth: true; spacing: 8
+                                            Label { text: "登录方式"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                            Label {
+                                                objectName: "agyCredentialStatus"
+                                                text: agyCard.signingIn && host.agySetup.loginMode === "oauth-business" ? "请在浏览器中登录" : agyCard.checking ? "处理中" : agyCard.source === "environment" ? "由环境变量配置"
+                                                    : agyCard.source === "saved" ? (agyCard.appliedGoogle ? "已登录 Google" : "已保存") : agyCard.source === "vaultError" ? "凭据不可用" : "未配置"
+                                                color: agyCard.checking ? Theme.accent : agyCard.source === "saved" ? Theme.success : Theme.inkMuted
+                                            }
+                                        }
+                                        SoftComboBox {
+                                            id: agyAuthMethod
+                                            objectName: "agyAuthMethod"
+                                            Layout.fillWidth: true
+                                            enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn
+                                            textRole: "label"; valueRole: "value"
+                                            model: [
+                                                { value: "oauth-personal", label: "Google 账号" },
+                                                { value: "oauth-business", label: "Gemini Enterprise" },
+                                                { value: "gemini-api-key", label: "Gemini API Key" },
+                                                { value: "agent-platform", label: "Agent Platform / Vertex AI" }
+                                            ]
+                                            currentIndex: Math.max(0, indexOfValue(agyCard.selectedAuthMethod))
+                                            onActivated: agyCard.selectedAuthMethod = currentValue
+                                        }
+                                        Field {
+                                            id: agyCandidate; objectName: "agyApiKey"
+                                            visible: !agyCard.googleLogin && (agyCard.selectedAuthMethod === "gemini-api-key" || agyCard.selectedAuthMethod === "agent-platform")
+                                            enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn && host.bridgeReady
+                                            Layout.fillWidth: true
+                                            maximumLength: 512; echoMode: TextInput.Password
+                                            inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                                            placeholderText: agyCard.selectedAuthMethod === "agent-platform" ? "API Key（使用 ADC 时留空）" : "Gemini API Key"
+                                            Accessible.name: placeholderText
+                                            marksProviderDirty: false
+                                        }
+                                        Field {
+                                            id: agyProject; objectName: "agyGcpProject"
+                                            visible: agyCard.projectAuth
+                                            enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn && host.bridgeReady
+                                            Layout.fillWidth: true; maximumLength: 256
+                                            text: host.agySetup.gcpProject || ""
+                                            marksProviderDirty: false
+                                            placeholderText: "GCP project"
+                                            Accessible.name: "GCP project"
+                                        }
+                                        Field {
+                                            id: agyLocation; objectName: "agyGcpLocation"
+                                            visible: agyCard.projectAuth
+                                            enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn && host.bridgeReady
+                                            Layout.fillWidth: true; maximumLength: 128
+                                            text: host.agySetup.gcpLocation || ""
+                                            marksProviderDirty: false
+                                            placeholderText: "GCP location"
+                                            Accessible.name: "GCP location"
+                                        }
+                                        Hint {
+                                            visible: !agyCard.signingIn && agyCard.googleLogin && window.agentEnabled("agy")
+                                            text: "停用 Antigravity CLI 后可重新登录。"
+                                            Layout.fillWidth: true
+                                        }
+                                        Flow {
+                                            Layout.fillWidth: true; spacing: 8
+                                            ActionButton {
+                                                objectName: "agyGoogleLogin"
+                                                visible: agyCard.googleLogin && !agyCard.signingIn
+                                                text: "使用 Google 登录"
+                                                enabled: agyCard.editable && host.bridgeReady && host.agySetup.installed === true && !agyCard.checking && !window.agentEnabled("agy")
+                                                    && (!agyCard.businessLogin || (agyProject.text.trim() && agyLocation.text.trim()))
+                                                onClicked: host.startAgyLogin(agyCard.selectedAuthMethod, agyProject.text, agyLocation.text)
+                                            }
+                                            ActionButton {
+                                                objectName: "agySaveCredential"
+                                                visible: !agyCard.googleLogin && !agyCard.signingIn
+                                                text: "验证并保存"
+                                                enabled: agyCard.editable && host.bridgeReady && !agyCard.checking
+                                                    && (agyCandidate.text.trim().length > 0 || (agyCard.projectAuth && agyProject.text.trim() && agyLocation.text.trim()))
+                                                onClicked: {
+                                                    if (agyCard.source === "saved" || agyCard.source === "vaultError") {
+                                                        agyCredentialDialog.removing = false
+                                                        agyCredentialDialog.open()
+                                                    } else {
+                                                        host.saveAgyCredential(agyCandidate.text, agyCard.selectedAuthMethod, agyProject.text, agyLocation.text)
+                                                        agyCandidate.clear()
+                                                    }
+                                                }
+                                            }
+                                            ActionButton {
+                                                objectName: "agyRetryCredential"; text: "重新检测"
+                                                visible: !agyCard.signingIn && (agyCard.source !== "none" || agyCard.verification !== "")
+                                                enabled: host.bridgeReady && !agyCard.checking
+                                                onClicked: host.retryAgySetup()
+                                            }
+                                            ActionButton {
+                                                objectName: "agyRemoveCredential"; text: agyCard.appliedGoogle && agyCard.source === "saved" ? "退出 Google 账号" : "移除凭据"
+                                                visible: !agyCard.signingIn && (agyCard.source === "saved" || agyCard.source === "vaultError")
+                                                enabled: host.bridgeReady && !agyCard.checking && (!agyCard.appliedGoogle || !window.agentEnabled("agy"))
+                                                onClicked: { agyCredentialDialog.removing = true; agyCredentialDialog.open() }
+                                            }
+                                            ActionButton {
+                                                objectName: "agyGetKey"; text: "获取密钥"
+                                                visible: agyCard.selectedAuthMethod === "gemini-api-key" && agyCard.editable && (agyCard.source !== "saved" || agyHelp.expanded)
+                                                onClicked: Qt.openUrlExternally("https://aistudio.google.com/apikey")
+                                            }
+                                            ActionButton {
+                                                objectName: "agyOpenLoginUrl"; text: "打开 Google 登录"
+                                                visible: agyCard.verification === "loginRequired" && !!host.agySetup.authorizationUrl
+                                                onClicked: Qt.openUrlExternally(host.agySetup.authorizationUrl)
+                                            }
+                                            ActionButton {
+                                                objectName: "agyCompleteLogin"
+                                                visible: agyCard.verification === "loginRequired" && agyCard.selectedAuthMethod === "oauth-personal"
+                                                text: "完成登录"
+                                                enabled: host.bridgeReady && !agyCard.checking && agyLoginCode.text.trim().length > 0
+                                                onClicked: { host.completeAgyLogin(agyLoginCode.text); agyLoginCode.clear() }
+                                            }
+                                            ActionButton {
+                                                objectName: "agyCancelLogin"; text: "取消登录"
+                                                visible: agyCard.signingIn
+                                                enabled: host.bridgeReady && !host.agySetup.loginCancelling
+                                                onClicked: { agyLoginCode.clear(); host.cancelAgyLogin() }
+                                            }
+                                        }
+                                        Field {
+                                            id: agyLoginCode; objectName: "agyLoginCode"
+                                            visible: agyCard.verification === "loginRequired" && agyCard.selectedAuthMethod === "oauth-personal"
+                                            enabled: host.bridgeReady && !agyCard.checking
+                                            Layout.fillWidth: true; maximumLength: 2048; echoMode: TextInput.Password
+                                            inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                                            marksProviderDirty: false
+                                            placeholderText: "登录代码"
+                                            Accessible.name: "Google 登录代码"
+                                        }
+                                        Hint { visible: agyCard.credentialMessage.length > 0; Layout.fillWidth: true; color: Theme.warning; text: agyCard.credentialMessage }
+                                        RowLayout {
+                                            Layout.fillWidth: true; spacing: 8
+                                            Label { text: "ACP"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                            Label {
+                                                objectName: "agyConnectionStatus"
+                                                text: agyCard.backend?.ready === true ? "已连接" : agyCard.backend?.reason === "starting" ? "正在连接"
+                                                    : host.agySetup.installed !== true ? "未找到 CLI" : !window.agentEnabled("agy") ? "未启用"
+                                                    : !host.desiredRunning ? "Host 已暂停" : "等待接入"
+                                                color: agyCard.backend?.ready === true ? Theme.success : Theme.inkMuted
+                                            }
+                                            ActionButton {
+                                                objectName: "agyInstallGuide"; text: "安装指南"
+                                                visible: host.agySetup.installed !== true || agyHelp.expanded
+                                                onClicked: Qt.openUrlExternally("https://antigravity.google/docs/getting-started/#antigravity-cli")
+                                            }
+                                        }
+                                        SoftDialog {
+                                            id: agyCredentialDialog
+                                            property bool removing: false
+                                            parent: Overlay.overlay
+                                            anchors.centerIn: parent
+                                            modal: true; width: 410
+                                            title: removing ? (agyCard.appliedGoogle ? "退出 Google 账号？" : "移除凭据？") : "更换认证？"
+                                            Hint { width: parent.width; text: agyCredentialDialog.removing && agyCard.appliedMethod === "oauth-business"
+                                                ? "本机 CLI 共用此登录；已保存的会话会保留。" : "Antigravity CLI 会断开，已保存的会话会保留。" }
+                                            footer: SoftDialogButtons {
+                                                ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+                                                ActionButton {
+                                                    text: agyCredentialDialog.removing ? "移除" : "验证并保存"
+                                                    danger: agyCredentialDialog.removing
+                                                    DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                                                }
+                                                onAccepted: agyCredentialDialog.accept()
+                                                onRejected: agyCredentialDialog.reject()
+                                            }
+                                            onAccepted: {
+                                                if (removing) host.removeAgyCredential()
+                                                else host.saveAgyCredential(agyCandidate.text, agyCard.selectedAuthMethod, agyProject.text, agyLocation.text)
+                                                agyCandidate.clear()
+                                            }
+                                        }
+                                    }
+                                    ColumnLayout {
+                                        visible: !window.detailPowered
+                                        Layout.fillWidth: true; Layout.topMargin: 44; Layout.bottomMargin: 24; spacing: 14
+                                        Hint {
+                                            objectName: "agentDetailInactiveState"
+                                            text: window.detailChange ? (window.detailChange.queued ? "已排队" : "正在启用") : "未启用"
+                                            Layout.fillWidth: true
+                                            horizontalAlignment: Text.AlignHCenter
+                                        }
+                                        ActionButton {
+                                            objectName: "agentDetailEnable"
+                                            visible: !window.detailPowered
+                                            text: window.detailChange ? "正在启用" : "启用 " + (window.selectedAgentRow ? window.selectedAgentRow.label : "Agent")
+                                            primary: true; enabled: window.canEditAgent && !window.detailChange
+                                                && (window.detailKind !== "agy" || host.agySetup.verification === "verified")
+                                            Layout.alignment: Qt.AlignHCenter
+                                            onClicked: window.flipAgent(window.detailKind)
+                                        }
+                                    }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 16
+                                        visible: window.detailPowered
+                                        Hint {
+                                            objectName: "agentDetailNotice"
+                                            text: window.detailNoticeText
+                                            visible: text.length > 0
+                                            color: Theme.warning
+                                            Layout.fillWidth: true
+                                        }
+                                        Flow {
+                                            id: detailActionBar
+                                            objectName: "agentDetailActions"
+                                            readonly property bool localStart: window.startActionVisible(window.detailKind)
+                                            readonly property bool hasOpenAction: window.openCodeTerminalAvailable(window.detailKind)
+                                                || (window.detailKind === "kimiCode" || window.localServiceAgent(window.detailKind) ? localStart
+                                                : !!window.detailFacts && !window.detailFacts.passive && window.detailKind !== "openclaw")
+                                            readonly property bool hasEntryAction: !!window.detailFacts && (!!window.agentCliHint(window.detailFacts) || !!host.agentEntryOverrides[window.detailKind])
+                                            visible: window.detailUpdateAction.visible || hasOpenAction || window.detailKind === "dsh" || hasEntryAction
+                                            Layout.fillWidth: true; spacing: 8
+                                            ActionButton {
+                                                id: dialInstall
+                                                objectName: "agentDetailInstall"
+                                                visible: window.detailUpdateAction.visible
+                                                text: window.detailUpdateAction.text
+                                                primary: window.detailUpdateAction.primary
+                                                enabled: window.detailUpdateAction.enabled
+                                                loading: host.agentInstalling && host.agentInstallKind === window.detailKind
+                                                onClicked: if (window.detailVersionMeta.installerData) window.showAgentInstaller(window.detailVersionMeta.installerData)
+                                            }
+                                            ActionButton {
+                                                id: detailOpenBtn
+                                                objectName: "agentDetailOpen"
+                                                text: window.openCodeTerminalAvailable(window.detailKind) ? "打开终端"
+                                                    : !detailActionBar.localStart ? "打开" : window.startingAgent(window.detailKind) ? "正在启动" : "启动"
+                                                visible: detailActionBar.hasOpenAction
+                                                enabled: !!window.detailFacts && (window.detailKind === "opencode"
+                                                    ? window.overviewAgentActionEnabled(window.detailFacts, false)
+                                                    : window.canEditAgent && (detailActionBar.localStart
+                                                        ? !window.startingAgent(window.detailKind) : window.detailFacts.installed === true))
+                                                loading: window.startingAgent(window.detailKind)
+                                                onClicked: window.openOverviewAgent(window.detailKind)
+                                            }
+                                            ActionButton {
+                                                id: restartDshBtn
+                                                objectName: "restartDshServer"
+                                                text: "重启 DSH Server"
+                                                visible: window.detailKind === "dsh"
+                                                enabled: window.canEditAgent && !host.agentInstalling && !!window.detailFacts && window.detailFacts.installed === true
+                                                onClicked: restartDshDialog.open()
+                                            }
+                                            ActionButton {
+                                                id: detailEntryBtn
+                                                objectName: "agentDetailEntry"
+                                                text: "入口设置"
+                                                visible: detailActionBar.hasEntryAction
+                                                enabled: window.canEditAgent
+                                                onClicked: window.showAgentEntry(window.detailFacts)
+                                            }
+                                        }
+                                        RowLayout { visible: host.agentInstalling && host.agentInstallKind === window.detailKind; Layout.fillWidth: true
+                                            Hint { text: window.installationStage(); Layout.fillWidth: true }
+                                            ActionButton { text: "取消安装"; enabled: host.bridgeReady && host.agentInstallStage !== "cancelling" && host.agentInstallStage !== "restarting"; danger: true; onClicked: host.cancelInstall() }
+                                        }
+                                        // HOST-PROVIDER-INLINE-01: the Agent detail owns the whole provider catalog; there is no second-level page.
+                                        ColumnLayout {
+                                            id: providerSection
+                                            objectName: "agentProviderSection"
+                                            visible: !!window.detailProviderGroup; Layout.fillWidth: true; spacing: 8
+                                            readonly property var rows: host.providerKind === window.detailProviderGroup ? window.visibleProviders : []
+                                            readonly property int total: host.providerKind === window.detailProviderGroup ? host.providers.length : 0
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 8
+                                                Heading { text: "供应商" }
+                                                Label {
+                                                    objectName: "agentProviderCount"
+                                                    Layout.fillWidth: true; elide: Text.ElideRight
+                                                    text: window.activity.kind === "provider" ? window.activityText
+                                                        : providerSection.total === 0 ? "" : providerSearch.text.trim() ? providerSection.rows.length + " / " + providerSection.total : providerSection.total + " 个配置"
+                                                    font.pixelSize: Theme.caption; color: Theme.inkFaint
+                                                }
+                                                RowToolButton { objectName: "refreshAgentProviders"; symbol: "refresh"; label: "刷新供应商"; enabled: window.canEditProviders; onClicked: host.loadProviders(window.detailProviderGroup) }
+                                            }
+                                            Field {
+                                                id: providerSearch
+                                                objectName: "providerSearch"
+                                                visible: providerSection.total > 5 || text.length > 0
+                                                marksProviderDirty: false
+                                                Layout.fillWidth: true; implicitHeight: Theme.controlHeight
+                                                placeholderText: "搜索名称、标识、备注或网站"; Accessible.name: "搜索供应商"
+                                            }
+                                            Item {
+                                                Layout.fillWidth: true
+                                                implicitHeight: inlineProviderColumn.implicitHeight + 12
+                                                Surface {
+                                                    anchors.fill: parent; anchors.margins: -8; margin: 8
+                                                    cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35
+                                                }
+                                                ColumnLayout {
+                                                    id: inlineProviderColumn
+                                                    x: 6; y: 6; width: parent.width - 12; spacing: 2
+                                                    // HOST-PROVIDER-DRAG-01: reorder within this list. Hit-test the
+                                                    // pointer itself, not a delayed Qt drag item with an offset hotspot.
+                                                    objectName: "inlineProviderRows"
+                                                    property string dragTarget: ""
+                                                    function providerAt(item, x, y) {
+                                                        const viewport = scroll.contentItem
+                                                        const point = item.mapToItem(viewport, x, y)
+                                                        if (!viewport.contains(point)) return ""
+                                                        for (let i = 0; i < inlineProviderRows.count; ++i) {
+                                                            const row = inlineProviderRows.itemAt(i)
+                                                            if (row && row.visible && row.contains(item.mapToItem(row, x, y))) return row.modelData.id
+                                                        }
+                                                        return ""
+                                                    }
+                                                    Hint {
+                                                        visible: providerSection.rows.length === 0
+                                                        text: providerSection.total > 0 ? "没有匹配的供应商" : host.providerKind !== window.detailProviderGroup || window.activityKinds.indexOf("providerList") >= 0 ? "正在读取供应商" : "没有可用供应商"
+                                                        Layout.margins: 8
+                                                    }
+                                                    Repeater {
+                                                        id: inlineProviderRows
+                                                        model: providerSection.rows
+                                                        delegate: Item {
+                                                            id: providerRow
+                                                            objectName: "providerRow-" + modelData.id
+                                                            required property var modelData
+                                                            required property int index
+                                                            readonly property bool additive: modelData.mode === "additive"
+                                                            readonly property bool multi: ProviderFlow.isNative(window.detailProviderGroup)
+                                                            readonly property bool engaged: providerHover.hovered || activeFocus || window.previewProviderId === modelData.id
+                                                            readonly property bool checking: host.checkingProviderIds.indexOf(modelData.id) >= 0
+                                                            readonly property var quota: host.providerQuotas[window.detailProviderGroup + ":" + modelData.id] || null
+                                                            Layout.fillWidth: true
+                                                            implicitHeight: providerRowContent.implicitHeight + 16
+                                                            z: dragMouse.reordering ? 1 : 0
+                                                            activeFocusOnTab: true
+                                                            Accessible.role: Accessible.ListItem; Accessible.name: modelData.name + (modelData.enabled ? "，使用中" : "")
+                                                            Accessible.onPressAction: window.previewProviderId = modelData.id
+                                                            Keys.onReturnPressed: window.askProvider(modelData)
+                                                            Rectangle {
+                                                                anchors.fill: parent; radius: Theme.radiusSm
+                                                                color: providerRow.engaged ? Theme.surfaceLift : "transparent"
+                                                                border.width: inlineProviderColumn.dragTarget === providerRow.modelData.id ? 2 : providerRow.activeFocus ? 1 : 0; border.color: Theme.accent
+                                                            }
+                                                            HoverHandler { id: providerHover }
+                                                            TapHandler { onTapped: window.previewProviderId = providerRow.modelData.id; onDoubleTapped: window.askProvider(providerRow.modelData) }
+                                                            TapHandler { acceptedButtons: Qt.RightButton; onTapped: providerMenu.showFor(providerRow, null) }
+                                                            ColumnLayout {
+                                                                id: providerRowContent
+                                                                x: 6; y: 8; width: parent.width - 10; spacing: 4
+                                                                RowLayout {
+                                                                    Layout.fillWidth: true; spacing: 4
+                                                                    Item {
+                                                                        Layout.preferredWidth: 22; Layout.preferredHeight: 36
+                                                                        Label { anchors.centerIn: parent; visible: providerRow.modelData.enabled && !providerDrag.visible; text: "▸"; color: Theme.agent(window.detailKind); Accessible.ignored: true }
+                                                                        Rectangle { anchors.centerIn: parent; visible: !providerRow.modelData.enabled && !providerDrag.visible; width: 6; height: 6; radius: 3; color: Theme.hairline }
+                                                                        SymbolIcon {
+                                                                            id: providerDrag
+                                                                            objectName: "providerDragHandle-" + providerRow.modelData.id
+                                                                            anchors.centerIn: parent; width: Theme.iconSm; height: Theme.iconSm
+                                                                            visible: window.canReorderProviders && (providerRow.engaged || dragMouse.pressed)
+                                                                            name: "more_horiz"; rotation: 90; color: Theme.inkMuted
+                                                                            transform: Translate { y: dragMouse.reordering ? dragMouse.offsetY : 0 }
+                                                                        }
+                                                                        MouseArea {
+                                                                            id: dragMouse
+                                                                            objectName: "providerDragArea-" + providerRow.modelData.id
+                                                                            anchors.fill: parent; enabled: window.canReorderProviders; preventStealing: true
+                                                                            cursorShape: reordering ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                                                                            property real pressY: 0
+                                                                            property real offsetY: 0
+                                                                            property bool reordering: false
+                                                                            function resetDrag() {
+                                                                                reordering = false
+                                                                                offsetY = 0
+                                                                                inlineProviderColumn.dragTarget = ""
+                                                                                window.draggedProviderId = ""
+                                                                            }
+                                                                            onPressed: function(mouse) {
+                                                                                pressY = mouse.y
+                                                                                window.draggedProviderId = providerRow.modelData.id
+                                                                            }
+                                                                            onPositionChanged: function(mouse) {
+                                                                                if (!pressed) return
+                                                                                offsetY = mouse.y - pressY
+                                                                                if (Math.abs(offsetY) >= Qt.styleHints.startDragDistance) reordering = true
+                                                                                if (!reordering) return
+                                                                                const target = inlineProviderColumn.providerAt(dragMouse, mouse.x, mouse.y)
+                                                                                inlineProviderColumn.dragTarget = target !== providerRow.modelData.id ? target : ""
+                                                                            }
+                                                                            onReleased: function(mouse) {
+                                                                                const source = providerRow.modelData.id
+                                                                                const moved = reordering || Math.abs(mouse.y - pressY) >= Qt.styleHints.startDragDistance
+                                                                                const target = moved && window.canReorderProviders
+                                                                                    ? inlineProviderColumn.providerAt(dragMouse, mouse.x, mouse.y) : ""
+                                                                                resetDrag()
+                                                                                if (target) window.moveProvider(source, target)
+                                                                            }
+                                                                            onCanceled: resetDrag()
+                                                                        }
+                                                                    }
+                                                                    ColumnLayout {
+                                                                        Layout.fillWidth: true; Layout.preferredWidth: 1; spacing: 1
+                                                                        Label { objectName: "providerName-" + providerRow.modelData.id; text: providerRow.modelData.name; color: Theme.ink; font.weight: providerRow.modelData.enabled ? Font.DemiBold : Font.Normal; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                                        Label {
+                                                                            text: (providerRow.modelData.globalDefault && !providerRow.multi ? "全局默认 · " : "") + window.providerSubtitle(providerRow.modelData)
+                                                                            textFormat: Text.PlainText
+                                                                            color: Theme.inkMuted; font.pixelSize: Theme.caption; elide: Text.ElideRight; maximumLineCount: 1; Layout.fillWidth: true
+                                                                            HoverHandler { id: providerNoteHover }
+                                                                            ToolTip.visible: providerNoteHover.hovered && truncated; ToolTip.text: text; ToolTip.delay: 500
+                                                                        }
+                                                                    }
+                                                                    // One fixed slot: hovering swaps its content without re-eliding the name.
+                                                                    Item {
+                                                                        id: providerSlot
+                                                                        readonly property bool offersAction: providerRow.engaged && (!providerRow.modelData.enabled || (providerRow.multi ? providerRow.modelData.canSetDefault === true : providerRow.additive))
+                                                                        Layout.preferredWidth: providerRow.multi ? 76 : 64; Layout.preferredHeight: 36; Layout.leftMargin: 4
+                                                                        Label {
+                                                                            anchors.right: parent.right; anchors.rightMargin: 6; anchors.verticalCenter: parent.verticalCenter
+                                                                            visible: !providerSlot.offersAction
+                                                                            text: providerRow.checking ? "检测中" : !providerRow.modelData.enabled ? "" : providerRow.multi && providerRow.modelData.globalDefault ? "默认" : providerRow.additive ? "已启用" : "使用中"
+                                                                            color: providerRow.checking ? Theme.inkMuted : Theme.success; font.pixelSize: Theme.caption; font.weight: Font.DemiBold
+                                                                        }
+                                                                        ActionButton {
+                                                                            objectName: "providerSwitch-" + providerRow.modelData.id
+                                                                            anchors.fill: parent; font.pixelSize: Theme.label
+                                                                            visible: providerSlot.offersAction
+                                                                            text: providerRow.modelData.enabled ? (providerRow.multi ? "设为默认" : "移出") : providerRow.additive ? "启用" : "切换"
+                                                                            primary: !providerRow.modelData.enabled || providerRow.multi
+                                                                            enabled: window.canEditProviders; loading: providerRow.checking
+                                                                            onClicked: window.askProvider(providerRow.modelData)
+                                                                        }
+                                                                    }
+                                                                    RowToolButton { objectName: "providerEdit-" + providerRow.modelData.id; symbol: "edit"; label: "编辑"; Accessible.name: "编辑 " + providerRow.modelData.name; enabled: window.canEditProviders && providerRow.modelData.readOnly !== true; onClicked: host.editProvider(providerRow.modelData.id) }
+                                                                    RowToolButton { id: providerMore; objectName: "providerMore-" + providerRow.modelData.id; symbol: "more_horiz"; label: "更多"; Accessible.name: providerRow.modelData.name + " 更多操作"; onClicked: providerMenu.showFor(providerRow, providerMore) }
+                                                                }
+                                                                RowLayout {
+                                                                    visible: providerRow.modelData.enabled && (providerRow.quota !== null || providerRow.modelData.subscriptionSupported === true)
+                                                                    Layout.fillWidth: true; Layout.leftMargin: 26; spacing: 10
+                                                                    Label { visible: providerRow.quota === null; text: "配额"; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.fillWidth: true }
+                                                                    QuotaMeter { label: "5 小时"; remaining: providerRow.quota ? providerRow.quota.fiveHour : undefined; Layout.fillWidth: true }
+                                                                    QuotaMeter { label: "7 天"; remaining: providerRow.quota ? providerRow.quota.sevenDay : undefined; Layout.fillWidth: true }
+                                                                    RowToolButton {
+                                                                        objectName: "providerQuotaRefresh-" + providerRow.modelData.id
+                                                                        Layout.preferredHeight: 28
+                                                                        symbol: "refresh"; label: "刷新配额"
+                                                                        visible: providerRow.modelData.enabled && providerRow.modelData.subscriptionSupported === true
+                                                                        enabled: window.canEditProviders
+                                                                        onClicked: host.querySubscription(providerRow.modelData.id)
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Rectangle { visible: providerSection.rows.length > 0; Layout.fillWidth: true; Layout.leftMargin: 10; Layout.rightMargin: 10; Layout.topMargin: 2; Layout.bottomMargin: 2; implicitHeight: 1; color: Theme.hairline }
+                                                    RowLayout {
+                                                        Layout.fillWidth: true; spacing: 2
+                                                        RowTextButton { objectName: "addAgentProvider"; text: "添加供应商"; symbol: "add"; Layout.fillWidth: true; enabled: window.canEditProviders; onClicked: host.editProvider("") }
+                                                        RowTextButton { objectName: "codexProviderAccounts"; text: "账号管理"; visible: window.detailProviderGroup === "codex"; enabled: window.canEditProviders; onClicked: { host.clearMessage(); host.oauthAccount("list"); oauthDialog.open() } }
+                                                        RowTextButton { objectName: "codexProviderPreferences"; text: "通用配置"; visible: window.detailProviderGroup === "codex"; enabled: window.canEditProviders; onClicked: host.loadCodexPreferences() }
+                                                    }
+                                                }
+                                            }
+                                            // Shared by every row: list refreshes rebuild the delegates and must not act on a stale position.
+                                            Menu {
+                                                id: providerMenu
+                                                objectName: "providerMenu"
+                                                property string providerId: ""
+                                                readonly property int rowIndex: window.visibleProviders.findIndex(row => row.id === providerId)
+                                                readonly property var row: rowIndex >= 0 ? window.visibleProviders[rowIndex] : ({})
+                                                readonly property bool actionable: window.canEditProviders && rowIndex >= 0
+                                                function showFor(item, anchor) {
+                                                    providerId = item.modelData.id; window.previewProviderId = providerId
+                                                    if (anchor) popup(anchor, anchor.width - width, anchor.height); else popup()
+                                                }
+                                                padding: 6
+                                                background: Surface { implicitWidth: 168; anchors.fill: parent; anchors.margins: -16; margin: 16; cornerRadius: Theme.radiusMd; surface: Theme.surfaceBase; shadowScale: 0.8 }
+                                                SoftMenuItem { objectName: "providerMenuDefault"; text: "设为默认"; visible: providerMenu.row.canSetDefault === true; enabled: providerMenu.actionable; onTriggered: host.setDefaultProvider(providerMenu.providerId) }
+                                                SoftMenuItem { objectName: "providerMenuCopy"; text: "复制"; enabled: providerMenu.actionable; onTriggered: host.copyProvider(providerMenu.providerId) }
+                                                SoftMenuItem { objectName: "providerMenuCheck"; text: "检测连通"; visible: providerMenu.row.category !== "official"; enabled: providerMenu.actionable && host.checkingProviderIds.indexOf(providerMenu.providerId) < 0; onTriggered: host.checkProvider(providerMenu.providerId) }
+                                                SoftMenuItem { objectName: "providerMenuUp"; text: "上移"; enabled: window.canReorderProviders && providerMenu.rowIndex > 0; onTriggered: window.moveProvider(providerMenu.providerId, window.visibleProviders[providerMenu.rowIndex - 1].id) }
+                                                SoftMenuItem { objectName: "providerMenuDown"; text: "下移"; enabled: window.canReorderProviders && providerMenu.rowIndex >= 0 && providerMenu.rowIndex + 1 < window.visibleProviders.length; onTriggered: window.moveProvider(providerMenu.providerId, window.visibleProviders[providerMenu.rowIndex + 1].id) }
+                                                SoftMenuItem { objectName: "providerMenuRemove"; text: "移出"; visible: ProviderFlow.isNative(window.detailProviderGroup) && providerMenu.row.enabled === true; enabled: providerMenu.actionable && providerMenu.row.readOnly !== true; onTriggered: { window.removeProviderId = providerMenu.providerId; removeProviderDialog.open() } }
+                                                SoftMenuItem { objectName: "providerMenuDelete"; text: "删除"; danger: true; enabled: providerMenu.actionable && providerMenu.row.readOnly !== true && (!providerMenu.row.enabled || providerMenu.row.mode === "additive"); onTriggered: { window.deleteProviderId = providerMenu.providerId; deleteProviderDialog.open() } }
+                                            }
+                                        }
+                                        ColumnLayout {
+                                            objectName: "agentRunningSessions"
+                                            visible: window.detailSessions.total > 0; Layout.fillWidth: true; spacing: 8
+                                            Heading { text: "运行中（" + window.detailSessions.total + "）" }
+                                            Item {
+                                                Layout.fillWidth: true
+                                                implicitHeight: sessionListColumn.implicitHeight + 20
+                                                Surface {
+                                                    anchors.fill: parent; anchors.margins: -6; margin: 6
+                                                    cornerRadius: Theme.radiusSm; inset: true; shadowScale: 0.35
+                                                }
+                                                ColumnLayout {
+                                                    id: sessionListColumn
+                                                    x: 12; y: 10; width: parent.width - 24; spacing: 6
+                                                    Repeater {
+                                                        model: window.detailSessions.sessions || []
+                                                        delegate: StatusLabel {
+                                                            required property string modelData
+                                                            required property int index
+                                                            objectName: "agentRunningSession-" + index
+                                                            Layout.fillWidth: true; Layout.preferredWidth: 1
+                                                            text: modelData; dotColor: Theme.success
+                                                            ToolTip.visible: sessionHover.hovered && statusTruncated
+                                                            ToolTip.text: text
+                                                            ToolTip.delay: 500
+                                                            HoverHandler { id: sessionHover }
+                                                        }
+                                                    }
+                                                    Hint { visible: window.detailSessions.total > (window.detailSessions.sessions || []).length; text: "另外 " + (window.detailSessions.total - (window.detailSessions.sessions || []).length) + " 个" }
+                                                }
+                                            }
+                                        }
+                                        ColumnLayout {
+                                            id: agentIntegrationSection
+                                            objectName: "agentIntegrationSection"
+                                            readonly property bool hasContent:
+                                                ["codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode"].includes(window.detailKind)
+                                                || (window.detailKind === "pi" && (Qt.platform.os === "osx" || ["installed", "available", "foreign"].includes(window.piAgent().terminalCommand)))
+                                                || (window.detailKind === "kimiCode" && host.kimiCodeAvailable)
+                                                || (window.detailKind === "kimiCodeDesktop" && host.kimiDesktopSupported)
+                                                || (window.detailKind === "openclaw" && host.bridgeReady && !!host.openClaw.source)
+                                                || (window.detailKind === "hermes" && host.bridgeReady && !!host.hermesRemote.source)
+                                            visible: hasContent
+                                            Layout.fillWidth: true; spacing: 12
+                                            Heading { text: "接入" }
+                                            // HOST-DESKTOP-STATUS-01: keep desktop-agent state and its reason on the Agent page, not diagnostics.
+                                            RowLayout {
+                                                objectName: "codexDesktopIntegrationStatusRow"
+                                                visible: window.detailKind === "codexDesktop"
+                                                Layout.fillWidth: true; spacing: 8
+                                                Label { text: "桌面接入"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                Label { objectName: "codexDesktopIntegrationStatus"; text: window.codexDesktopLabel(); color: window.codexDesktopColor() }
+                                            }
+                                            Hint {
+                                                objectName: "codexDesktopIntegrationReason"
+                                                visible: window.detailKind === "codexDesktop" && text.length > 0
+                                                text: window.codexDesktopReason()
+                                                Layout.fillWidth: true
+                                            }
+                                            RowLayout {
+                                                objectName: "dshDesktopIntegrationStatusRow"
+                                                visible: window.detailKind === "dshDesktop"
+                                                Layout.fillWidth: true; spacing: 8
+                                                Label { text: "桌面接入"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                Label { objectName: "dshDesktopIntegrationStatus"; text: window.dshDesktopLabel(); color: window.dshDesktopColor() }
+                                            }
+                                            Hint {
+                                                objectName: "dshDesktopIntegrationReason"
+                                                visible: window.detailKind === "dshDesktop" && text.length > 0
+                                                text: window.dshDesktopReason()
+                                                Layout.fillWidth: true
+                                            }
+                                            RowLayout {
+                                                visible: window.detailKind === "opencode"
+                                                Layout.fillWidth: true; spacing: 8
+                                                Label { text: "共享服务"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                Label { text: window.backendFor("opencode")?.ready === true ? "已连接" : "等待接入"; color: window.backendFor("opencode")?.ready === true ? Theme.success : Theme.inkMuted }
+                                            }
+                                            ColumnLayout {
+                                                visible: window.detailKind === "opencode" && host.openCodeTuiTabsSupported
+                                                Layout.fillWidth: true; spacing: 8
+                                                RowLayout {
+                                                    Layout.fillWidth: true; spacing: 8
+                                                    Label { text: "会话栏同步"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                    ActionButton {
+                                                        objectName: "openCodeTuiTabsAction"
+                                                        text: host.openCodeTuiTabsEnabled ? "停用会话栏同步" : "启用会话栏同步"
+                                                        enabled: host.bridgeReady && !host.busy && (host.openCodeTuiTabsEnabled || window.agentEnabled("opencode"))
+                                                        onClicked: host.setOpenCodeTuiTabs(!host.openCodeTuiTabsEnabled)
+                                                    }
+                                                }
+                                                Hint {
+                                                    Layout.fillWidth: true
+                                                    text: "将 App 新建的会话加入已连接同一服务且支持会话栏 API 的 OpenCode 会话栏，并显示原生运行状态。不会打开新窗口或切换当前标签。"
+                                                }
+                                            }
+                                            SoftSwitch {
+                                                id: codexSwitch
+                                                objectName: "codexPrestartSwitch"
+                                                visible: window.detailKind === "codex"
+                                                enabled: host.bridgeReady && !host.busy
+                                                marksProviderDirty: false
+                                                checked: host.codexEnabled
+                                                text: "启动 Host 时预启动 Codex 终端后端"
+                                                onToggled: if (checked !== host.codexEnabled) window.applyAgentSettings({codex: checked})
+                                            }
+                                            RowLayout {
+                                                visible: window.detailKind === "codex" && host.agents.some(a => a.kind === "codex" && a.terminalNeedsElevation === true)
+                                                Layout.fillWidth: true; spacing: 12
+                                                Hint { text: "系统 PATH 里其他 codex 抢先于 Orbis，终端接入无法生效"; Layout.fillWidth: true; color: Theme.warning }
+                                                ActionButton { text: "修复终端接入"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.enableCodexTerminal() }
+                                            }
+                                            SoftSwitch {
+                                                id: dshSwitch
+                                                objectName: "dshPrestartSwitch"
+                                                visible: window.detailKind === "dsh"
+                                                enabled: host.bridgeReady && !host.busy
+                                                marksProviderDirty: false
+                                                checked: host.dshEnabled
+                                                text: "启动 Host 时预启动 DeepSeek Harness"
+                                                onToggled: if (checked !== host.dshEnabled) window.applyAgentSettings({dsh: checked})
+                                            }
+                                            ColumnLayout {
+                                                visible: window.detailKind === "dsh"
+                                                Layout.fillWidth: true; spacing: 8
+                                                Label { text: "DeepSeek Web 启动链接（可选）"; color: Theme.inkMuted }
+                                                RowLayout {
+                                                    Layout.fillWidth: true; spacing: 8
+                                                    Field {
+                                                        id: dshWebUrlField
+                                                        objectName: "dshWebUrlField"
+                                                        Layout.fillWidth: true
+                                                        enabled: host.bridgeReady && !host.busy
+                                                        marksProviderDirty: false
+                                                        echoMode: TextInput.PasswordEchoOnEdit
+                                                        placeholderText: "http://127.0.0.1:3080/?token=..."
+                                                        Accessible.name: "DeepSeek Web 启动链接"
+                                                        Component.onCompleted: text = host.dshWebUrl
+                                                        Connections { target: host; function onChanged() { if (!dshWebUrlField.activeFocus) dshWebUrlField.text = host.dshWebUrl } }
+                                                    }
+                                                    ActionButton {
+                                                        objectName: "applyDshWebUrl"
+                                                        text: host.desiredRunning ? "应用并重新连接" : "保存链接"
+                                                        primary: true
+                                                        enabled: host.bridgeReady && !host.busy && dshWebUrlField.text.trim() !== host.dshWebUrl
+                                                        onClicked: window.applyAgentSettings({dshUrl: dshWebUrlField.text})
+                                                    }
+                                                }
+                                            }
+                                            RowLayout {
+                                                visible: window.detailKind === "kimiCode" && host.kimiCodeAvailable
+                                                Layout.fillWidth: true; spacing: 8
+                                                Label { text: "Web"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                Hint { objectName: "kimiCodeStatus"; text: window.kimiStatusText("kimiCode") }
+                                            }
+                                            RowLayout {
+                                                visible: window.detailKind === "kimiCodeDesktop" && host.kimiDesktopSupported
+                                                Layout.fillWidth: true; spacing: 8
+                                                Label { text: "Desktop"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                Hint { objectName: "kimiCodeDesktopStatus"; text: window.kimiStatusText("kimiCodeDesktop") }
+                                            }
+                                            RowLayout {
+                                                visible: Qt.platform.os === "osx" && window.detailKind === "pi"
+                                                Layout.fillWidth: true; spacing: 8
+                                                onVisibleChanged: if (!visible) piInfoBtn.expanded = false
+                                                SoftSwitch {
+                                                    id: piIntegrationSwitch
+                                                    objectName: "piIntegrationSwitch"
+                                                    Layout.fillWidth: true
+                                                    enabled: host.bridgeReady && !host.busy
+                                                    marksProviderDirty: false
+                                                    checked: host.piIntegrationEnabled
+                                                    text: "让终端里运行的 Pi 连接 Orbis"
+                                                    onToggled: if (checked !== host.piIntegrationEnabled) window.applyAgentSettings({piIntegration: checked})
+                                                }
+                                                InfoHintButton {
+                                                    id: piInfoBtn
+                                                    objectName: "piIntegrationInfo"
+                                                    Accessible.name: "Pi 接入说明"
+                                                }
+                                            }
+                                            Hint {
+                                                visible: Qt.platform.os === "osx" && window.detailKind === "pi" && piInfoBtn.expanded
+                                                text: "开启后终端里的 Pi 重启即可连上 Orbis；卸载 Host 前请先关闭。"
+                                                Layout.fillWidth: true
+                                            }
+                                            RowLayout {
+                                                objectName: "piCommandRow"
+                                                visible: window.detailKind === "pi" && ["installed", "available", "foreign"].includes(window.piAgent().terminalCommand)
+                                                Layout.fillWidth: true; spacing: 12
+                                                Hint { text: "终端命令 pi：" + (window.piAgent().terminalCommandDetail || ""); Layout.fillWidth: true }
+                                                ActionButton {
+                                                    visible: Qt.platform.os === "osx" && (window.piAgent().terminalCommand === "available" || window.piAgent().terminalCommand === "installed")
+                                                    text: window.piAgent().terminalCommand === "installed" ? "移除 pi 命令" : "安装 pi 命令"
+                                                    primary: window.piAgent().terminalCommand === "available"
+                                                    enabled: host.bridgeReady && !host.busy
+                                                    onClicked: host.piCommand(window.piAgent().terminalCommand === "installed" ? "remove" : "install")
+                                                }
+                                            }
+                                            RowLayout {
+                                                visible: window.detailKind === "claude"
+                                                Layout.fillWidth: true; spacing: 8
+                                                onVisibleChanged: if (!visible) claudeInfoBtn.expanded = false
+                                                SoftSwitch {
+                                                    id: claudeIntegrationSwitch
+                                                    objectName: "claudeIntegrationSwitch"
+                                                    Layout.fillWidth: true
+                                                    enabled: host.bridgeReady && !host.busy
+                                                    marksProviderDirty: false
+                                                    checked: host.claudeIntegrationEnabled
+                                                    text: "让终端里运行的 Claude Code 连接 Orbis"
+                                                    onToggled: if (checked !== host.claudeIntegrationEnabled) window.applyAgentSettings({claudeIntegration: checked})
+                                                }
+                                                InfoHintButton {
+                                                    id: claudeInfoBtn
+                                                    objectName: "claudeIntegrationInfo"
+                                                    Accessible.name: "Claude Code 接入说明"
+                                                }
+                                            }
+                                            Hint {
+                                                visible: window.detailKind === "claude" && claudeInfoBtn.expanded
+                                                text: "开启后自动安装插件（关闭即卸载），运行中的 Claude Code 执行 /reload-plugins 或重启即可连接（需 2.1.287+ 及 node）。"
+                                                Layout.fillWidth: true
+                                            }
+                                            // OPENCLAW-04/05: explicit local/remote mode; the mode, not the typed address, selects the connection.
+                                            ColumnLayout {
+                                                id: openClawCard
+                                                objectName: "openClawCard"
+                                                Layout.fillWidth: true; spacing: 12
+                                                visible: host.bridgeReady && !!host.openClaw.source && window.detailKind === "openclaw"
+                                                readonly property bool editable: host.openClaw.source === "file"
+                                                readonly property string savedUrl: host.openClaw.url || ""
+                                                readonly property string savedMode: savedUrl && !/^ws:\/\/(127\.0\.0\.1|\[::1\])(:\d+)?\/?$/.test(savedUrl) ? "remote" : "local"
+                                                readonly property string savedPort: { var m = /:(\d+)\/?$/.exec(savedUrl); return savedMode === "local" && savedUrl ? (m ? m[1] : "80") : "18789" }
+                                                readonly property string localAddress: savedUrl.indexOf("ws://[::1]") === 0 ? "[::1]" : "127.0.0.1"
+                                                readonly property string savedAccess: host.openClaw.access || "auto"
+                                                readonly property string savedAuth: host.openClaw.auth || "token"
+                                                readonly property bool hasSavedSecret: savedAuth === "password" ? !!host.openClaw.hasPassword : !!host.openClaw.hasToken
+                                                readonly property var accessIds: ["auto", "sessions", "admin"]
+                                                property string mode: "local"
+                                                property string access: "auto"
+                                                property string auth: "token"
+                                                property bool clearToken: false
+                                                readonly property string remoteUrl: { var t = clawUrl.text.trim(); return t && t.indexOf("://") < 0 ? "wss://" + t : t }
+                                                readonly property string endpoint: mode === "local"
+                                                    ? "ws://" + localAddress + (Number(clawPort.text) === 80 ? "" : ":" + Number(clawPort.text)) : remoteUrl
+                                                readonly property bool remoteInsecure: remoteUrl.length > 0 && !/^wss:\/\//i.test(remoteUrl)
+                                                readonly property bool valid: mode === "local"
+                                                    ? /^\d{1,5}$/.test(clawPort.text.trim()) && Number(clawPort.text) >= 1 && Number(clawPort.text) <= 65535
+                                                    : remoteUrl.length > 0 && !remoteInsecure
+                                                readonly property bool dirty: endpoint !== savedUrl || access !== savedAccess || auth !== savedAuth || clawToken.text.length > 0 || clearToken
+                                                readonly property string credentialLabel: auth === "password" ? "密码" : "令牌"
+                                                readonly property bool sameCredential: endpoint === savedUrl && auth === savedAuth && hasSavedSecret
+                                                function reset() {
+                                                    mode = savedMode
+                                                    access = savedAccess
+                                                    auth = savedAuth
+                                                    clearToken = false
+                                                    clawPort.text = savedPort
+                                                    clawUrl.text = savedMode === "remote" ? savedUrl : ""
+                                                    clawToken.clear()
+                                                }
+                                                function endpointEdited() {
+                                                    access = endpoint === savedUrl ? savedAccess : "auto"
+                                                    auth = endpoint === savedUrl ? savedAuth : "token"
+                                                    clearToken = false
+                                                    clawToken.clear()
+                                                }
+                                                function save() {
+                                                    host.saveOpenClaw(endpoint, clawToken.text, access, clearToken, auth)
+                                                    clawToken.clear()
+                                                }
+                                                onVisibleChanged: { reset(); if (!visible) { openClawInfoBtn.expanded = false; openClawAccessInfo.expanded = false } }
+                                                Component.onCompleted: reset()
+                                                Connections { target: host; function onOpenClawChanged() { openClawCard.reset() } }
+                                                RowLayout {
+                                                    Layout.fillWidth: true; spacing: 8
+                                                    Label { text: "连接方式"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                    Hint {
+                                                        objectName: "openClawState"
+                                                        text: window.openClawConnectionState(openClawCard.savedMode === "remote" ? "远程已连接" : "本机已连接")
+                                                        color: host.openClaw.invalid || !host.openClaw.url ? Theme.warning : window.openClawReady ? Theme.success : Theme.inkMuted
+                                                    }
+                                                    InfoHintButton {
+                                                        id: openClawInfoBtn
+                                                        objectName: "openClawInfo"
+                                                        Accessible.name: "OpenClaw 连接方式说明"
+                                                    }
+                                                }
+                                                Hint {
+                                                    visible: window.openClawRecovery.length > 0; Layout.fillWidth: true
+                                                    text: window.openClawRecovery
+                                                    color: Theme.warning
+                                                    wrapMode: Text.WordWrap
+                                                }
+                                                Hint {
+                                                    visible: openClawInfoBtn.expanded; Layout.fillWidth: true
+                                                    text: "手机仍连接 Orbis Host；只有 Host 连接 Gateway。\n本机填写回环端口。远程填写启用 TLS、可转发 WebSocket 的 wss:// 根地址。认证方式须与 Gateway 一致。首次接入或提高权限时，可能需要在 Gateway 端批准 Orbis Host。"
+                                                }
+                                                Hint {
+                                                    objectName: "openClawProblem"
+                                                    readonly property string detail: window.openClawProblem()[1]
+                                                    visible: detail.length > 0 && !host.resumePending; Layout.fillWidth: true
+                                                    text: detail + (host.openClawConnection.approvalId ? "\n申请编号：" + host.openClawConnection.approvalId : "")
+                                                    color: Theme.warning
+                                                }
+                                                ConnectionModePicker {
+                                                    objectName: "openClawMode"
+                                                    Layout.fillWidth: true
+                                                    options: ["本机", "远程"]
+                                                    currentIndex: openClawCard.mode === "remote" ? 1 : 0
+                                                    enabled: !host.busy && openClawCard.editable
+                                                    onPicked: function(i) {
+                                                        openClawCard.mode = i === 1 ? "remote" : "local"
+                                                        openClawCard.endpointEdited()
+                                                    }
+                                                }
+                                                Field { id: clawPort; objectName: "openClawPort"; visible: openClawCard.mode === "local"; Layout.fillWidth: true; enabled: !host.busy; readOnly: !openClawCard.editable; maximumLength: 5; inputMethodHints: Qt.ImhDigitsOnly; marksProviderDirty: false; placeholderText: "Gateway 端口（默认 18789）"; Accessible.name: "OpenClaw 本机 Gateway 端口"; onTextEdited: openClawCard.endpointEdited() }
+                                                Field { id: clawUrl; objectName: "openClawUrl"; visible: openClawCard.mode === "remote"; Layout.fillWidth: true; enabled: !host.busy; readOnly: !openClawCard.editable; maximumLength: 2048; marksProviderDirty: false; placeholderText: "wss://gateway.example.com"; Accessible.name: "OpenClaw 远程 Gateway 地址"; onTextEdited: openClawCard.endpointEdited() }
+                                                Hint { visible: openClawCard.mode === "remote" && openClawCard.remoteInsecure; text: "远程 Gateway 须使用 wss:// 加密连接。"; Layout.fillWidth: true; color: Theme.warning }
+                                                RowLayout {
+                                                    Layout.fillWidth: true; spacing: 8
+                                                    SoftComboBox {
+                                                        objectName: "openClawAuth"; Accessible.name: "OpenClaw 认证方式"
+                                                        Layout.preferredWidth: 146
+                                                        model: ["令牌认证", "密码认证"]
+                                                        currentIndex: openClawCard.auth === "password" ? 1 : 0
+                                                        enabled: !host.busy && openClawCard.editable
+                                                        onActivated: function(i) {
+                                                            openClawCard.auth = i === 1 ? "password" : "token"
+                                                            openClawCard.clearToken = false
+                                                            clawToken.clear()
+                                                        }
+                                                    }
+                                                    Field {
+                                                        id: clawToken; objectName: "openClawToken"
+                                                        visible: openClawCard.editable; Layout.fillWidth: true; enabled: !host.busy
+                                                        marksProviderDirty: false; maximumLength: 4096; echoMode: TextInput.Password
+                                                        inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                                                        placeholderText: openClawCard.clearToken ? "应用后清除" + openClawCard.credentialLabel
+                                                            : openClawCard.sameCredential ? "已保存" + openClawCard.credentialLabel + "，留空保留" : "Gateway " + openClawCard.credentialLabel
+                                                        Accessible.name: "OpenClaw Gateway " + openClawCard.credentialLabel
+                                                        onTextEdited: openClawCard.clearToken = false
+                                                    }
+                                                }
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    Label { text: "请求权限"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                    Hint {
+                                                        objectName: "openClawGrantedAccess"
+                                                        visible: host.desiredRunning && !!host.openClawConnection.granted
+                                                        text: host.openClawConnection.granted === "admin" ? "已授予：管理员"
+                                                            : host.openClawConnection.granted === "sessions" ? "已授予：会话读写" : "尚未授予"
+                                                    }
+                                                    InfoHintButton { id: openClawAccessInfo; Accessible.name: "OpenClaw 权限说明" }
+                                                }
+                                                Hint {
+                                                    visible: openClawAccessInfo.expanded; Layout.fillWidth: true
+                                                    text: "自动：本机使用 Gateway 默认权限，远程请求会话读写。\n管理员可配置 Gateway，并可能允许在默认工作区外创建会话。这是 Gateway 权限，不是电脑系统管理员；最终以 Gateway 授权为准。"
+                                                }
+                                                ConnectionModePicker {
+                                                    objectName: "openClawAccess"
+                                                    Accessible.name: "OpenClaw 请求权限"
+                                                    Layout.fillWidth: true
+                                                    options: ["自动", "会话读写", "管理员"]
+                                                    currentIndex: Math.max(0, openClawCard.accessIds.indexOf(openClawCard.access))
+                                                    enabled: !host.busy && openClawCard.editable
+                                                    onPicked: function(i) { openClawCard.access = openClawCard.accessIds[i] }
+                                                }
+                                                Hint { visible: !openClawCard.editable; text: "由环境变量配置" }
+                                                Flow {
+                                                    Layout.fillWidth: true; spacing: 8
+                                                    ActionButton {
+                                                        objectName: "applyOpenClaw"
+                                                        visible: openClawCard.editable
+                                                        text: host.desiredRunning ? "应用并重新连接" : "保存配置"
+                                                        enabled: !host.busy && openClawCard.dirty && openClawCard.valid
+                                                        loading: window.activityKinds.indexOf("openClaw") >= 0
+                                                        onClicked: {
+                                                            if (openClawCard.mode === "remote" && openClawCard.access === "admin"
+                                                                && (openClawCard.savedAccess !== "admin" || openClawCard.endpoint !== openClawCard.savedUrl)) openClawAdminConfirm.open()
+                                                            else openClawCard.save()
+                                                        }
+                                                    }
+                                                    ActionButton {
+                                                        objectName: "reconnectOpenClaw"; text: "重新连接"
+                                                        visible: !!host.openClaw.url && !host.openClaw.invalid && host.desiredRunning
+                                                        enabled: !host.busy && !openClawCard.dirty
+                                                        onClicked: host.reconnectOpenClaw()
+                                                    }
+                                                    ActionButton {
+                                                        objectName: "clearOpenClawToken"
+                                                        text: (openClawCard.clearToken ? "保留" : "清除已保存") + openClawCard.credentialLabel
+                                                        visible: openClawCard.editable && openClawCard.sameCredential
+                                                        enabled: !host.busy
+                                                        onClicked: { clawToken.clear(); openClawCard.clearToken = !openClawCard.clearToken }
+                                                    }
+                                                    ActionButton {
+                                                        objectName: "disableOpenClaw"; text: "移除连接配置"
+                                                        visible: openClawCard.editable && (!!host.openClaw.url || !!host.openClaw.invalid)
+                                                        enabled: !host.busy
+                                                        onClicked: { clawToken.clear(); host.saveOpenClaw("", "") }
+                                                    }
+                                                }
+                                                Flow {
+                                                    Layout.fillWidth: true; spacing: 8
+                                                    ActionButton {
+                                                        objectName: "openClawNativeSettings"; text: "Gateway 运行配置"
+                                                        enabled: !host.busy
+                                                        onClicked: openClawNativeDialog.open()
+                                                    }
+                                                    ActionButton {
+                                                        objectName: "openClawControlUi"; text: "打开 OpenClaw 控制台"
+                                                        enabled: !!openClawCard.savedUrl && !host.openClaw.invalid
+                                                        onClicked: Qt.openUrlExternally(openClawCard.savedUrl.replace(/^wss:/, "https:").replace(/^ws:/, "http:"))
+                                                    }
+                                                }
+                                            }
+                                            ColumnLayout {
+                                                id: hermesRemoteCard
+                                                objectName: "hermesRemoteCard"
+                                                Layout.fillWidth: true; spacing: 12
+                                                visible: host.bridgeReady && !!host.hermesRemote.source && window.detailKind === "hermes" && window.detailPowered
+                                                readonly property bool editable: host.hermesRemote.source === "file"
+                                                readonly property string savedMode: host.hermesRemote.host ? "remote" : "local"
+                                                property string mode: "local"
+                                                readonly property bool valid: mode === "local"
+                                                    || (hermesSshHost.text.trim().length > 0 && /^\d{1,5}$/.test(String(hermesSshPort.text || 22).trim())
+                                                        && Number(hermesSshPort.text || 22) >= 1 && Number(hermesSshPort.text || 22) <= 65535)
+                                                readonly property bool dirty: mode !== savedMode || !!host.hermesRemote.invalid
+                                                    || (mode === "remote" && (hermesSshHost.text.trim() !== (host.hermesRemote.host || "")
+                                                        || hermesSshPort.text.trim() !== String(host.hermesRemote.port || 22)
+                                                        || hermesSshProfile.text.trim() !== (host.hermesRemote.profile || "")))
+                                                function reset() {
+                                                    mode = savedMode
+                                                    hermesSshHost.text = host.hermesRemote.host || ""
+                                                    hermesSshPort.text = String(host.hermesRemote.port || 22)
+                                                    hermesSshProfile.text = host.hermesRemote.profile || ""
+                                                }
+                                                onVisibleChanged: { reset(); if (!visible) hermesInfoBtn.expanded = false }
+                                                Component.onCompleted: reset()
+                                                Connections { target: host; function onHermesRemoteChanged() { hermesRemoteCard.reset() } }
+                                                RowLayout {
+                                                    Layout.fillWidth: true; spacing: 8
+                                                    Label { text: "连接方式"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                    Hint {
+                                                        objectName: "hermesConnectionState"
+                                                        readonly property bool ready: window.backendFor("hermes")?.ready === true && host.desiredRunning
+                                                        readonly property string savedLabel: hermesRemoteCard.savedMode === "remote" ? "SSH 远程" : "本机"
+                                                        text: host.resumePending ? "正在重新连接" : ready ? savedLabel + "已连接" : "当前：" + savedLabel
+                                                        color: ready && !host.resumePending ? Theme.success : Theme.inkMuted
+                                                    }
+                                                    InfoHintButton {
+                                                        id: hermesInfoBtn
+                                                        objectName: "hermesRemoteInfo"
+                                                        Accessible.name: "Hermes 连接方式说明"
+                                                    }
+                                                }
+                                                Hint {
+                                                    visible: hermesInfoBtn.expanded; Layout.fillWidth: true
+                                                    text: "本机：使用这台电脑上的 Hermes CLI 与 Gateway。\nSSH 远程：通过免密 SSH 连接另一台主机上已运行的 Gateway（需支持 gateway attach，工作目录两端须以相同路径可访问）。"
+                                                }
+                                                ConnectionModePicker {
+                                                    objectName: "hermesMode"
+                                                    Layout.fillWidth: true
+                                                    options: ["本机", "SSH 远程"]
+                                                    currentIndex: hermesRemoteCard.mode === "remote" ? 1 : 0
+                                                    enabled: !host.busy && hermesRemoteCard.editable
+                                                    onPicked: function(i) { hermesRemoteCard.mode = i === 1 ? "remote" : "local" }
+                                                }
+                                                Field { id: hermesSshHost; objectName: "hermesSshHost"; visible: hermesRemoteCard.mode === "remote"; Layout.fillWidth: true; enabled: !host.busy; readOnly: !hermesRemoteCard.editable; maximumLength: 260; marksProviderDirty: false; placeholderText: "user@server 或 SSH 别名"; Accessible.name: "Hermes 远程 SSH 主机" }
+                                                RowLayout {
+                                                    visible: hermesRemoteCard.mode === "remote"
+                                                    Layout.fillWidth: true; spacing: 10
+                                                    Field { id: hermesSshPort; objectName: "hermesSshPort"; Layout.preferredWidth: 120; enabled: !host.busy; readOnly: !hermesRemoteCard.editable; maximumLength: 5; inputMethodHints: Qt.ImhDigitsOnly; marksProviderDirty: false; placeholderText: "22"; Accessible.name: "SSH 端口" }
+                                                    Field { id: hermesSshProfile; objectName: "hermesSshProfile"; Layout.fillWidth: true; enabled: !host.busy; readOnly: !hermesRemoteCard.editable; maximumLength: 64; marksProviderDirty: false; placeholderText: "Hermes profile（默认）"; Accessible.name: "远程 Hermes profile" }
+                                                }
+                                                Hint { visible: !!host.hermesRemote.invalid; text: "Hermes SSH 配置无效；请检查主机、端口和 profile。"; Layout.fillWidth: true; color: Theme.warning }
+                                                Hint { visible: !hermesRemoteCard.editable; text: "由 ORBIS_HERMES_SSH_* 环境变量配置" }
+                                                Flow {
+                                                    Layout.fillWidth: true; spacing: 8
+                                                    ActionButton {
+                                                        objectName: "applyHermesRemote"
+                                                        visible: hermesRemoteCard.editable
+                                                        text: host.desiredRunning ? "应用并重新连接" : "保存配置"
+                                                        enabled: !host.busy && hermesRemoteCard.dirty && hermesRemoteCard.valid
+                                                        loading: window.activityKinds.indexOf("hermesRemote") >= 0
+                                                        onClicked: hermesRemoteCard.mode === "remote"
+                                                            ? host.saveHermesRemote(hermesSshHost.text, Number(hermesSshPort.text || 22), hermesSshProfile.text)
+                                                            : host.saveHermesRemote("", 22, "")
+                                                    }
+                                                    ActionButton {
+                                                        objectName: "reconnectHermesRemote"; text: "重新连接 Host"
+                                                        visible: !!host.hermesRemote.host && host.desiredRunning
+                                                        enabled: !host.busy && !hermesRemoteCard.dirty
+                                                        onClicked: host.reconnectHermesRemote()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ColumnLayout {
+                                        id: twinSection
+                                        readonly property string twin: window.twinKind(window.detailKind)
+                                        readonly property var twinRow: window.agentRows.find(row => row.kind === twin) || null
+                                        readonly property var twinState: twinRow ? window.agentStatus(twinRow) : ({text: "", color: Theme.inkMuted})
+                                        visible: twinRow !== null
+                                        Layout.fillWidth: true; Layout.topMargin: 4; spacing: 12
+                                        Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
+                                        RowLayout {
+                                            Layout.fillWidth: true; spacing: 12
+                                            Hint { text: "共用供应商配置"; Layout.fillWidth: true }
+                                            AbstractButton {
+                                                id: twinChip
+                                                objectName: "twinAgentChip"
+                                                implicitHeight: 36
+                                                implicitWidth: twinChipRow.implicitWidth + 24
+                                                hoverEnabled: true
+                                                Accessible.name: (twinSection.twinRow ? twinSection.twinRow.label : "") + "，" + twinSection.twinState.text
+                                                onClicked: if (twinSection.twin) window.chooseAgent(twinSection.twin, 0)
+                                                background: Surface {
+                                                    anchors.fill: parent; anchors.margins: -6; margin: 6
+                                                    cornerRadius: 18; shadowScale: 0.35
+                                                    inset: twinChip.down; focused: twinChip.activeFocus; hovered: twinChip.hovered
+                                                }
+                                                contentItem: RowLayout {
+                                                    id: twinChipRow
+                                                    anchors.centerIn: parent; spacing: 8
+                                                    AgentMark { kind: twinSection.twin; width: 16; height: 16; visible: hasMark }
+                                                    Label { text: twinSection.twinRow ? twinSection.twinRow.label : ""; color: Theme.ink; font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
+                                                    Label { text: twinSection.twinState.text; color: twinSection.twinState.color; font.pixelSize: Theme.caption }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                        Hint { visible: host.busy; text: "正在处理供应商配置…"; Layout.fillWidth: true }
                     }
 
                     Card {
@@ -1132,9 +3533,8 @@ ApplicationWindow {
                         visible: window.page === 3; Layout.fillWidth: true
                         // HOST-LIVE-01: start parameters of the running service apply by reconnecting it; the button says so.
                         readonly property bool reconnects: host.desiredRunning && (relayField.text.trim().replace(/\/+$/, "") !== host.relayUrl
-                            || (nameField.text.trim().length > 0 && nameField.text.trim() !== host.hostName) || codexSwitch.checked !== host.codexEnabled
-                            || dshSwitch.checked !== host.dshEnabled || dshWebUrlField.text.trim() !== host.dshWebUrl)
-                        function load() { relayField.text = host.relayUrl; nameField.text = host.hostName; dshWebUrlField.text = host.dshWebUrl; startupSwitch.checked = host.autoStart; codexSwitch.checked = host.codexEnabled; dshSwitch.checked = host.dshEnabled; piIntegrationSwitch.checked = host.piIntegrationEnabled; claudeIntegrationSwitch.checked = host.claudeIntegrationEnabled }
+                            || (nameField.text.trim().length > 0 && nameField.text.trim() !== host.hostName))
+                        function load() { relayField.text = host.relayUrl; nameField.text = host.hostName; startupSwitch.checked = host.autoStart }
                         ColumnLayout {
                             anchors.fill: parent; spacing: 15
                             Heading { text: "外观" }
@@ -1199,39 +3599,49 @@ ApplicationWindow {
 
                             Label { text: "电脑名称"; color: Theme.inkMuted }
                             Field { id: nameField; enabled: host.bridgeReady && !host.busy; Layout.fillWidth: true; maximumLength: 80 }
-                            SoftSwitch { id: codexSwitch; enabled: host.bridgeReady && !host.busy; text: "启动 Host 时预启动 Codex 终端后端" }
-                            SoftSwitch { id: dshSwitch; enabled: host.bridgeReady && !host.busy; text: "启动 Host 时预启动 DeepSeek Harness" }
-                            SoftSwitch { id: piIntegrationSwitch; enabled: host.bridgeReady && !host.busy; visible: Qt.platform.os === "osx"; text: "让终端里运行的 Pi 连接 Orbis" }
-                            Hint { visible: Qt.platform.os === "osx"; text: "会在 Pi 的 settings.json 里追加 Orbis 扩展，不影响你已有的扩展；已在运行的 Pi 需重启后才会连接。删除 Orbis Host 前请先关闭此项（终端命令 pi 也会一并移除）。"; Layout.fillWidth: true }
-                            SoftSwitch { id: claudeIntegrationSwitch; enabled: host.bridgeReady && !host.busy; text: "让终端里运行的 Claude Code 连接 Orbis" }
-                            Hint { text: "安装或首次打开 Host 时自动安装 Orbis 插件；未安装 Claude Code 时跳过，安装后重新打开 Host 即可。关闭此项会卸载插件，更新 Host 会保留关闭状态。需要 Claude Code 2.1.287 或更新版本，以及 PATH 中的 node。已在运行的 Claude Code 需执行 /reload-plugins 或重启。"; Layout.fillWidth: true }
-                            RowLayout {
-                                objectName: "piCommandRow"
-                                visible: ["installed", "available", "foreign"].includes(window.piAgent().terminalCommand)
-                                Layout.fillWidth: true; spacing: 12
-                                Hint { text: "终端命令 pi：" + (window.piAgent().terminalCommandDetail || ""); Layout.fillWidth: true }
-                                ActionButton {
-                                    visible: Qt.platform.os === "osx" && (window.piAgent().terminalCommand === "available" || window.piAgent().terminalCommand === "installed")
-                                    text: window.piAgent().terminalCommand === "installed" ? "移除 pi 命令" : "安装 pi 命令"
-                                    primary: window.piAgent().terminalCommand === "available"
-                                    enabled: host.bridgeReady && !host.busy
-                                    onClicked: host.piCommand(window.piAgent().terminalCommand === "installed" ? "remove" : "install")
-                                }
-                            }
-                            RowLayout {
-                                visible: host.agents.some(a => a.kind === "codex" && a.terminalNeedsElevation === true)
-                                Layout.fillWidth: true; spacing: 12
-                                Hint { text: "系统 PATH 里其他 codex 抢先于 Orbis，终端接入无法生效"; Layout.fillWidth: true; color: Theme.warning }
-                                ActionButton { text: "修复终端接入"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.enableCodexTerminal() }
-                            }
                             Heading { text: "中继服务器"; Layout.topMargin: 10 }
                             Field { id: relayField; enabled: host.bridgeReady && !host.busy; Layout.fillWidth: true; placeholderText: "wss://服务器地址/relay" }
-                            Label { text: "DeepSeek Web 启动链接（可选）"; color: Theme.inkMuted }
-                            Field { id: dshWebUrlField; enabled: host.bridgeReady && !host.busy; Layout.fillWidth: true; echoMode: TextInput.PasswordEchoOnEdit; placeholderText: "http://127.0.0.1:3080/?token=..."; Accessible.name: "DeepSeek Web 启动链接" }
-                            ActionButton { objectName: "applySettings"; text: settingsPane.reconnects ? "应用并重新连接" : "应用设置"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.saveSettings(relayField.text, host.autoStart, codexSwitch.checked, nameField.text, dshSwitch.checked, dshWebUrlField.text, piIntegrationSwitch.checked, claudeIntegrationSwitch.checked) }
+                            ActionButton { objectName: "applySettings"; text: settingsPane.reconnects ? "应用并重新连接" : "应用设置"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.saveSettings(relayField.text, host.autoStart, host.codexEnabled, nameField.text, host.dshEnabled, host.dshWebUrl, host.piIntegrationEnabled, host.claudeIntegrationEnabled, "") }
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
-                            RowLayout { spacing: 10; ActionButton { text: "检查更新"; onClicked: host.checkUpdates() } ActionButton { text: "更新 Host"; visible: host.message.indexOf("点击“更新 Host”") >= 0; onClicked: host.updateHost() } ActionButton { text: "打开下载页"; onClicked: host.openDownloads() } Hint { text: "v" + host.version } }
-                            DownloadBar { visible: host.downloadReceived >= 0; label: host.downloadLabel || "Host 更新"; received: host.downloadReceived; total: host.downloadTotal; Layout.fillWidth: true }
+                            Heading { text: "支持 Orbis"; Layout.topMargin: 8 }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 12
+                                Label { text: "在 GitHub 上为 Orbis 点 Star"; color: Theme.ink; font.pixelSize: Theme.body; Layout.fillWidth: true }
+                                ActionButton {
+                                    objectName: "settingsGithubStarButton"
+                                    symbol: "star.fill"
+                                    primary: host.githubStarState !== "starred"
+                                    loading: host.githubStarState === "starring"
+                                    enabled: host.githubStarState !== "starring"
+                                    text: host.githubStarState === "starring" ? "正在 Star…"
+                                        : host.githubStarState === "starred" ? "已 Star · 感谢支持"
+                                        : host.githubStarState === "web" ? "打开 GitHub"
+                                        : "Star on GitHub"
+                                    onClicked: host.starOnGitHub()
+                                }
+                            }
+                            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
+                            Heading { text: "版本与更新"; Layout.topMargin: 8 }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 10
+                                ActionButton { objectName: "settingsCheckUpdateButton"; text: "检查更新"; enabled: !host.hostUpdating && !host.exiting; onClicked: host.checkUpdates() }
+                                ActionButton {
+                                    objectName: "settingsUpdateHostButton"
+                                    visible: host.hostUpdateAvailable
+                                    primary: true
+                                    loading: host.hostUpdating
+                                    enabled: !host.hostUpdating && !host.exiting
+                                    text: host.hostUpdating ? "正在升级…" : "立即升级 v" + host.hostUpdateVersion
+                                    onClicked: host.updateHost()
+                                }
+                                ActionButton { text: "打开下载页"; onClicked: host.openDownloads() }
+                                Hint {
+                                    objectName: "settingsHostVersionHint"
+                                    text: host.hostUpdateAvailable ? "v" + host.version + " → v" + host.hostUpdateVersion : "v" + host.version
+                                    color: host.hostUpdateAvailable ? Theme.warning : Theme.inkMuted
+                                }
+                                Item { Layout.fillWidth: true }
+                            }
                         }
                     }
 
@@ -1248,33 +3658,6 @@ ApplicationWindow {
                         Card {
                             Layout.fillWidth: true
                             ColumnLayout {
-                                anchors.fill: parent; spacing: 12
-                                Heading { text: "Codex 桌面版接入" }
-                                RowLayout {
-                                    Layout.fillWidth: true; spacing: 10
-                                    StatusDot { color: window.codexDesktopColor(); idle: window.codexDesktopState() === "closed" }
-                                    Label { text: window.codexDesktopLabel(); color: window.codexDesktopColor(); font.pixelSize: Theme.body; font.weight: Font.DemiBold }
-                                }
-                                Hint { text: window.codexDesktopReason(); Layout.fillWidth: true }
-                            }
-                        }
-                        Card {
-                            objectName: "dshDesktopAttach"
-                            Layout.fillWidth: true
-                            ColumnLayout {
-                                anchors.fill: parent; spacing: 12
-                                Heading { text: "DeepSeek 桌面版接入" }
-                                RowLayout {
-                                    Layout.fillWidth: true; spacing: 10
-                                    StatusDot { color: window.dshDesktopColor(); idle: window.dshDesktopState() === "closed" }
-                                    Label { text: window.dshDesktopLabel(); color: window.dshDesktopColor(); font.pixelSize: Theme.body; font.weight: Font.DemiBold }
-                                }
-                                Hint { text: window.dshDesktopReason(); Layout.fillWidth: true }
-                            }
-                        }
-                        Card {
-                            Layout.fillWidth: true
-                            ColumnLayout {
                                 anchors.fill: parent; spacing: 16
                                 Heading { text: "本次运行日志" }
                                 Loader {
@@ -1286,7 +3669,143 @@ ApplicationWindow {
                             }
                         }
                     }
+                    Loader {
+                        active: window.page === 5
+                        visible: window.page === 5
+                        Layout.fillWidth: true
+                        sourceComponent: ResourceManagerView {
+                            activePolling: window.visible && window.page === 5
+                        }
+                    }
+
+                    ExtensionsPane {
+                        id: extensionsPane
+                        controller: host
+                        visible: window.page === 6
+                        Layout.fillWidth: true
+                    }
                     Item { Layout.preferredHeight: 30 }
+                }
+            }
+        }
+    }
+    // HOST-UPDATE-PROMPT-01: proactive low-intrusion floating upgrade card across all pages.
+    Item {
+        id: hostUpdatePromptCard
+        objectName: "hostUpdatePromptCard"
+        visible: host.hostUpdatePromptVisible
+        z: 51
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 28
+        width: 344
+        implicitHeight: updatePromptContent.implicitHeight + 36
+        height: implicitHeight
+        Accessible.role: Accessible.Pane
+        Accessible.name: "发现新版本 v" + host.hostUpdateVersion
+        Surface {
+            anchors.fill: parent; anchors.margins: -14; margin: 14
+            cornerRadius: Theme.radiusLg; surface: Theme.surfaceBase; shadowScale: 1.0
+        }
+        ColumnLayout {
+            id: updatePromptContent
+            anchors.fill: parent; anchors.margins: 18; spacing: 10
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                SymbolIcon { name: "download"; color: Theme.accent; Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
+                Heading { objectName: "hostUpdatePromptTitle"; text: "发现新版本 v" + host.hostUpdateVersion; Layout.fillWidth: true }
+                SoftToolButton {
+                    objectName: "hostUpdatePromptDismiss"
+                    symbol: "close"
+                    implicitWidth: 32; implicitHeight: 32
+                    enabled: !host.hostUpdating && !host.exiting
+                    Accessible.name: "关闭更新提醒"
+                    onClicked: host.dismissHostUpdatePrompt()
+                }
+            }
+            Hint {
+                objectName: "hostUpdatePromptSummary"
+                Layout.fillWidth: true
+                text: "当前版本 v" + host.version + "，点击升级将自动校验安装包并完成替换。"
+            }
+            RowLayout {
+                Layout.fillWidth: true; Layout.topMargin: 4; spacing: 8
+                ActionButton {
+                    objectName: "hostUpdatePromptAction"
+                    Layout.fillWidth: true
+                    primary: true
+                    symbol: "download"
+                    loading: host.hostUpdating
+                    enabled: !host.hostUpdating && !host.exiting
+                    text: host.hostUpdating ? "正在升级…" : "立即升级"
+                    onClicked: host.updateHost()
+                }
+                ActionButton {
+                    objectName: "hostUpdatePromptLater"
+                    enabled: !host.hostUpdating && !host.exiting
+                    text: "稍后"
+                    onClicked: host.deferHostUpdatePrompt()
+                }
+            }
+        }
+    }
+    // HOST-STAR-02: low-intrusion floating GitHub Star prompt once Host is activated, paired and connected.
+    Item {
+        id: githubStarPromptCard
+        objectName: "githubStarPromptCard"
+        visible: host.githubStarPromptVisible && !host.hostUpdatePromptVisible
+        z: 50
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 28
+        width: 332
+        implicitHeight: starPromptContent.implicitHeight + 36
+        height: implicitHeight
+        Accessible.role: Accessible.Pane
+        Accessible.name: "在 GitHub 上为 Orbis 点 Star"
+        Surface {
+            anchors.fill: parent; anchors.margins: -14; margin: 14
+            cornerRadius: Theme.radiusLg; surface: Theme.surfaceBase; shadowScale: 1.0
+        }
+        ColumnLayout {
+            id: starPromptContent
+            anchors.fill: parent; anchors.margins: 18; spacing: 10
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                SymbolIcon { name: "star.fill"; color: Theme.warning; Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
+                Heading { text: "喜欢 Orbis 吗？"; Layout.fillWidth: true }
+                SoftToolButton {
+                    objectName: "githubStarPromptDismiss"
+                    symbol: "close"
+                    implicitWidth: 32; implicitHeight: 32
+                    enabled: host.githubStarState !== "starring"
+                    Accessible.name: "关闭提醒"
+                    onClicked: host.dismissGitHubStarPrompt()
+                }
+            }
+            Hint {
+                Layout.fillWidth: true
+                text: "Orbis 是开源项目，点个 Star 能帮更多开发者发现它。"
+            }
+            RowLayout {
+                Layout.fillWidth: true; Layout.topMargin: 4; spacing: 8
+                ActionButton {
+                    objectName: "githubStarPromptAction"
+                    Layout.fillWidth: true
+                    primary: true
+                    symbol: "star.fill"
+                    loading: host.githubStarState === "starring"
+                    enabled: host.githubStarState !== "starring"
+                    text: host.githubStarState === "starring" ? "正在 Star…"
+                        : host.githubStarState === "web" ? "打开 GitHub"
+                        : "Star on GitHub"
+                    onClicked: host.starOnGitHub()
+                }
+                ActionButton {
+                    objectName: "githubStarPromptLater"
+                    enabled: host.githubStarState !== "starring"
+                    text: "稍后"
+                    onClicked: host.deferGitHubStarPrompt()
                 }
             }
         }
@@ -1318,12 +3837,13 @@ ApplicationWindow {
         onRejected: host.cancelExit()
     }
     SoftDialog {
-        id: hostUpdateDialog; objectName: "hostUpdateDialog"; title: "安装新版 Host？"
+        id: hostUpdateDialog; objectName: "hostUpdateDialog"
+        title: host.hostUpdateVersion.length > 0 ? "升级到 Orbis Host v" + host.hostUpdateVersion + "？" : "安装新版 Host？"
         anchors.centerIn: parent; modal: true; width: 500
         closePolicy: Popup.CloseOnEscape
         ColumnLayout { width: parent.width; spacing: 12
             Hint { text: "下载完成后将断开手机连接，停止 Host 管理的后台并退出。DeepSeek Web 中的任务会中断。"; Layout.fillWidth: true }
-            Hint { visible: Qt.platform.os === "osx"; text: "退出后会打开更新包，请将新版拖入 Applications 替换。"; Layout.fillWidth: true }
+            Hint { visible: Qt.platform.os === "osx"; text: "退出后将自动校验并替换当前应用，完成后重新打开 Orbis；若安装目录无写入权限则打开更新包。"; Layout.fillWidth: true }
         }
         footer: SoftDialogButtons {
             ActionButton { objectName: "cancelHostUpdate"; text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
@@ -1391,6 +3911,72 @@ ApplicationWindow {
         Label { width: parent.width; text: "连接会立即失效。"; wrapMode: Text.WordWrap }
         onAccepted: host.revoke(window.revokeId)
     }
+    Timer { id: agentFeedbackExpiry; interval: 4000; onTriggered: window.agentFeedback = ({}) }
+    Connections {
+        target: host
+        function onAgentWriteFeedback(kinds, status, revision) {
+            if (status === "enabled") return
+            window.agentFeedback = {kinds: kinds, status: status, revision: revision}
+            agentFeedbackExpiry.restart()
+        }
+        function onAgentReviewsRequested(kinds, reviews, revision) {
+            disableAgentDialog.kinds = kinds
+            disableAgentDialog.reviews = reviews
+            disableAgentDialog.revision = revision
+            disableAgentDialog.open()
+        }
+        function onPaired() { if (pairDialog.opened) pairDialog.accept() }
+    }
+    SoftDialog {
+        id: disableAgentDialog; objectName: "disableAgentDialog"; anchors.centerIn: parent; modal: true; width: 430
+        property var kinds: []
+        property var reviews: []
+        property double revision: -1
+        title: kinds.length > 1 ? "停用 " + kinds.length + " 个 Agent？" : "停用 " + (window.agentRows.find(row => row.kind === kinds[0])?.label || "Agent") + "？"
+        contentItem: ScrollView {
+            implicitHeight: Math.min(360, reviewDetails.implicitHeight + 6)
+            contentWidth: availableWidth
+            ColumnLayout {
+                id: reviewDetails
+                width: parent.width; spacing: 10
+                Hint { text: "这些会话将不再同步到 Orbis，电脑上照常运行。"; Layout.fillWidth: true }
+                Hint { visible: disableAgentDialog.kinds.length > 1; text: disableAgentDialog.kinds.map(kind => window.agentRows.find(row => row.kind === kind)?.label || kind).join("、"); Layout.fillWidth: true }
+                Repeater {
+                    model: disableAgentDialog.reviews
+                    delegate: ColumnLayout {
+                        id: reviewGroup
+                        required property var modelData
+                        Layout.fillWidth: true; spacing: 4
+                        Hint { text: window.agentRows.find(row => row.kind === reviewGroup.modelData.kind)?.label || reviewGroup.modelData.kind; visible: disableAgentDialog.reviews.length > 1; Layout.fillWidth: true }
+                        Repeater { model: reviewGroup.modelData.sessions || []; delegate: Label { required property string modelData; text: "• " + modelData; textFormat: Text.PlainText; color: Theme.ink; wrapMode: Text.Wrap; Layout.fillWidth: true } }
+                        Hint { visible: reviewGroup.modelData.total > reviewGroup.modelData.sessions.length; text: "另外 " + (reviewGroup.modelData.total - reviewGroup.modelData.sessions.length) + " 个" }
+                    }
+                }
+                Hint { visible: host.agentEnablement.revision !== disableAgentDialog.revision; text: "设置已变化，请重新发起停用。"; color: Theme.warning }
+            }
+        }
+        footer: SoftDialogButtons {
+            ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+            ActionButton { text: "停用"; danger: true; enabled: window.canEditAgent && disableAgentDialog.reviews.length > 0 && host.agentEnablement.revision === disableAgentDialog.revision; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole }
+            onAccepted: disableAgentDialog.accept(); onRejected: disableAgentDialog.reject()
+        }
+        onAccepted: host.confirmAgentReviews()
+        onRejected: host.dismissAgentReviews()
+    }
+    SoftDialog {
+        id: agentProviderConfirm; anchors.centerIn: parent; modal: true; width: 430
+        property var profile: null
+        property string group: ""
+        readonly property bool fresh: !!profile && window.detailProviderGroup === group && window.detailPowered && !window.detailChange && host.providerKind === group && host.providers.some(row => row.id === profile.id && row.name === profile.name && !row.enabled)
+        title: "切换到 " + (profile ? profile.name : "") + "？"
+        contentItem: Hint { text: "已有会话可能需要重新打开。"; width: parent.width }
+        footer: SoftDialogButtons {
+            ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+            ActionButton { text: "切换"; primary: true; enabled: agentProviderConfirm.fresh && !host.busy; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole }
+            onAccepted: agentProviderConfirm.accept(); onRejected: agentProviderConfirm.reject()
+        }
+        onAccepted: if (fresh && !host.busy) host.switchProvider(profile.id, true)
+    }
     SoftDialog {
         id: restartDshDialog; title: "重启 DSH Server？"; anchors.centerIn: parent; modal: true; width: 480
         contentItem: Hint { text: "重启会断开 DSH 网页和相关会话连接，正在生成的回复可能中断。完成后从 Host 重新打开网页工作台。手动配置的外部服务需在原启动位置重启。"; width: parent.width }
@@ -1402,10 +3988,44 @@ ApplicationWindow {
         onAccepted: host.restartDshServer()
     }
     SoftDialog {
+        id: agentEntryDialog
+        objectName: "agentEntryDialog"
+        property string kind: ""
+        property string error: ""
+        title: "指定 " + window.agentName(kind) + " 路径"
+        anchors.centerIn: parent; modal: true; width: 540
+        closePolicy: window.activityKinds.indexOf("agentEntry") >= 0 ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onOpened: agentEntryPath.forceActiveFocus()
+        Connections {
+            target: host
+            function onAgentEntryFinished(kind, error) {
+                if (!agentEntryDialog.visible || agentEntryDialog.kind !== kind) return
+                if (error) agentEntryDialog.error = error
+                else agentEntryDialog.close()
+            }
+        }
+        ColumnLayout { width: parent.width; spacing: 12
+            Hint {
+                Layout.fillWidth: true
+                readonly property string cli: agentEntryDialog.kind
+                text: "在终端运行 " + (Qt.platform.os === "windows" ? "where.exe " : "command -v ") + cli + "，粘贴返回的 CLI 绝对路径。"
+            }
+            Field { id: agentEntryPath; objectName: "agentEntryPath"; Layout.fillWidth: true; marksProviderDirty: false; placeholderText: "CLI 绝对路径"; enabled: !host.busy; onTextEdited: agentEntryDialog.error = "" }
+            Hint { visible: !!agentEntryDialog.error; text: agentEntryDialog.error; Layout.fillWidth: true; color: Theme.warning }
+            Hint { visible: host.desiredRunning; text: "应用时会短暂断开 Host。"; Layout.fillWidth: true }
+        }
+        footer: SoftDialogActions {
+            Item { Layout.fillWidth: true }
+            ActionButton { text: "恢复自动检测"; visible: !!host.agentEntryOverrides[agentEntryDialog.kind]; enabled: host.bridgeReady && !host.busy; onClicked: { agentEntryDialog.error = ""; host.selectAgentEntry(agentEntryDialog.kind, "") } }
+            ActionButton { text: "取消"; enabled: !host.busy; onClicked: agentEntryDialog.close() }
+            ActionButton { text: "验证并保存"; primary: true; enabled: host.bridgeReady && !host.busy && !!agentEntryPath.text.trim(); loading: window.activityKinds.indexOf("agentEntry") >= 0; onClicked: { agentEntryDialog.error = ""; host.selectAgentEntry(agentEntryDialog.kind, agentEntryPath.text.trim()) } }
+        }
+    }
+    SoftDialog {
         id: installDialog; objectName: "agentInstallDialog"; title: (window.installAgentData.installed ? "更新 " : "安装 ") + window.agentName(window.installKind) + " 到最新版本"; anchors.centerIn: parent; modal: true; width: 540
         footer: SoftDialogButtons { ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole } ActionButton { objectName: "confirmAgentInstall"; text: (window.installAgentData.installed ? "更新" : "安装") + (host.desiredRunning ? "并重新连接" : "到最新版本"); enabled: !host.busy; primary: true; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole } onAccepted: installDialog.accept(); onRejected: installDialog.reject() }
         ColumnLayout { width: parent.width; spacing: 12
-            Hint { text: "当前 " + (window.installAgentData.version || "未安装") + "，最新 " + (window.installAgentData.latestVersion || "未知"); Layout.fillWidth: true }
+            Hint { text: "当前 " + (window.installAgentData.version || "未安装") + "，目标 " + (window.installAgentData.recommendedVersion || window.installAgentData.latestVersion || "最新兼容版本"); Layout.fillWidth: true }
             Hint { visible: !!window.installAgentData.compatibilityNote; text: window.installAgentData.compatibilityNote || ""; Layout.fillWidth: true }
             Hint { visible: host.desiredRunning && host.runtimeCount > 0; text: "手机上 " + host.runtimeCount + " 个会话会暂时断开"; Layout.fillWidth: true; color: Theme.warning }
         }
@@ -1415,8 +4035,15 @@ ApplicationWindow {
         id: batchInstallDialog; title: "全部更新到最新版本"; anchors.centerIn: parent; modal: true; width: 540
         footer: SoftDialogButtons { ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole } ActionButton { text: host.desiredRunning ? "全部更新并重新连接" : "全部更新到最新版本"; primary: true; enabled: !host.busy; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole } onAccepted: batchInstallDialog.accept(); onRejected: batchInstallDialog.reject() }
         ColumnLayout { width: parent.width; spacing: 12
-            Repeater { model: window.batchAgentTargets(); delegate: Hint { required property var modelData; text: window.agentName(modelData.kind) + " → 最新兼容版本"; Layout.fillWidth: true } }
-            DownloadBar { visible: host.downloadReceived >= 0; label: window.agentName(host.agentInstallKind) + " 下载"; received: host.downloadReceived; total: host.downloadTotal; Layout.fillWidth: true }
+            Repeater {
+                model: window.batchAgentTargets()
+                delegate: Hint {
+                    required property var modelData
+                    readonly property string targetVer: window.formatVersion(window.agentTargetVersion(modelData.kind))
+                    text: window.agentName(modelData.kind) + " → " + (targetVer || "最新兼容版本")
+                    Layout.fillWidth: true
+                }
+            }
             Hint { visible: host.desiredRunning && host.runtimeCount > 0; text: "手机上 " + host.runtimeCount + " 个会话会暂时断开"; Layout.fillWidth: true; color: Theme.warning }
         }
         onAccepted: host.installAllAgents("update")
@@ -1451,11 +4078,11 @@ ApplicationWindow {
                 }
                 Label { text: "名称"; color: Theme.inkMuted }
                 Field { id: providerName; objectName: "providerName"; Layout.fillWidth: true; maximumLength: 80; placeholderText: "例如：工作账号 / 自建 API" }
-                Label { text: "供应商标识"; visible: window.providerDraft.kind === "pi" || providerDetails.checked; color: Theme.inkMuted }
-                Field { id: providerKey; visible: window.providerDraft.kind === "pi" || providerDetails.checked; Layout.fillWidth: true; maximumLength: 128; placeholderText: "custom"; enabled: window.providerDraft.kind !== "pi" || !!window.providerDraft.create }
-                Hint { visible: window.providerDraft.kind === "pi"; text: window.providerDraft.create ? "标识对应 models.json 的节点；保存后不可修改。" : "标识固定；修改名称不会更改模型引用。"; Layout.fillWidth: true }
+                Label { text: "供应商标识"; visible: ProviderFlow.ownsKey(window.providerDraft.kind) || providerDetails.checked; color: Theme.inkMuted }
+                Field { id: providerKey; visible: ProviderFlow.ownsKey(window.providerDraft.kind) || providerDetails.checked; Layout.fillWidth: true; maximumLength: 128; placeholderText: "custom"; enabled: !ProviderFlow.ownsKey(window.providerDraft.kind) || !!window.providerDraft.create }
+                Hint { visible: ProviderFlow.ownsKey(window.providerDraft.kind); text: window.providerDraft.create ? "标识对应 " + ProviderFlow.nativeFile(window.providerDraft.kind) + " 的节点；保存后不可修改。" : "标识固定；修改名称不会更改模型引用。"; Layout.fillWidth: true }
                 Label { text: "ChatGPT 登录来源"; visible: window.officialProvider && window.providerDraft.kind === "codex"; color: Theme.inkMuted }
-                SoftComboBox { id: providerAccount; visible: window.officialProvider && window.providerDraft.kind === "codex"; Layout.fillWidth: true; textRole: "label"; valueRole: "id"; model: [] }
+                ProviderComboBox { id: providerAccount; visible: window.officialProvider && window.providerDraft.kind === "codex"; Layout.fillWidth: true; textRole: "label"; valueRole: "id"; model: [] }
                 RowLayout { visible: window.officialProvider && window.providerDraft.kind === "codex"; Layout.fillWidth: true
                     ActionButton { text: "管理账号"; enabled: !host.busy; onClicked: { host.oauthAccount("list"); oauthDialog.open() } }
                 }
@@ -1479,7 +4106,7 @@ ApplicationWindow {
                     Field { id: providerWebsite; Layout.fillWidth: true; placeholderText: "供应商网站" }
                     Field { id: providerNotes; Layout.fillWidth: true; placeholderText: "备注"; maximumLength: 4000 }
                 }
-                SoftSwitch { id: providerAddToLive; text: window.providerDraft.kind === "pi" ? "保存后立即启用" : "没有当前供应商时自动启用"; visible: !!window.providerDraft.create }
+                SoftSwitch { id: providerAddToLive; text: ProviderFlow.ownsKey(window.providerDraft.kind) ? "保存后立即启用" : "没有当前供应商时自动启用"; visible: !!window.providerDraft.create }
                 RowLayout { visible: window.providerDraft.kind === "codex"; Layout.fillWidth: true
                     SoftSwitch { id: providerCommon; text: "使用 Codex 通用配置" }
                     Item { Layout.fillWidth: true }
@@ -1498,50 +4125,50 @@ ApplicationWindow {
                     Field { id: providerApiKey; objectName: "providerApiKey"; visible: !window.officialProvider; Layout.fillWidth: true; placeholderText: "API Key；已有环境变量认证会保留"; echoMode: TextInput.PasswordEchoOnEdit }
                     ColumnLayout { visible: window.providerDraft.kind === "claude"; Layout.fillWidth: true; spacing: 8
                         Label { text: "认证字段"; visible: !window.officialProvider; color: Theme.inkMuted }
-                        SoftComboBox { id: claudeCredential; visible: !window.officialProvider; Layout.fillWidth: true; model: ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] }
+                        ProviderComboBox { id: claudeCredential; visible: !window.officialProvider; Layout.fillWidth: true; model: ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] }
                         Field { id: claudeHaiku; Layout.fillWidth: true; placeholderText: "Haiku 模型 ID（留空使用原生默认）" }
                         Field { id: claudeSonnet; Layout.fillWidth: true; placeholderText: "Sonnet 模型 ID（留空使用原生默认）" }
                         Field { id: claudeOpus; Layout.fillWidth: true; placeholderText: "Opus 模型 ID（留空使用原生默认）" }
                     }
-                    Label { text: "默认模型"; visible: window.providerDraft.kind !== "pi"; color: Theme.inkMuted }
-                    RowLayout { visible: window.providerDraft.kind !== "pi"; Layout.fillWidth: true; spacing: 12
+                    Label { text: "默认模型"; visible: !ProviderFlow.ownsKey(window.providerDraft.kind); color: Theme.inkMuted }
+                    RowLayout { visible: !ProviderFlow.ownsKey(window.providerDraft.kind); Layout.fillWidth: true; spacing: 12
                         Field { id: providerModel; objectName: "providerDefaultModel"; Layout.fillWidth: true; placeholderText: "填写模型 ID，或从模型列表选择" }
                         ActionButton { objectName: "fetchDefaultModel"; text: host.providerModelsLoading ? "获取中…" : "获取模型列表"; visible: window.providerDraft.kind === "codex" && !window.officialProvider; enabled: !host.busy && !host.providerModelsLoading && providerUrl.text.trim().length > 0; onClicked: window.requestProviderModels(-2) }
                     }
                     RowLayout { visible: window.providerDraft.kind === "codex"; Layout.fillWidth: true
                         Label { text: "思考档位"; color: Theme.inkMuted }
-                        SoftComboBox { id: codexReasoning; objectName: "codexReasoning"; Layout.fillWidth: true; model: ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] }
+                        ProviderComboBox { id: codexReasoning; objectName: "codexReasoning"; Layout.fillWidth: true; model: ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] }
                     }
                     Label { text: "接口格式"; visible: !window.officialProvider; color: Theme.inkMuted }
-                    SoftComboBox { id: providerApi; visible: !window.officialProvider; Layout.fillWidth: true; model: [] }
+                    ProviderComboBox { id: providerApi; visible: !window.officialProvider; Layout.fillWidth: true; model: [] }
                     Hint { visible: window.providerDraft.kind === "codex" && !window.officialProvider && providerApi.currentText !== "openai-responses"; text: "需要已有的 Codex 本地 API 转换配置"; Layout.fillWidth: true }
                     SoftSwitch { id: providerProxyDetails; marksProviderDirty: false; text: "接口兼容与推理参数"; visible: window.providerDraft.kind === "codex" && !window.officialProvider }
                     ColumnLayout { visible: window.providerDraft.kind === "codex" && providerProxyDetails.checked; Layout.fillWidth: true; spacing: 8
                         SoftSwitch { id: providerFullUrl; text: "使用完整 API 端点地址" }
                         RowLayout { Layout.fillWidth: true
                             Label { text: "会话缓存路由"; color: Theme.inkMuted }
-                            SoftComboBox { id: providerCache; Layout.fillWidth: true; textRole: "label"; valueRole: "value"; model: [{label:"自动",value:"auto"},{label:"启用",value:"enabled"},{label:"禁用",value:"disabled"}] }
+                            ProviderComboBox { id: providerCache; Layout.fillWidth: true; textRole: "label"; valueRole: "value"; model: [{label:"自动",value:"auto"},{label:"启用",value:"enabled"},{label:"禁用",value:"disabled"}] }
                         }
                         SoftSwitch { id: providerReasoningAuto; text: "自动识别推理参数" }
                         GridLayout { visible: !providerReasoningAuto.checked; columns: 2; Layout.fillWidth: true
                             SoftCheckBox { id: providerThinking; text: "支持思考开关" }
                             SoftCheckBox { id: providerEffort; text: "支持思考档位" }
                             Label { text: "思考开关参数"; color: Theme.inkMuted }
-                            SoftComboBox { id: providerThinkingParam; Layout.fillWidth: true; model: ["thinking", "enable_thinking", "reasoning_split", "none"] }
+                            ProviderComboBox { id: providerThinkingParam; Layout.fillWidth: true; model: ["thinking", "enable_thinking", "reasoning_split", "none"] }
                             Label { text: "档位参数"; color: Theme.inkMuted }
-                            SoftComboBox { id: providerEffortParam; Layout.fillWidth: true; model: ["reasoning_effort", "reasoning.effort", "none"] }
+                            ProviderComboBox { id: providerEffortParam; Layout.fillWidth: true; model: ["reasoning_effort", "reasoning.effort", "none"] }
                             Label { text: "档位映射"; color: Theme.inkMuted }
-                            SoftComboBox { id: providerEffortMode; Layout.fillWidth: true; model: ["passthrough", "deepseek", "low_high", "openrouter", "zen"] }
+                            ProviderComboBox { id: providerEffortMode; Layout.fillWidth: true; model: ["passthrough", "deepseek", "low_high", "openrouter", "zen"] }
                         }
                         Label { text: "Chat 兼容参数（JSON）"; color: Theme.inkMuted }
                         SoftTextArea { id: providerChatOptions; Layout.fillWidth: true; Layout.preferredHeight: 64; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas" }
                         Label { text: "请求覆盖（headers / body）"; color: Theme.inkMuted }
                         SoftTextArea { id: providerRequestOverrides; Layout.fillWidth: true; Layout.preferredHeight: 90; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas" }
                     }
-                    SoftSwitch { id: providerTransportDetails; marksProviderDirty: false; text: "请求头与兼容配置"; visible: !window.officialProvider && ["pi", "codex"].indexOf(window.providerDraft.kind) >= 0 }
+                    SoftSwitch { id: providerTransportDetails; marksProviderDirty: false; text: "请求头与兼容配置"; visible: !window.officialProvider && (window.providerDraft.kind === "codex" || ProviderFlow.ownsKey(window.providerDraft.kind)) }
                     Label { text: "请求头（JSON 对象）"; visible: providerTransportDetails.visible && providerTransportDetails.checked; color: Theme.inkMuted }
                     SoftTextArea { id: piHeaders; visible: providerTransportDetails.visible && providerTransportDetails.checked; Layout.fillWidth: true; Layout.preferredHeight: 64; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas" }
-                    ColumnLayout { visible: window.providerDraft.kind === "pi" || window.providerDraft.kind === "dsh"; Layout.fillWidth: true; spacing: 8
+                    ColumnLayout { visible: ProviderFlow.ownsKey(window.providerDraft.kind) || window.providerDraft.kind === "dsh"; Layout.fillWidth: true; spacing: 8
                         Label { text: "兼容参数（JSON 对象）"; visible: window.providerDraft.kind === "pi" && providerTransportDetails.checked; color: Theme.inkMuted }
                         SoftTextArea { id: piCompat; visible: window.providerDraft.kind === "pi" && providerTransportDetails.checked; Layout.fillWidth: true; Layout.preferredHeight: 64; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas" }
                         RowLayout { Layout.fillWidth: true
@@ -1569,18 +4196,18 @@ ApplicationWindow {
                                     ActionButton { text: "删除"; danger: true; enabled: !host.providerModelsLoading; onClicked: window.deleteProviderModel(index) }
                                 }
                                 RowLayout { Layout.fillWidth: true
-                                    SoftCheckBox { text: "推理"; visible: window.providerDraft.kind === "pi"; checked: modelData.reasoning === true; onToggled: window.updateProviderModel(index, "reasoning", checked) }
+                                    SoftCheckBox { text: "推理"; visible: ProviderFlow.ownsKey(window.providerDraft.kind) && window.providerDraft.kind !== "hermes"; checked: modelData.reasoning === true; onToggled: window.updateProviderModel(index, "reasoning", checked) }
                                     SoftCheckBox { text: "图像输入"; checked: Array.isArray(modelData.input) && modelData.input.indexOf("image") >= 0; onToggled: window.updateProviderModel(index, "input", checked ? ["text", "image"] : ["text"]) }
                                     Label { text: "上下文"; color: Theme.inkMuted }
                                     Field { Layout.fillWidth: true; text: modelData.contextWindow === undefined ? "" : String(modelData.contextWindow); placeholderText: window.providerDraft.kind === "pi" ? "128000" : window.providerDraft.kind === "dsh" ? "262144" : "继承原生默认"; inputMethodHints: Qt.ImhDigitsOnly; onTextEdited: window.updateProviderModel(index, "contextWindow", text) }
-                                    Label { text: "最大输出"; color: Theme.inkMuted }
-                                    Field { Layout.fillWidth: true; text: modelData.maxTokens === undefined ? "" : String(modelData.maxTokens); placeholderText: window.providerDraft.kind === "pi" ? "16384" : window.providerDraft.kind === "dsh" ? "32768" : "继承原生默认"; inputMethodHints: Qt.ImhDigitsOnly; onTextEdited: window.updateProviderModel(index, "maxTokens", text) }
+                                    Label { text: "最大输出"; visible: ProviderFlow.hasMaxTokens(window.providerDraft.kind); color: Theme.inkMuted }
+                                    Field { visible: ProviderFlow.hasMaxTokens(window.providerDraft.kind); Layout.fillWidth: true; text: modelData.maxTokens === undefined ? "" : String(modelData.maxTokens); placeholderText: window.providerDraft.kind === "pi" ? "16384" : window.providerDraft.kind === "dsh" ? "32768" : "继承原生默认"; inputMethodHints: Qt.ImhDigitsOnly; onTextEdited: window.updateProviderModel(index, "maxTokens", text) }
                                 }
                                 SoftTextArea { visible: window.providerDraft.kind === "pi"; Layout.fillWidth: true; Layout.preferredHeight: 58; placeholderText: "思考档位映射（留空使用 Pi 默认值）"; text: modelData.thinkingLevelMap === undefined ? "" : JSON.stringify(modelData.thinkingLevelMap); selectByMouse: true; wrapMode: TextEdit.Wrap; onTextChanged: if (activeFocus) window.updateProviderModel(index, "thinkingLevelMap", text) }
                                 ColumnLayout { visible: window.providerDraft.kind === "dsh"; Layout.fillWidth: true; spacing: 6
                                     RowLayout { Layout.fillWidth: true
                                         Label { text: "思考深度映射"; color: Theme.inkMuted }
-                                        SoftComboBox {
+                                        ProviderComboBox {
                                             objectName: "dshReasoningMode-" + modelEditor.index
                                             Layout.fillWidth: true; textRole: "label"; valueRole: "value"
                                             model: [{label:"自定义映射",value:"custom"},{label:"继承原生能力",value:"inherit"},{label:"不支持推理",value:"disabled"}]
@@ -1622,7 +4249,7 @@ ApplicationWindow {
                     }
                 }
                 ColumnLayout { visible: advancedProvider.checked; Layout.fillWidth: true; spacing: 10
-                    Hint { text: window.providerDraft.kind === "codex" ? "Codex 的 auth.json、config.toml 和其他字段分别编辑，保存时会还原为原生配置对象。" : window.providerDraft.kind === "dsh" ? "DSH 的 patch YAML、环境变量和其他字段分别编辑，保存时会还原为原生配置对象。" : window.providerDraft.kind === "claude" ? "Claude Code：供应商环境变量、模型和认证配置。" : "Pi：完整的 models.json.providers.<标识> 节点。"; Layout.fillWidth: true }
+                    Hint { text: window.providerDraft.kind === "codex" ? "Codex 的 auth.json、config.toml 和其他字段分别编辑，保存时会还原为原生配置对象。" : window.providerDraft.kind === "dsh" ? "DSH 的 patch YAML、环境变量和其他字段分别编辑，保存时会还原为原生配置对象。" : window.providerDraft.kind === "claude" ? "Claude Code：供应商环境变量、模型和认证配置。" : "完整的 " + ProviderFlow.nativeFile(window.providerDraft.kind) + " 供应商节点。"; Layout.fillWidth: true }
                     ColumnLayout { visible: window.providerDraft.kind === "codex"; Layout.fillWidth: true; spacing: 8
                         Label { text: "auth.json（JSON 对象或 null）"; color: Theme.inkMuted }
                         SoftTextArea { id: providerAuthJson; Layout.fillWidth: true; Layout.preferredHeight: 100; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas" }
@@ -1639,8 +4266,8 @@ ApplicationWindow {
                         Label { text: "其他字段（JSON 对象，可留空）"; color: Theme.inkMuted }
                         SoftTextArea { id: dshExtraJson; Layout.fillWidth: true; Layout.preferredHeight: 100; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas" }
                     }
-                    ColumnLayout { visible: ["pi", "claude"].indexOf(window.providerDraft.kind) >= 0; Layout.fillWidth: true
-                        Hint { text: window.providerDraft.kind === "claude" ? "Claude Code：settings.json 中的供应商 env、模型和认证字段。Hooks、权限与共享设置保持不变。" : "Pi：完整的 models.json.providers.<标识> 节点。"; Layout.fillWidth: true }
+                    ColumnLayout { visible: window.providerDraft.kind === "claude" || ProviderFlow.ownsKey(window.providerDraft.kind); Layout.fillWidth: true
+                        Hint { text: window.providerDraft.kind === "claude" ? "Claude Code：settings.json 中的供应商 env、模型和认证字段。Hooks、权限与共享设置保持不变。" : "完整的 " + ProviderFlow.nativeFile(window.providerDraft.kind) + " 供应商节点。"; Layout.fillWidth: true }
                         SoftTextArea { id: providerJson; Layout.fillWidth: true; Layout.preferredHeight: 230; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas"; color: Theme.ink }
                     }
                 }
@@ -1660,6 +4287,7 @@ ApplicationWindow {
     }
     SoftDialog {
         id: changePresetDialog; title: "更换预设？"; anchors.centerIn: parent; modal: true; width: 430
+        objectName: "providerChangePresetDialog"
         Label { width: parent.width; text: "更换预设会丢弃当前表单未保存的修改。"; wrapMode: Text.WordWrap }
         standardButtons: Dialog.Cancel | Dialog.Ok
         onAccepted: host.presetProvider(window.pendingPresetId)
@@ -1714,6 +4342,178 @@ ApplicationWindow {
         onTriggered: { if (Date.now() >= window.oauthPending.expiresAt) { host.oauthAccount("cancel", window.oauthPending.deviceCode); window.oauthPending = ({}) } else if (!host.busy) host.oauthAccount("poll", window.oauthPending.deviceCode) }
     }
     SoftDialog {
+        id: openClawAdminConfirm; objectName: "openClawAdminConfirm"
+        title: "请求远程管理员权限"; anchors.centerIn: parent; modal: true; width: 470
+        contentItem: ColumnLayout {
+            Hint { Layout.fillWidth: true; text: "Host 将向该远程 Gateway 请求管理员权限。请仅对你信任的 Gateway 启用；Gateway 仍可能要求批准。" }
+        }
+        footer: SoftDialogActions {
+            Item { Layout.fillWidth: true }
+            ActionButton { text: "取消"; onClicked: openClawAdminConfirm.close() }
+            ActionButton { objectName: "confirmOpenClawAdmin"; text: "保存并请求"; primary: true; onClicked: { openClawAdminConfirm.close(); openClawCard.save() } }
+        }
+    }
+    SoftDialog {
+        id: openClawNativeDialog; objectName: "openClawNativeDialog"
+        title: "OpenClaw Gateway 运行配置"; anchors.centerIn: parent; modal: true
+        width: Math.min(window.width - 56, 690); height: Math.min(window.height - 52, 700)
+        readonly property bool working: window.activityKinds.indexOf("openClawConfig") >= 0
+        readonly property bool canEdit: host.openClawConnection.canEdit === true && host.desiredRunning
+        readonly property var rows: host.openClawNative.fields || []
+        readonly property bool loaded: canEdit && !!host.openClawNative.ticket && !freshReadRequired
+        readonly property string invalidField: {
+            for (const row of rows) if (Object.prototype.hasOwnProperty.call(draft, row.key) && valueOf(row) === undefined) return row.label
+            return ""
+        }
+        readonly property var changes: {
+            let result = {}
+            for (const row of rows) {
+                if (!Object.prototype.hasOwnProperty.call(draft, row.key)) continue
+                const value = valueOf(row)
+                if (value !== undefined && JSON.stringify(value) !== JSON.stringify(row.value)) result[row.key] = value
+            }
+            return result
+        }
+        property var draft: ({})
+        property bool freshReadRequired: true
+        function edit(key, value) { draft = Object.assign({}, draft, { [key]: value }) }
+        function valueOf(row) {
+            if (!Object.prototype.hasOwnProperty.call(draft, row.key)) return row.value
+            const value = draft[row.key]
+            if (row.kind === "choice" || row.kind === "flag") return value
+            const text = value.trim()
+            if (!text) return null
+            if (row.kind === "number") {
+                const number = Number(text)
+                return /^\d+$/.test(text) && number >= row.min && number <= row.max ? number : undefined
+            }
+            if (row.kind === "models" || row.kind === "tools") {
+                return text === "[]" ? [] : text.split(",").map(x => x.trim())
+            }
+            return text
+        }
+        function choices(row) {
+            if (row.kind === "flag") return [{label: "Gateway 默认", value: null}, {label: "允许", value: true}, {label: "不允许", value: false}]
+            const choices = [{label: "Gateway 默认", value: null}]
+            for (const key of Object.keys(row.options || {})) choices.push({label: row.options[key], value: key})
+            return choices
+        }
+        function read() {
+            freshReadRequired = true
+            draft = ({})
+            host.readOpenClawNative()
+        }
+        onAboutToShow: if (canEdit) read()
+        onClosed: { draft = ({}); freshReadRequired = true }
+        Connections {
+            target: host
+            function onOpenClawNativeChanged() {
+                if (host.openClawNative.ticket) openClawNativeDialog.freshReadRequired = false
+            }
+        }
+        contentItem: ScrollView {
+            clip: true; contentWidth: availableWidth
+            ColumnLayout {
+                width: openClawNativeDialog.availableWidth - 12; spacing: 10
+                Hint {
+                    visible: !openClawNativeDialog.canEdit; Layout.fillWidth: true
+                    text: host.openClawConnection.granted === "admin"
+                        ? "此 Gateway 未开放配置接口，或 Host 选择了会话读写。可在 OpenClaw 控制台修改。"
+                        : "连接后需获得 Gateway 管理员权限才能修改。可在连接卡申请权限，并在 Gateway 端批准。"
+                }
+                Hint { visible: openClawNativeDialog.working; Layout.fillWidth: true; text: "正在与 Gateway 通信…" }
+                Hint {
+                    objectName: "openClawNativeFeedback"
+                    visible: !!host.openClawNativeFeedback; Layout.fillWidth: true; text: host.openClawNativeFeedback
+                }
+                Repeater {
+                    model: openClawNativeDialog.loaded ? openClawNativeDialog.rows : []
+                    delegate: ColumnLayout {
+                        id: clawSetting
+                        required property int index
+                        required property var modelData
+                        readonly property bool choice: modelData.kind === "choice" || modelData.kind === "flag"
+                        readonly property var options: choice ? openClawNativeDialog.choices(modelData) : []
+                        Layout.fillWidth: true; spacing: 7
+                        Heading {
+                            visible: clawSetting.index === 0 || clawSetting.modelData.group !== openClawNativeDialog.rows[clawSetting.index - 1].group
+                            text: clawSetting.modelData.group; Layout.topMargin: 12; Layout.bottomMargin: 4; Layout.fillWidth: true
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 12
+                            Label { text: clawSetting.modelData.label; Layout.preferredWidth: 161; color: Theme.inkMuted }
+                            SoftComboBox {
+                                objectName: "openClawSetting-" + clawSetting.modelData.key
+                                visible: clawSetting.choice && clawSetting.modelData.editable
+                                enabled: !host.busy && !openClawNativeDialog.working
+                                inModal: true; Layout.fillWidth: true; textRole: "label"; valueRole: "value"
+                                Accessible.name: clawSetting.modelData.label
+                                model: clawSetting.options
+                                currentIndex: Math.max(0, clawSetting.options.findIndex(x => x.value === openClawNativeDialog.valueOf(clawSetting.modelData)))
+                                onActivated: function(i) { openClawNativeDialog.edit(clawSetting.modelData.key, clawSetting.options[i].value) }
+                            }
+                            Field {
+                                objectName: "openClawInput-" + clawSetting.modelData.key
+                                visible: !clawSetting.choice && clawSetting.modelData.editable
+                                enabled: !host.busy && !openClawNativeDialog.working
+                                Layout.fillWidth: true; marksProviderDirty: false; maximumLength: 8192
+                                Accessible.name: clawSetting.modelData.label
+                                inputMethodHints: clawSetting.modelData.kind === "number" ? Qt.ImhDigitsOnly : Qt.ImhNone
+                                placeholderText: clawSetting.modelData.placeholder || "Gateway 默认"
+                                text: {
+                                    const row = clawSetting.modelData
+                                    if (Object.prototype.hasOwnProperty.call(openClawNativeDialog.draft, row.key)) return openClawNativeDialog.draft[row.key]
+                                    const value = row.value
+                                    return value === null ? "" : Array.isArray(value) ? (value.length ? value.join(", ") : "[]") : String(value)
+                                }
+                                onTextEdited: openClawNativeDialog.edit(clawSetting.modelData.key, text)
+                            }
+                            Hint { visible: !clawSetting.modelData.editable; Layout.fillWidth: true; text: "此值需在 OpenClaw 控制台修改" }
+                        }
+                    }
+                }
+                Hint {
+                    visible: openClawNativeDialog.loaded && !!openClawNativeDialog.invalidField; Layout.fillWidth: true
+                    color: Theme.warning; text: "请检查「" + openClawNativeDialog.invalidField + "」"
+                }
+            }
+        }
+        footer: SoftDialogActions {
+            InfoHintButton { id: openClawDefaultsInfo; Accessible.name: "OpenClaw 运行配置说明"; onClicked: openClawDefaultsHelp.open() }
+            Item { Layout.fillWidth: true }
+            ActionButton { text: "关闭"; enabled: !openClawNativeDialog.working; onClicked: openClawNativeDialog.close() }
+            ActionButton { objectName: "readOpenClawNative"; text: "重新读取"; enabled: openClawNativeDialog.canEdit && !host.busy && !openClawNativeDialog.working; onClicked: openClawNativeDialog.read() }
+            ActionButton {
+                objectName: "applyOpenClawNative"; text: "应用到 Gateway"; primary: true
+                enabled: openClawNativeDialog.loaded && !host.busy && !openClawNativeDialog.working && !openClawNativeDialog.invalidField && Object.keys(openClawNativeDialog.changes).length > 0
+                onClicked: openClawNativeConfirm.open()
+            }
+        }
+    }
+    SoftDialog {
+        id: openClawDefaultsHelp; title: "运行配置说明"; anchors.centerIn: parent; modal: true; width: 490
+        contentItem: ColumnLayout {
+            Hint { Layout.fillWidth: true; text: "留空或选择「Gateway 默认」会移除该项覆盖；工具或备用模型列表填 [] 表示显式空列表。\n高级配置、供应商登录、密钥和渠道操作请在 OpenClaw 控制台完成。" }
+        }
+        standardButtons: Dialog.Ok
+    }
+    SoftDialog {
+        id: openClawNativeConfirm; objectName: "openClawNativeConfirm"
+        title: "应用 Gateway 默认配置"; anchors.centerIn: parent; modal: true; width: 475
+        contentItem: ColumnLayout {
+            Hint { Layout.fillWidth: true; text: "此修改会影响该 Gateway 的其他客户端。已有的 Agent 单独配置仍优先；部分改动会触发 Gateway 重启。" }
+        }
+        footer: SoftDialogActions {
+            Item { Layout.fillWidth: true }
+            ActionButton { text: "取消"; onClicked: openClawNativeConfirm.close() }
+            ActionButton {
+                objectName: "confirmOpenClawNative"; text: "确认应用"; primary: true
+                enabled: openClawNativeDialog.loaded && !host.busy && !openClawNativeDialog.working
+                onClicked: { openClawNativeConfirm.close(); host.applyOpenClawNative(openClawNativeDialog.changes) }
+            }
+        }
+    }
+    SoftDialog {
         id: codexPreferencesDialog; title: "Codex 通用配置"; anchors.centerIn: parent; modal: true; width: 660; height: 480
         ColumnLayout { width: parent.width; spacing: 12
             SoftTextArea { id: codexCommonText; Layout.fillWidth: true; Layout.preferredHeight: 230; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas" }
@@ -1756,14 +4556,14 @@ ApplicationWindow {
         onAccepted: window.acceptDiscoveredModels()
     }
     SoftDialog {
-        id: removeProviderDialog; title: "从 Pi 移除供应商？"; anchors.centerIn: parent; modal: true; width: 440
-        Label { width: parent.width; text: "仅移除 models.json 中的节点，卡片和最新配置仍保留。" + (host.piDefaultProvider === window.removeProviderId ? "\n这是 Pi 的全局默认供应商。" : ""); wrapMode: Text.WordWrap }
+        id: removeProviderDialog; title: "移出供应商？"; anchors.centerIn: parent; modal: true; width: 440
+        Label { width: parent.width; text: "仅移除 " + ProviderFlow.nativeFile(host.providerKind) + " 中的节点，卡片和最新配置仍保留。" + (window.isDefaultProvider(window.removeProviderId) ? "\n这是当前的默认供应商。" : ""); wrapMode: Text.WordWrap }
         standardButtons: Dialog.Cancel | Dialog.Ok
         onAccepted: host.switchProvider(window.removeProviderId, false)
     }
     SoftDialog {
         id: deleteProviderDialog; title: "删除供应商？"; anchors.centerIn: parent; modal: true; width: 410
-        Label { width: parent.width; text: host.providerKind === "pi" ? "删除卡片和 models.json 中的对应供应商。" + (host.piDefaultProvider === window.deleteProviderId ? "\n这是 Pi 的全局默认供应商。" : "") : "删除这个未启用的供应商配置。"; wrapMode: Text.WordWrap }
+        Label { width: parent.width; text: ProviderFlow.ownsKey(host.providerKind) ? "删除卡片和 " + ProviderFlow.nativeFile(host.providerKind) + " 中的对应供应商。" + (window.isDefaultProvider(window.deleteProviderId) ? "\n这是当前的默认供应商。" : "") : "删除这个未启用的供应商配置。"; wrapMode: Text.WordWrap }
         standardButtons: Dialog.Cancel | Dialog.Ok
         onAccepted: host.removeProvider(window.deleteProviderId)
     }

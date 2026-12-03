@@ -15,6 +15,10 @@ on:
         description: 'Optional successful main macOS Host build for the exact release tag commit'
         required: false
         type: string
+      linux_build_run_id:
+        description: 'Optional successful main Linux CLI build for the exact release tag commit'
+        required: false
+        type: string
       android_build_run_id:
         description: 'Optional successful main Android build for the exact release tag commit'
         required: false
@@ -37,6 +41,7 @@ jobs:
       RELEASE_TAG: ${{ inputs.release_tag }}
       WINDOWS_BUILD_RUN: ${{ inputs.windows_build_run_id }}
       MACOS_BUILD_RUN: ${{ inputs.macos_build_run_id }}
+      LINUX_BUILD_RUN: ${{ inputs.linux_build_run_id }}
       ANDROID_BUILD_RUN: ${{ inputs.android_build_run_id }}
     steps:
       - uses: actions/checkout@v5
@@ -46,8 +51,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release tag' }
-          if (!$env:WINDOWS_BUILD_RUN -and !$env:MACOS_BUILD_RUN -and !$env:ANDROID_BUILD_RUN) { throw 'At least one platform build run is required' }
+          $androidOnly = $env:RELEASE_TAG -cmatch '^android-v([0-9]+\.[0-9]+\.[0-9]+)$'
+          if ($androidOnly) {
+            $androidVersion = $Matches[1]
+            if (!$env:ANDROID_BUILD_RUN -or $env:WINDOWS_BUILD_RUN -or $env:MACOS_BUILD_RUN -or $env:LINUX_BUILD_RUN) {
+              throw 'An Android release tag requires only an Android build run'
+            }
+          } elseif ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw 'Invalid release tag'
+          }
+          if (!$env:WINDOWS_BUILD_RUN -and !$env:MACOS_BUILD_RUN -and !$env:LINUX_BUILD_RUN -and !$env:ANDROID_BUILD_RUN) { throw 'At least one platform build run is required' }
           if ($env:WINDOWS_BUILD_RUN -and $env:WINDOWS_BUILD_RUN -notmatch '^[0-9]+$') { throw 'Invalid Windows build run ID' }
           if ($env:MACOS_BUILD_RUN -and $env:MACOS_BUILD_RUN -notmatch '^[0-9]+$') { throw 'Invalid macOS build run ID' }
           if ($env:ANDROID_BUILD_RUN -and $env:ANDROID_BUILD_RUN -notmatch '^[0-9]+$') { throw 'Invalid Android build run ID' }
@@ -67,6 +80,14 @@ jobs:
               throw 'macOS build does not match the successful main build for this release tag'
             }
           }
+          if ($env:LINUX_BUILD_RUN) {
+            if ($env:LINUX_BUILD_RUN -notmatch '^[0-9]+$') { throw 'Invalid Linux build run ID' }
+            $linux = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:LINUX_BUILD_RUN" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot read Linux build run' }
+            if ($linux.conclusion -ne 'success' -or $linux.head_branch -ne 'main' -or $linux.path -ne '.github/workflows/linux-host-build.yml' -or $linux.head_sha -ne $commit) {
+              throw 'Linux build does not match the successful main build for this release tag'
+            }
+          }
           if ($env:ANDROID_BUILD_RUN) {
             $android = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:ANDROID_BUILD_RUN" | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0) { throw 'Cannot read Android build run' }
@@ -76,11 +97,17 @@ jobs:
           }
           $release = gh release view $env:RELEASE_TAG --json isDraft | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or !$release.isDraft) { throw 'Expected an existing draft release' }
-          $cmake = (git show "${env:RELEASE_TAG}:packages/windows-host/CMakeLists.txt") -join "`n"
-          if ($LASTEXITCODE -ne 0 -or $cmake -notmatch 'project\(OrbisHost VERSION ([0-9]+\.[0-9]+\.[0-9]+) ') { throw 'Host version not found in release source' }
-          $version = $Matches[1]
-          if ("v$version" -ne $env:RELEASE_TAG) { throw 'Host version and tag differ' }
-          "HOST_VERSION=$version" >> $env:GITHUB_ENV
+          if ($androidOnly) {
+            $gradle = (git show "${commit}:android/app/build.gradle.kts") -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $gradle -notmatch '(?m)^\s*versionName = "([0-9]+\.[0-9]+\.[0-9]+)"\s*$') { throw 'Android version not found in release source' }
+            if ($Matches[1] -ne $androidVersion) { throw 'Android version and tag differ' }
+          } else {
+            $cmake = (git show "${commit}:packages/windows-host/CMakeLists.txt") -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $cmake -notmatch 'project\(OrbisHost VERSION ([0-9]+\.[0-9]+\.[0-9]+) ') { throw 'Host version not found in release source' }
+            $version = $Matches[1]
+            if ("v$version" -ne $env:RELEASE_TAG) { throw 'Host version and tag differ' }
+            "HOST_VERSION=$version" >> $env:GITHUB_ENV
+          }
           Write-Output "Verified release source: $commit"
       - uses: actions/download-artifact@v4
         if: inputs.windows_build_run_id != ''
@@ -106,6 +133,20 @@ jobs:
           run-id: ${{ inputs.macos_build_run_id }}
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@v4
+        if: inputs.linux_build_run_id != ''
+        with:
+          name: OrbisHost-linux-x64-cli
+          path: client-artifacts-linux/x64
+          run-id: ${{ inputs.linux_build_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        if: inputs.linux_build_run_id != ''
+        with:
+          name: OrbisHost-linux-arm64-cli
+          path: client-artifacts-linux/arm64
+          run-id: ${{ inputs.linux_build_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
         if: inputs.android_build_run_id != ''
         with:
           name: Orbis-android
@@ -119,10 +160,14 @@ jobs:
           # APK 的签名证书已在 Android build 里按固定指纹核对过；这里核对它没被换掉。
           $uploads = @()
           if ($env:ANDROID_BUILD_RUN) {
-            $apkHash = (Get-FileHash android-release/orbis.apk -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ((Get-Content android-release/orbis.apk.sha256 -Raw).Trim() -ne "$apkHash  orbis.apk") { throw 'Android checksum mismatch' }
-            Write-Output "Verified orbis.apk SHA-256: $apkHash"
-            $uploads += @((Resolve-Path android-release/orbis.apk).Path, (Resolve-Path android-release/orbis.apk.sha256).Path)
+            foreach ($apkName in @('orbis.apk', 'orbis-universal.apk')) {
+              $apkPath = "android-release/$apkName"
+              $sumPath = "android-release/$apkName.sha256"
+              $apkHash = (Get-FileHash $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ((Get-Content $sumPath -Raw).Trim() -ne "$apkHash  $apkName") { throw "Android checksum mismatch: $apkName" }
+              Write-Output "Verified $apkName SHA-256: $apkHash"
+              $uploads += @((Resolve-Path $apkPath).Path, (Resolve-Path $sumPath).Path)
+            }
           }
           $names = @()
           $roots = @()
@@ -133,6 +178,10 @@ jobs:
           if ($env:MACOS_BUILD_RUN) {
             $names += @("OrbisHost-$env:HOST_VERSION-macos-arm64.dmg", "OrbisHost-$env:HOST_VERSION-macos-x64.dmg")
             $roots += 'client-artifacts-macos'
+          }
+          if ($env:LINUX_BUILD_RUN) {
+            $names += @("OrbisHost-$env:HOST_VERSION-linux-x64-cli.tar.gz", "OrbisHost-$env:HOST_VERSION-linux-arm64-cli.tar.gz")
+            $roots += 'client-artifacts-linux'
           }
           foreach ($name in $names) {
             $files = @(Get-ChildItem $roots -Recurse -File -Filter $name)
@@ -158,5 +207,9 @@ jobs:
       - name: Publish verified release
         shell: pwsh
         run: |
-          gh release edit $env:RELEASE_TAG --draft=false --latest
+          if ($env:RELEASE_TAG.StartsWith('android-v')) {
+            gh release edit $env:RELEASE_TAG --draft=false --latest=false
+          } else {
+            gh release edit $env:RELEASE_TAG --draft=false --latest
+          }
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }

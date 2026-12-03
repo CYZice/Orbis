@@ -5,11 +5,19 @@ import SwiftUI
 /// claiming never re-renders the page. A preference did the same but made every view of every
 /// mounted page combine it whenever a page was built (PERF-10).
 @MainActor final class OrbisBackPriorityClaim {
+    /// Leading strip that still starts page back over content that keeps its own horizontal drags.
+    static let edge: CGFloat = 24
     private(set) var key: String?
     private(set) var action: (() -> Void)?
+    /// Global frames whose horizontal drags belong to the content; read only when a drag starts.
+    private var interiors: [UUID: CGRect] = [:]
     func set(_ key: String, action: (() -> Void)?) {
         if let action { self.key = key; self.action = action }
         else if self.key == key { self.key = nil; self.action = nil }
+    }
+    func setInterior(_ id: UUID, frame: CGRect?) { interiors[id] = frame }
+    func contentOwnsDrag(from point: CGPoint) -> Bool {
+        point.x > Self.edge && interiors.values.contains { $0.contains(point) }
     }
 }
 private struct OrbisBackPriorityClaimKey: EnvironmentKey { static let defaultValue: OrbisBackPriorityClaim? = nil }
@@ -31,9 +39,27 @@ private struct OrbisBackPriorityClaimer: ViewModifier {
             .onDisappear { claim?.set(key, action: nil) }
     }
 }
+/// FILE-PREVIEW-06 (ADR-0054 exception): horizontal drags that start inside this view belong to it, such as an
+/// interactive web page; page back starts only from the leading edge or outside it.
+private struct OrbisContentDragOwner: ViewModifier {
+    @Environment(\.orbisBackPriorityClaim) private var claim
+    @State private var id = UUID()
+    let active: Bool
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                claim?.setInterior(id, frame: active ? frame : nil)
+            }
+            .onChange(of: active) { _, active in if !active { claim?.setInterior(id, frame: nil) } }
+            .onDisappear { claim?.setInterior(id, frame: nil) }
+    }
+}
 extension View {
     func orbisBackPriority(_ key: String, active: Bool, action: @escaping () -> Void) -> some View {
         modifier(OrbisBackPriorityClaimer(key: key, active: active, action: action))
+    }
+    func orbisContentOwnsHorizontalDrag(_ active: Bool = true) -> some View {
+        modifier(OrbisContentDragOwner(active: active))
     }
 }
 import UIKit
@@ -164,6 +190,7 @@ enum InteractionMotion {
     static let copyTransition = Animation.timingCurve(0.2, 0, 0, 1, duration: 0.16)
     static let selection = Animation.timingCurve(0.2, 0, 0, 1, duration: 0.26)
     static let state = Animation.easeOut(duration: 0.16)
+    static let stateMorph = Animation.timingCurve(0.4, 0, 0.2, 1, duration: 0.16)
     static let panel = Animation.easeOut(duration: 0.22)
     static let exit = Animation.easeIn(duration: 0.16)
     static let dismiss = Animation.easeIn(duration: 0.18)
@@ -1086,6 +1113,7 @@ private struct TrackedSendTarget<Content: View>: View {
 struct OrbisScrollDirectionObserver: UIViewRepresentable {
     let onDirection: (Bool) -> Void
     var pagingOwner: () -> Int? = { nil }
+    var onHistoryProgress: (CGFloat) -> Void = { _ in }
     var onHistoryPull: () -> Void = {}
     func makeCoordinator() -> Coordinator { Coordinator(onDirection) }
     func makeUIView(context: Context) -> UIView {
@@ -1096,6 +1124,7 @@ struct OrbisScrollDirectionObserver: UIViewRepresentable {
     func updateUIView(_ view: UIView, context: Context) {
         context.coordinator.changed = onDirection
         context.coordinator.pagingOwner = pagingOwner
+        context.coordinator.onHistoryProgress = onHistoryProgress
         context.coordinator.onHistoryPull = onHistoryPull
         DispatchQueue.main.async { context.coordinator.attach(view) }
     }
@@ -1105,6 +1134,7 @@ struct OrbisScrollDirectionObserver: UIViewRepresentable {
         weak var scroll: UIScrollView?
         var lastY: CGFloat = 0
         var pagingOwner: () -> Int? = { nil }
+        var onHistoryProgress: (CGFloat) -> Void = { _ in }
         var onHistoryPull: () -> Void = {}
         private var historyPan = ChatHistoryPan()
         private var owner: Int?
@@ -1135,9 +1165,19 @@ struct OrbisScrollDirectionObserver: UIViewRepresentable {
                 lastY = 0
                 owner = pagingOwner()
                 historyPan.begin(nearTop: nearTop, admitted: owner != nil)
+            } else if pan.state == .changed {
+                let admitted = owner != nil && pagingOwner() == owner
+                if !admitted { historyPan.cancel() }
+                onHistoryProgress(historyPan.progress(translation: translation, nearTop: nearTop, admitted: admitted))
             } else if pan.state == .ended {
-                if historyPan.release(translation: translation), nearTop, let owner, pagingOwner() == owner { onHistoryPull() }
-            } else if pan.state == .cancelled || pan.state == .failed { historyPan.cancel() }
+                if historyPan.release(translation: translation, nearTop: nearTop, admitted: owner != nil && pagingOwner() == owner) {
+                    onHistoryPull()
+                }
+                onHistoryProgress(0)
+            } else if pan.state == .cancelled || pan.state == .failed {
+                historyPan.cancel()
+                onHistoryProgress(0)
+            }
             if pan.state == .began || pan.state == .changed {
                 let delta = y - lastY
                 if abs(delta) > 0.5 { changed(delta > 0); lastY = y }

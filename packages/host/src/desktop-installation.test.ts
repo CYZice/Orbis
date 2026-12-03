@@ -26,6 +26,7 @@ vi.mock("./login-shell-env.js", async original => ({
   adoptLoginShellEnvironment: vi.fn().mockResolvedValue(false),
   adoptWindowsEnvironment: vi.fn().mockResolvedValue(false),
 }));
+import { AgentEnablementStore } from "./agent-enablement.js";
 import { agentEntries, agentPackages } from "./agent-installation.js";
 import { DesktopRuntime, type DesktopEvent } from "./desktop-runtime.js";
 import { resolveCodexCommand } from "./codex-daemon.js";
@@ -50,7 +51,7 @@ afterEach(async () => {
   vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.clearAllMocks();
   await Promise.all(roots.splice(0).map(root => rm(root, { force: true, recursive: true, maxRetries: 3 })));
 });
-async function fixture() {
+async function fixture(enableAgents = true) {
   const root = await mkdtemp(join(tmpdir(), "orbis-desktop-install-")); roots.push(root);
   const prefix = join(root, "npm");
   vi.stubEnv("ORBIS_AGENT_INSTALL_ROOT", join(root, "agents"));
@@ -63,6 +64,8 @@ async function fixture() {
     await writeFile(join(packageRoot, "package.json"), JSON.stringify({ name: agentPackages[kind], version: "1.0.0" }));
     await writeFile(entry, 'console.log("1.0.0")');
   }
+  // Legacy installation assertions exercise explicitly enabled sources, not migration.
+  if (enableAgents) await new AgentEnablementStore(join(root, "state"), async () => ({ pi: true, codex: true, dsh: true, claude: true, hermes: true })).read();
   const events: DesktopEvent[] = [];
   const runtime = new DesktopRuntime(event => events.push(event), join(root, "state"), { codex: join(root, "codex"), pi: join(root, "pi"), dsh: join(root, "dsh") });
   vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => new Response('{"latest":"2.0.0"}')));
@@ -71,6 +74,20 @@ async function fixture() {
 }
 
 describe("desktop Agent installation commands", () => {
+  it("does not detect or install disabled Agents on a fresh Host", async () => {
+    const { runtime } = await fixture(false);
+    const claude = vi.spyOn(claudeDiscovery, "findClaudeExecutable");
+    try {
+      expect((await runtime.detect({}, true)).every(status => !status.installed)).toBe(true);
+      expect(claude).not.toHaveBeenCalled();
+      await expect(runtime.selectAgentEntry("hermes", "/fixture/hermes")).rejects.toThrow("启用此接入");
+      expect(fetch).not.toHaveBeenCalled();
+      await expect(runtime.install("pi")).rejects.toThrow("请先在 Agent 设置中启用此接入");
+      expect(await runtime.installAll("update")).toEqual({ succeeded: 0, failures: [], warnings: [], cancelled: false });
+      expect(installation.run).not.toHaveBeenCalled();
+    } finally { await runtime.close(); }
+  });
+
   // HOST-CLAUDE-UPDATE-02: latest discovery is independent of local CLI I/O and
   // must survive local refreshes; a failed recheck cannot retain a stale latest claim.
   it("checks Claude latest in the background, shares pending checks, and recomputes after a local refresh", async () => {
@@ -174,6 +191,42 @@ describe("desktop Agent installation commands", () => {
       update.mockResolvedValue({ entry: "/fixture/claude", version: "2.1.322" });
       await expect(runtime.updateAgent("claude")).resolves.toHaveProperty("version", "2.1.322");
       expect(installation.run).not.toHaveBeenCalled();
+    } finally { await runtime.close(); }
+  });
+
+  // HOST-CLI-DISCOVERY-01: validate an off-PATH choice before saving, retain it
+  // on refresh/restart, and recover to auto discovery without rewriting the original install.
+  it.each(["pi", "codex", "dsh", "claude", "hermes"] as const)("validates, persists and clears the manual %s CLI", async kind => {
+    const { runtime, prefix, root, events } = await fixture();
+    const path = join(root, "manual agent", `${kind}.js`);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, kind === "codex"
+      ? 'console.log(process.argv.includes("--help") ? process.argv.includes("app-server") ? "--listen" : "--remote" : "2.1.322")'
+      : `console.log(${JSON.stringify(kind === "claude" ? "2.1.322 (Claude Code)" : "2.1.322")})`);
+    const key = `ORBIS_${kind.toUpperCase()}_ENTRY`;
+    vi.stubEnv(key, "");
+    vi.stubEnv("HOME", root); vi.stubEnv("USERPROFILE", root); vi.stubEnv("ORBIS_QA_HOME", root);
+    try {
+      await expect(runtime.selectAgentEntry(kind, "relative/cli")).rejects.toThrow("绝对路径");
+      await expect(runtime.selectAgentEntry(kind, join(root, "missing"))).rejects.toThrow("未找到此 CLI 文件");
+      await expect(runtime.selectAgentEntry(kind, `"${path}"`)).resolves.toEqual({ entry: path, version: "2.1.322" });
+      if (kind === "codex") expect(await readCodexSelection()).toBe(path);
+      const statuses = await runtime.detect({ agentEntryOverrides: { [kind]: path } });
+      expect(process.env[key]).toBe(path);
+      if (kind === "claude" || kind === "hermes") {
+        const event = kind === "claude" ? "claudeStatus" : "hermesCli";
+        await vi.waitFor(() => expect(events.filter(item => item.event === event).at(-1)).toMatchObject({ installed: true, version: "2.1.322" }));
+      } else expect(statuses.find(status => status.kind === kind)).toMatchObject({ installed: true, entry: path, cliIssue: "" });
+      await writeFile(path, 'process.exit(2)');
+      await expect(runtime.selectAgentEntry(kind, path)).rejects.toThrow("无法用此文件运行");
+      expect(process.env[key]).toBe(path);
+      if (kind !== "claude" && kind !== "hermes") {
+        expect((await runtime.detect()).find(status => status.kind === kind)).toMatchObject({ installed: false, entry: path, cliIssue: "unrunnable" });
+      }
+      expect(await runtime.selectAgentEntry(kind, "")).toEqual({ entry: "" });
+      if (kind === "codex") expect(await readCodexSelection()).toBeUndefined();
+      await runtime.detect({ agentEntryOverrides: { [kind]: "" } });
+      expect(process.env[key]).toBe(kind === "claude" || kind === "hermes" ? undefined : join(prefix, "node_modules", agentPackages[kind], agentEntries[kind]));
     } finally { await runtime.close(); }
   });
 

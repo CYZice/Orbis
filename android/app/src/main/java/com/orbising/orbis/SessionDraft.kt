@@ -97,13 +97,15 @@ private fun isVisibleNewSessionAgent(agent: String): Boolean =
     agent == "codex" || agent == "codexDesktop" || agent == "claude" || agent == KIMI_CODE_KIND
 
 /** Local draft only: starting explicitly creates a session, with an optional first message. */
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: String?,
     onBrowse: (String?) -> Unit, onBrowseInto: (String) -> Unit, onBrowseUp: () -> Unit,
     onCancel: () -> Unit = {}, drafts: SessionDraftStore? = null,
     onLoadConfiguration: (String, String) -> Unit = { _, _ -> },
     onSaveConfiguration: (SessionConfigurationValues) -> Unit = {},
+    onReviewPreviousLaunch: (() -> Unit)? = null,
+    importMode: Boolean = false,
     onSubmit: (String, String, String, Rect, Rect) -> Boolean) {
     val localStore = rememberSaveable(saver = SessionDraftStore.Saver) { SessionDraftStore() }
     val draft = remember(state.hostId, drafts) { (drafts ?: localStore).draft(state.hostId) }
@@ -124,25 +126,51 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
     var configurationPanel by remember { mutableStateOf<String?>(null) }
     var permissionCategory by remember { mutableStateOf<String?>(null) }
     var proposedPermissions by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    val enabledAgentKinds = state.enabledAgentKinds()
+    val supported: Set<String>? = (state.launchableAgents ?: state.supportedAgents)?.filterTo(mutableSetOf()) { enabledAgentKinds?.contains(it) != false }
+        ?: enabledAgentKinds?.let { emptySet() }
+    val openCode = state.openCodeAvailability.takeIf { state.e2eReady && enabledAgentKinds?.contains("opencode") != false }
+    val showOpenCode = openCode != null || (state.e2eReady && supported?.contains("opencode") == true)
+    val canChooseOpenCode = state.e2eReady && openCode?.canStart != false && supported?.contains("opencode") == true
+    val canLaunchOpenClaw = state.canLaunchOpenClaw()
+    val openClawDiagnostic = state.openClawDraftDiagnostic()
+    val canUseSelectedAgent = when (kind) {
+        "opencode" -> canChooseOpenCode
+        "openclaw" -> canLaunchOpenClaw
+        else -> supported?.contains(kind) != false
+    }
     val config = state.sessionConfiguration.takeIf { it.agentKind == kind && it.cwd == cwd }
     val projectless = state.projectlessWorkspaceRoot?.let { root ->
         root.trimEnd('/', '\\').equals(cwd.trimEnd('/', '\\'), ignoreCase = true)
     } == true
-    LaunchedEffect(open, kind, cwd, state.e2eReady, state.sessionConfigurationSupported, state.kimiCodeSupported) {
-        if (open && state.e2eReady && state.sessionConfigurationSupported && cwd.isNotBlank()) onLoadConfiguration(kind, cwd)
+    LaunchedEffect(open, kind, cwd, state.e2eReady, state.supportsSessionConfiguration(kind), canUseSelectedAgent) {
+        if (open && state.e2eReady && state.supportsSessionConfiguration(kind) && cwd.isNotBlank() && canUseSelectedAgent) onLoadConfiguration(kind, cwd)
     }
+    val kinds = listOf("codex", "claude", "dsh", "openclaw", "pi", KIMI_CODE_KIND, "hermes", "opencode", AGY_KIND).filter {
+        (enabledAgentKinds == null || agentVariants(it).any(enabledAgentKinds::contains)) && when (it) {
+            "opencode" -> showOpenCode
+            AGY_KIND -> state.canLaunchAgy()
+            "hermes" -> supported?.contains("hermes") == true
+            "openclaw" -> canLaunchOpenClaw || openClawDiagnostic != null
+            KIMI_CODE_KIND -> agentVariants(it).any { variant -> state.supportsKimiCode(variant) && (supported == null || variant in supported) }
+            else -> true
+        }
+    }
+    val allDisabled = enabledAgentKinds?.isEmpty() == true
+    fun launchLabel(kind: String): String = if (state.unifiedCodexHistory && agentFamily(kind) == "codex") {
+        codexModeTitle(if (kind == "codexDesktop") "desktop" else "terminal")
+    } else agentVariantTitle(kind)
+    val canStart = canUseSelectedAgent && cwd.isNotBlank() && state.canCreateSessionOn(state.hostId) &&
+        (kind != "openclaw" || config?.snapshot != null && config.error == null) &&
+        (agentFamily(kind) != KIMI_CODE_KIND || state.supportsKimiCode(kind) && config?.snapshot != null) &&
+        (!importMode || config?.snapshot != null && config.requestId == null && config.error == null)
+    val workDirectory = state.sessionBrowse?.takeUnless { it.forDownload }
     fun submit() {
-        if (kind == KIMI_CODE_KIND && (!state.kimiCodeSupported || config?.snapshot == null)) return
-        if (cwd.isNotBlank() && state.canCreateSessionOn(state.hostId) && onSubmit(kind, cwd, text.trim(), bounds, fieldBounds)) text = ""
+        if (canStart && onSubmit(kind, cwd, text.trim(), bounds, fieldBounds)) text = ""
     }
-    // `supportedAgents` means currently attached backends, not what a new session may start.
-    // Only launchableAgents may disable a new-session choice; a missing field is an unknown
-    // capability and must keep the choice usable until the Host returns a definite answer.
-    val supported = state.launchableAgents
-    val kinds = listOf("codex", "claude") + listOfNotNull(KIMI_CODE_KIND.takeIf { state.kimiCodeSupported && supported?.contains(it) == true })
     val family = agentFamily(kind)
     /** Both native entries of a family can start here, so its version is a real choice (Codex terminal / desktop, DeepSeek Web / Desktop). */
-    fun versionsAvailable(of: String) = agentVariants(of).size > 1 && agentVariants(of).all { supported?.contains(it) == true }
+    fun versionsAvailable(of: String) = agentVariants(of).size > 1 && agentVariants(of).count { supported?.contains(it) == true && state.supportsKimiCode(it) } > 1
     LaunchedEffect(open) {
         if (open) {
             pressed = true; appearance.snapTo(0f)
@@ -150,82 +178,127 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
             pressed = false
             delay(InteractionMotion.duration(120).toLong())
             appearance.animateTo(1f, tween(InteractionMotion.duration(InteractionMotion.State)))
-            if (!directoryOpen) focus.requestFocus()
+            if (!importMode && !directoryOpen) focus.requestFocus()
         } else {
             appearance.animateTo(0f, tween(InteractionMotion.duration(InteractionMotion.State)))
             pressed = true
         }
     }
     LaunchedEffect(open, presetCwd, state.hostId) {
-        if (open) {
+        if (open && !importMode) {
             if (presetCwd != null) cwd = presetCwd
             if (cwd.isBlank()) cwd = state.runtimes.values.firstOrNull()?.cwd
                 ?: state.sessions.values.firstOrNull { it.cwd.isNotBlank() }?.cwd.orEmpty()
-            if (cwd.isBlank() && state.sessionBrowse == null) onBrowse(null)
+            if (cwd.isBlank() && workDirectory == null) onBrowse(null)
         }
     }
-    LaunchedEffect(state.sessionBrowse?.path) { if (cwd.isBlank()) cwd = state.sessionBrowse?.path.orEmpty() }
-    LaunchedEffect(supported, state.kimiCodeSupported) { if (supported != null && kind !in supported || kind == KIMI_CODE_KIND && !state.kimiCodeSupported)
-        kind = (listOf("codex", "codexDesktop", "claude") + kinds.filter { it == KIMI_CODE_KIND }).firstOrNull { supported?.contains(it) == true } ?: "codex"
+    LaunchedEffect(workDirectory?.path) { if (!importMode && cwd.isBlank()) cwd = workDirectory?.path.orEmpty() }
+    var allowUnavailableOpenCode by remember(state.hostId) { mutableStateOf(false) }
+    var opened by remember(state.hostId) { mutableStateOf(false) }
+    val configInProgress = state.supportsSessionConfiguration(kind) && (config?.requestId != null || config?.error != null)
+    val retainOpenClawDraft = kind == "openclaw" && !canLaunchOpenClaw && (configInProgress || openClawDiagnostic != null)
+    LaunchedEffect(open, supported, kinds, canChooseOpenCode, retainOpenClawDraft) {
+        if (!open) {
+            opened = false
+            allowUnavailableOpenCode = false
+            return@LaunchedEffect
+        }
+        val initialOpen = !opened
+        opened = true
+        // Preserve the draft while inspecting a current diagnostic or waiting on its own configuration.
+        // Neither condition adds OpenClaw to the set of launchable agents.
+        if (retainOpenClawDraft) return@LaunchedEffect
+        val next = reconcileDraftAgent(
+            current = kind,
+            supported = supported,
+            kinds = kinds,
+            canChooseOpenCode = canChooseOpenCode,
+            allowUnavailableOpenCode = allowUnavailableOpenCode,
+            preferLaunchable = initialOpen,
+        )
+        allowUnavailableOpenCode = next.allowUnavailableOpenCode
+        if (next.kind != kind) kind = next.kind
     }
     AgentTheme(agentBrand(kind)) {
         NeumorphSurface(Modifier.fillMaxWidth().testTag("session-draft").onGloballyPositioned { bounds = it.boundsInWindow() },
             style = if (pressed) NeumorphStyle.Pressed else NeumorphStyle.Raised, contentPadding = 16.dp) {
             Column(Modifier.fillMaxWidth().graphicsLayer { alpha = appearance.value; translationY = 4.dp.toPx() * (1 - appearance.value) },
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    kinds.forEach { agent ->
-                        val brand = agentBrand(agent)
-                        val variants = agentVariants(agent)
-                        val selected = family == agent
-                        val enabled = supported == null || variants.any { it in supported }
-                        val chooseCodexVersion = versionsAvailable(agent)
-                        Box(Modifier.size(48.dp).testTag("draft-agent-$agent").combinedClickable(
-                            interactionSource = remember { MutableInteractionSource() }, indication = null,
-                            enabled = enabled,
-                            role = if (chooseCodexVersion) Role.Button else Role.RadioButton,
-                            onClick = {
-                                if (chooseCodexVersion) agentMenu = agent
-                                else kind = variants.firstOrNull { supported?.contains(it) != false } ?: agent
-                            },
-                            onLongClick = if (chooseCodexVersion) ({ agentMenu = agent }) else null,
-                        ).semantics {
-                            this.selected = selected
-                            if (chooseCodexVersion) stateDescription = if (agent == "codex") L10n.tr("选择 Codex 终端版或桌面版")
-                                else variants.joinToString(" / ") { agentVariantTitle(it) }
-                        }) {
-                            Box(Modifier.align(Alignment.Center).size(36.dp), contentAlignment = Alignment.Center) {
-                                if (selected) AgentIconRecess(Modifier.fillMaxSize(), CircleShape)
-                                AgentIcon(brand, Modifier.size(20.dp).graphicsLayer { alpha = if (selected) 1f else 0.4f }, brand.title,
-                                    tintOverride = if (selected) null else LocalOrbisPalette.current.faint)
-                            }
-                            if (variants.size > 1) NeumorphMenu(agentMenu == agent, { agentMenu = null }) {
-                                variants.forEach { value ->
-                                    NeumorphMenuItem(text = { Text(agentVariantTitle(value)) },
-                                        onClick = { kind = value; agentMenu = null }, enabled = supported?.contains(value) != false)
-                                }
-                            }
-                        }
-                    }
+                val agentLabel: @Composable (Modifier) -> Unit = { modifier ->
                     val hasVariants = agentVariants(family).size > 1
                     val versionChoice = versionsAvailable(family)
-                    Row(Modifier.weight(1f).heightIn(min = 48.dp)
+                    Row(modifier.heightIn(min = 48.dp)
                         .testTag(if (family == "codex") "draft-codex-version" else if (hasVariants) "draft-$family-version" else "draft-agent-label")
                         .then(if (versionChoice) Modifier.orbisKeyboardFocus().clickable(
                             interactionSource = remember { MutableInteractionSource() }, indication = null,
                             role = Role.Button,
                         ) { agentMenu = family } else Modifier)
                         .semantics {
-                            if (hasVariants) stateDescription = agentVariantTitle(kind)
+                            if (hasVariants) stateDescription = launchLabel(kind)
                         }, verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
-                        Text(if (family == "codex") "Codex" else agentBrand(kind).title,
+                        Text(if (family == "codex") "Codex" else agentTitle(kind),
                             modifier = Modifier.weight(1f).testTag("draft-agent-name"), style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.primary, textAlign = TextAlign.End,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (hasVariants) Icon(when (kind) { "codexDesktop", "dshDesktop" -> OrbisSymbols.Computer; "dsh" -> Icons.Rounded.Language; else -> Icons.Rounded.Terminal },
                             null, Modifier.size(18.dp).testTag(if (family == "codex") "draft-codex-mode-icon" else "draft-$family-mode-icon"), tint = MaterialTheme.colorScheme.primary)
                     }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    kinds.forEach { agent ->
+                        val brand = agentBrand(agent)
+                        val variants = agentVariants(agent)
+                        val selected = family == agent
+                        val available = when (agent) {
+                            "opencode" -> canChooseOpenCode
+                            "openclaw" -> canLaunchOpenClaw
+                            else -> supported == null || variants.any { it in supported }
+                        }
+                        val enabled = when (agent) {
+                            "opencode" -> showOpenCode
+                            "openclaw" -> available || openClawDiagnostic != null
+                            else -> available
+                        }
+                        val chooseCodexVersion = versionsAvailable(agent)
+                        Box(Modifier.size(48.dp).testTag("draft-agent-$agent").combinedClickable(
+                            interactionSource = remember { MutableInteractionSource() }, indication = null,
+                            enabled = enabled,
+                            role = if (chooseCodexVersion) Role.Button else Role.RadioButton,
+                            onClick = {
+                                allowUnavailableOpenCode = agent == "opencode" && !canChooseOpenCode
+                                if (chooseCodexVersion) agentMenu = agent
+                                else kind = variants.firstOrNull { supported?.contains(it) != false } ?: agent
+                            },
+                            onLongClick = if (chooseCodexVersion) ({ agentMenu = agent }) else null,
+                        ).semantics {
+                            this.selected = selected
+                            if (chooseCodexVersion) stateDescription = if (agent == "codex" && state.unifiedCodexHistory) L10n.tr("启动方式")
+                                else variants.joinToString(" / ") { launchLabel(it) }
+                        }) {
+                            Box(Modifier.align(Alignment.Center).size(36.dp), contentAlignment = Alignment.Center) {
+                                if (selected) AgentIconRecess(Modifier.fillMaxSize(), CircleShape)
+                                AgentIcon(brand, Modifier.size(20.dp).graphicsLayer {
+                                    alpha = if (selected) (if (available) 1f else 0.6f) else (if (available) 0.4f else 0.25f)
+                                }, brand.title,
+                                    tintOverride = if (selected && available) null else LocalOrbisPalette.current.faint)
+                            }
+                            if (variants.size > 1) NeumorphMenu(agentMenu == agent, { agentMenu = null }) {
+                                variants.filter { enabledAgentKinds?.contains(it) != false }.forEach { value ->
+                                    NeumorphMenuItem(text = { Text(launchLabel(value)) },
+                                        onClick = { allowUnavailableOpenCode = false; kind = value; agentMenu = null }, enabled = supported?.contains(value) != false)
+                                }
+                            }
+                        }
+                    }
+                    if (kinds.size <= 5 && enabledAgentKinds?.contains(kind) != false) agentLabel(Modifier.weight(1f))
+                }
+                if (kinds.size > 5 && enabledAgentKinds?.contains(kind) != false) agentLabel(Modifier.fillMaxWidth())
+                if (allDisabled) Text(L10n.tr("没有已启用的 Agent"), Modifier.testTag("draft-no-enabled-agents"),
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                openCode.draftNotice(kind)?.let { message ->
+                    Text(message, Modifier.testTag("draft-opencode-unavailable"), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("draft-directory")
                     .orbisKeyboardFocus().clickable(role = Role.Button) { browsingFolders = false; projectSearch = ""; directoryOpen = true },
@@ -265,6 +338,9 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                     if (title != null) StatusWithInfo(title, L10n.hostText(error), error = true)
                     else Text(L10n.hostText(error), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
                 }
+                if (onReviewPreviousLaunch != null && state.trackedLaunches.any { it.configured && !it.following && (it.failure == null || it.unconfirmed) }) {
+                    NeumorphTextButton(L10n.tr("核对原启动"), onClick = onReviewPreviousLaunch)
+                }
                 Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     NeumorphTextField(fieldValue, { fieldValue = it; text = it.text }, Modifier.weight(1f).testTag("draft-message").focusRequester(focus).onGloballyPositioned { fieldBounds = it.boundsInWindow() }.onPreviewKeyEvent { event ->
                             if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) { onCancel(); true }
@@ -272,13 +348,13 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                                 !event.nativeKeyEvent.isAltPressed) { submit(); true }
                             else false
                         },
-                        placeholder = { Text(L10n.tr("让 {0} 做什么？", agentBrand(kind).title)) }, maxLines = 6,
+                        placeholder = { Text(if (canUseSelectedAgent) L10n.tr("让 {0} 做什么？", agentTitle(kind)) else L10n.tr("输入消息")) }, maxLines = 6,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(onSend = { if (fieldValue.composition == null) submit() }))
                     NeumorphIconButton(onClick = ::submit,
-                        icon = if (text.isBlank()) Icons.Rounded.PlayArrow else OrbisSymbols.ArrowUpward,
-                        contentDescription = L10n.tr(if (text.isBlank()) "启动" else "发出第一句话并创建会话"),
-                        enabled = cwd.isNotBlank() && state.canCreateSessionOn(state.hostId) && (kind != KIMI_CODE_KIND || state.kimiCodeSupported && config?.snapshot != null),
+                        icon = if (text.isBlank() && !importMode) Icons.Rounded.PlayArrow else OrbisSymbols.ArrowUpward,
+                        contentDescription = L10n.tr(if (text.isBlank() && !importMode) "启动" else "发出第一句话并创建会话"),
+                        enabled = canStart,
                         tint = MaterialTheme.colorScheme.primary, modifier = Modifier.testTag("draft-send"))
                 }
 
@@ -362,9 +438,9 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                     )
                 }
             } else {
-                RemoteDirectoryBrowser(state.sessionBrowse, state.e2eReady, onBrowse, onBrowseInto, onBrowseUp,
+                RemoteDirectoryBrowser(workDirectory, state.e2eReady, onBrowse, onBrowseInto, onBrowseUp,
                     modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp))
-                val browse = state.sessionBrowse
+                val browse = workDirectory
                 NeumorphActionButton(text = L10n.tr("使用此目录"), onClick = {
                     browse?.path?.takeIf(String::isNotBlank)?.let { cwd = it; directoryOpen = false }
                 }, enabled = browse != null && !browse.isLoading && browse.error == null && !browse.path.isNullOrBlank(),
@@ -401,16 +477,20 @@ private fun DraftConfigurationButton(label: String, value: String?, panel: Strin
 }
 
 /** Agents with a second native entry keep one emblem; the entry is a version beside it (ADR-0022, ADR-0076). */
-internal fun agentFamily(kind: String): String = when (kind) { "codexDesktop" -> "codex"; "dshDesktop" -> "dsh"; else -> kind }
+internal fun agentFamily(kind: String): String = when (kind) { "codexDesktop" -> "codex"; "dshDesktop" -> "dsh"; KIMI_CODE_DESKTOP_KIND -> KIMI_CODE_KIND; else -> kind }
 internal fun agentVariants(family: String): List<String> = when (family) {
     "codex" -> listOf("codex", "codexDesktop")
     "dsh" -> listOf("dsh", "dshDesktop")
+    KIMI_CODE_KIND -> listOf(KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND)
     else -> listOf(family)
 }
 internal fun agentVariantTitle(kind: String): String = when (kind) {
-    "codex" -> L10n.tr("Codex 终端版")
-    "codexDesktop" -> L10n.tr("Codex 桌面版")
-    "dsh" -> L10n.tr("DeepSeek 网页版")
-    "dshDesktop" -> L10n.tr("DeepSeek 桌面版")
-    else -> agentBrand(kind).title
+    "codex" -> "Codex CLI"
+    "codexDesktop" -> CODEX_DESKTOP_LABEL
+    "dsh" -> "DeepSeek Web"
+    "dshDesktop" -> DEEPSEEK_DESKTOP_LABEL
+    KIMI_CODE_KIND -> L10n.tr("Kimi Code Web")
+    KIMI_CODE_DESKTOP_KIND -> agentTitle(kind)
+    "openclaw" -> "OpenClaw"
+    else -> agentTitle(kind)
 }

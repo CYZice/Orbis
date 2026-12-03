@@ -29,6 +29,13 @@ enum HomePresentation: Equatable {
     case ready([HomeRuntimeCard])
 }
 
+/// Legacy Hosts have no enablement directory; only filter the dial when their backend roster is known.
+func legacyAgentDialKinds(supported: [String]?, launchable: [String]?) -> [String]? {
+    guard supported != nil || launchable != nil else { return nil }
+    let announced = Set((supported ?? []) + (launchable ?? []))
+    return ["codex", "claude", "dsh", "pi", "agy"].filter(announced.contains)
+}
+
 /// 首页同步进度。首版快照发布前由列表区域显示，发布后由连接胶囊显示，不再占用单独一行。
 enum HomeSyncStatus: Equatable {
     case idle
@@ -47,6 +54,328 @@ final class HostConnection: ObservableObject {
     let notifications = RuntimeNotifications()
     private let replyCompletions: ReplyCompletionTracker
     @Published private(set) var pairings: [HostPairing] = []
+    struct AgentEnablementRow: Identifiable, Equatable {
+        let id: String
+        let label: String
+        let enabled: Bool
+    }
+    private static let agentEnablementFeature = "agent.enablement.v1"
+    @Published private(set) var agentEnablementRows: [AgentEnablementRow] = [] {
+        didSet { if oldValue != agentEnablementRows { directoryViewRevision &+= 1 } }
+    }
+    /// Nil is the legacy/unknown view; an empty set means the Host disabled every source.
+    var enabledAgentKinds: Set<String>? {
+        agentEnablementRevision.map { _ in Set(agentEnablementRows.filter(\.enabled).map(\.id)) }
+    }
+    struct AgentDialReview: Decodable, Equatable, Hashable {
+        let kind: String
+        let revision: Int
+        let sessions: [String]
+        let total: Int?
+        let token: String?
+    }
+    struct AgentDialChoice: Equatable {
+        let kind: String
+        let target: Bool
+        let previous: Bool
+        let review: AgentDialReview?
+        let expectedRevision: Int?
+    }
+    struct AgentDialNotice: Equatable {
+        let kind: String?
+        let status: String
+        let id: String
+        var revision: Int? = nil
+    }
+    private struct AgentDialRequest {
+        let id: String
+        let choice: AgentDialChoice?
+        let revision: Int?
+    }
+    @Published private(set) var agentEnablementAvailable = false
+    private(set) var agentEnablementRevision: Int?
+    @Published private(set) var agentDialCached: [AgentEnablementRow]?
+    @Published private(set) var agentDialSynchronized = false
+    @Published private(set) var agentDialReview: AgentDialReview?
+    @Published private(set) var agentDialNotice: AgentDialNotice?
+    @Published private(set) var agentDialLastSync: Date?
+    @Published private(set) var agentDialQueue: [AgentDialChoice] = []
+    @Published private var agentDialRequest: AgentDialRequest?
+    var agentEnablementPending: String? { agentDialRequest?.id }
+    private var agentDialScoped = false
+    var agentDialCanEdit: Bool { agentEnablementAvailable && agentDialSynchronized && connection == .secured }
+    func agentDialChoice(_ kind: String) -> AgentDialChoice? {
+        if let current = agentDialRequest?.choice, current.kind == kind { return current }
+        return agentDialQueue.first { $0.kind == kind }
+    }
+    func agentDialVisualEnabled(_ kind: String, committed: Bool) -> Bool { agentDialChoice(kind)?.previous ?? committed }
+    func agentDialQueued(_ kind: String) -> Bool { agentDialQueue.contains { $0.kind == kind } }
+
+    private func resetAgentEnablement(keepDialCache: Bool = true) {
+        if let request = agentDialRequest, let change = request.choice {
+            agentDialNotice = AgentDialNotice(kind: change.kind, status: "interrupted", id: request.id)
+        } else if agentDialNotice?.status != "interrupted" { agentDialNotice = nil }
+        agentEnablementAvailable = false; agentDialSynchronized = false; agentDialScoped = false
+        agentDialRequest = nil; agentDialReview = nil; agentDialQueue = []
+        agentEnablementRevision = nil; agentEnablementRows = []
+        if !keepDialCache { agentDialCached = nil; agentDialLastSync = nil; agentDialNotice = nil }
+        resetAgentExtensions()
+    }
+
+    @Published private(set) var agentExtensionsAvailable = false
+    @Published private(set) var agentExtensionsSnapshot: AgentExtensionsSnapshotData?
+    @Published private(set) var agentExtensionsRequestId: String?
+    @Published private(set) var agentExtensionsNotice: String?
+
+    private func resetAgentExtensions() {
+        agentExtensionsAvailable = false
+        agentExtensionsSnapshot = nil
+        agentExtensionsRequestId = nil
+        agentExtensionsNotice = nil
+    }
+
+    func refreshAgentExtensions() {
+        guard agentExtensionsAvailable, agentExtensionsRequestId == nil else { return }
+        let id = "agent-extensions:" + UUID().uuidString
+        agentExtensionsRequestId = id
+        agentExtensionsNotice = nil
+        sendAgentExtensionPayload(id: id, payload: [
+            "type": "agent.extensions.read",
+            "requestId": id,
+            "protocolVersion": orbisProtocolVersion,
+        ])
+    }
+
+    func toggleExtensionMcp(serverId: String, target: String, enabled: Bool) {
+        guard agentExtensionsAvailable, connection == .secured, agentExtensionsRequestId == nil,
+              let rev = agentExtensionsSnapshot?.revision else { return }
+        let id = "agent-extensions:" + UUID().uuidString
+        agentExtensionsRequestId = id
+        agentExtensionsNotice = nil
+        sendAgentExtensionPayload(id: id, payload: [
+            "type": "agent.extensions.mcp.toggle",
+            "requestId": id,
+            "protocolVersion": orbisProtocolVersion,
+            "serverId": serverId,
+            "target": target,
+            "enabled": enabled,
+            "expectedRevision": rev,
+        ])
+    }
+
+    func toggleExtensionSkill(skillId: String, target: String, enabled: Bool) {
+        guard agentExtensionsAvailable, connection == .secured, agentExtensionsRequestId == nil,
+              let rev = agentExtensionsSnapshot?.revision else { return }
+        let id = "agent-extensions:" + UUID().uuidString
+        agentExtensionsRequestId = id
+        agentExtensionsNotice = nil
+        sendAgentExtensionPayload(id: id, payload: [
+            "type": "agent.extensions.skill.toggle",
+            "requestId": id,
+            "protocolVersion": orbisProtocolVersion,
+            "skillId": skillId,
+            "target": target,
+            "enabled": enabled,
+            "expectedRevision": rev,
+        ])
+    }
+
+    func resyncAgentExtensions(target: String? = nil) {
+        guard agentExtensionsAvailable, connection == .secured, agentExtensionsRequestId == nil,
+              let rev = agentExtensionsSnapshot?.revision else { return }
+        let id = "agent-extensions:" + UUID().uuidString
+        agentExtensionsRequestId = id
+        agentExtensionsNotice = nil
+        var payload: [String: Any] = [
+            "type": "agent.extensions.resync",
+            "requestId": id,
+            "protocolVersion": orbisProtocolVersion,
+            "expectedRevision": rev,
+        ]
+        if let target, !target.isEmpty { payload["target"] = target }
+        sendAgentExtensionPayload(id: id, payload: payload)
+    }
+
+    private func sendAgentExtensionPayload(id: String, payload: [String: Any]) {
+        guard transport.send(payload) else {
+            if agentExtensionsRequestId == id {
+                agentExtensionsRequestId = nil
+                agentExtensionsNotice = L10n.tr("扩展设置尚未确认，请重试")
+            }
+            return
+        }
+        let generation = connectionGeneration
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, self.connectionGeneration == generation, self.agentExtensionsRequestId == id else { return }
+            self.agentExtensionsRequestId = nil
+            self.agentExtensionsNotice = L10n.tr("扩展设置尚未确认，请重试")
+        }
+    }
+
+    private func receiveAgentExtensions(_ message: [String: Any]) {
+        guard agentExtensionsAvailable,
+              let incoming = AgentExtensionsSnapshotData.parse(message["snapshot"] as? [String: Any]) else { return }
+        let isResult = message["type"] as? String == "agent.extensions.result"
+        let status = message["status"] as? String
+        guard !isResult || ["applied", "conflict", "unchanged"].contains(status ?? "") else { return }
+        let reqId = message["requestId"] as? String
+        if let reqId, reqId != agentExtensionsRequestId { return }
+        let currentRev = agentExtensionsSnapshot?.revision ?? -1
+        if incoming.revision >= currentRev {
+            agentExtensionsSnapshot = incoming
+        }
+        if let reqId, reqId == agentExtensionsRequestId {
+            agentExtensionsRequestId = nil
+            let detail = (message["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if status == "conflict" {
+                agentExtensionsNotice = detail ?? L10n.tr("扩展配置已在其他设备更新，请确认后重试")
+            } else {
+                agentExtensionsNotice = detail
+            }
+        }
+    }
+
+    private func rejectAgentExtensions(_ message: [String: Any]) {
+        guard let reqId = message["requestId"] as? String, reqId == agentExtensionsRequestId else { return }
+        agentExtensionsRequestId = nil
+        let detail = (message["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        agentExtensionsNotice = detail ?? L10n.tr("无法读取或保存扩展设置")
+    }
+
+    func dismissAgentDialReview(_ review: AgentDialReview) {
+        if agentDialReview == review { agentDialReview = nil; pumpAgentDial() }
+    }
+    func cancelQueuedAgentDial() {
+        if !agentDialQueue.isEmpty { agentDialQueue = [] }
+        if agentDialReview != nil { agentDialReview = nil }
+    }
+
+    func setAgentEnabled(_ kind: String, enabled: Bool, expectedRevision: Int? = nil, review: AgentDialReview? = nil) {
+        guard agentDialCanEdit, let revision = agentEnablementRevision, expectedRevision == nil || expectedRevision == revision,
+              agentDialRequest?.choice?.kind != kind, agentDialReview == nil || agentDialReview == review else { return }
+        if let index = agentDialQueue.firstIndex(where: { $0.kind == kind }) {
+            if agentDialQueue[index].previous == enabled { agentDialQueue.remove(at: index) }
+            return
+        }
+        guard let row = agentEnablementRows.first(where: { $0.id == kind && $0.enabled != enabled }),
+              review == nil || (!enabled && review == agentDialReview && review?.revision == revision && review?.kind == kind) else { return }
+        let choice = AgentDialChoice(kind: kind, target: enabled, previous: row.enabled, review: review, expectedRevision: expectedRevision ?? review?.revision)
+        if review != nil { agentDialQueue.insert(choice, at: 0) } else { agentDialQueue.append(choice) }
+        if agentDialReview?.kind == kind { agentDialReview = nil }
+        agentDialNotice = nil
+        pumpAgentDial()
+    }
+
+    func refreshAgentEnablement() {
+        // Authenticated device.ready may precede the transport's .secured callback.
+        guard agentEnablementAvailable, agentDialRequest == nil, agentDialQueue.isEmpty else { return }
+        agentDialSynchronized = false
+        requestAgentDial(nil, revision: nil)
+    }
+
+    private func pumpAgentDial() {
+        guard agentDialCanEdit, agentDialRequest == nil, agentDialReview == nil, let revision = agentEnablementRevision else { return }
+        while !agentDialQueue.isEmpty {
+            let next = agentDialQueue.removeFirst()
+            guard agentEnablementRows.contains(where: { $0.id == next.kind && $0.enabled == next.previous }),
+                  next.expectedRevision == nil || next.expectedRevision == revision else {
+                agentDialNotice = .init(kind: next.kind, status: "conflict", id: UUID().uuidString)
+                continue
+            }
+            requestAgentDial(next, revision: revision); return
+        }
+    }
+
+    private func requestAgentDial(_ choice: AgentDialChoice?, revision: Int?) {
+        let id = "agent-enablement:" + UUID().uuidString
+        agentDialRequest = AgentDialRequest(id: id, choice: choice, revision: revision)
+        var request: [String: Any] = ["type": choice == nil ? "agent.enablement.read" : "agent.enablement.write", "requestId": id, "protocolVersion": orbisProtocolVersion]
+        if let choice, let revision {
+            request["kind"] = choice.kind; request["enabled"] = choice.target; request["expectedRevision"] = revision
+            if let review = choice.review {
+                if let token = review.token { request["review"] = token } else { request["confirmDisable"] = true }
+            }
+        }
+        guard transport.send(request) else { failAgentDial(id); return }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            self?.failAgentDial(id)
+        }
+    }
+
+    private func failAgentDial(_ id: String) {
+        guard let request = agentDialRequest, request.id == id else { return }
+        agentDialRequest = nil; agentDialSynchronized = false; agentDialQueue = []; agentDialReview = nil
+        agentDialNotice = .init(kind: request.choice?.kind, status: request.choice == nil ? "readFailed" : "interrupted", id: id)
+        if request.choice != nil { refreshAgentEnablement() }
+    }
+
+    private func receiveAgentEnablement(_ message: [String: Any]) {
+        guard agentEnablementAvailable, let snapshot = message["snapshot"] as? [String: Any],
+              let revision = snapshot["revision"] as? Int, (0...9_007_199_254_740_991).contains(revision),
+              let raw = snapshot["agents"] as? [[String: Any]], raw.count <= 128 else { return }
+        let rows = raw.compactMap { row -> AgentEnablementRow? in
+            guard let id = row["kind"] as? String, (1...64).contains(id.count),
+                  let label = row["label"] as? String, (1...128).contains(label.count), let enabled = row["enabled"] as? Bool else { return nil }
+            // Keep the product name stable when an older Host sends a translated label.
+            let displayLabel = AgentIdentity.desktopTitle(for: id) ?? label
+            return AgentEnablementRow(id: id, label: displayLabel, enabled: enabled)
+        }
+        guard rows.count == raw.count, Set(rows.map(\.id)).count == rows.count else { return }
+        let isResult = message["type"] as? String == "agent.enablement.result"
+        let status = message["status"] as? String
+        guard !isResult || ["applied", "conflict", "unchanged"].contains(status ?? "") else { return }
+        let owned = agentDialRequest.flatMap { $0.id == message["requestId"] as? String && ($0.choice != nil) == isResult ? $0 : nil }
+        guard (message["requestId"] == nil || owned != nil), (!isResult || owned?.choice != nil) else { return }
+        let expectedResultRevision = owned?.revision.map { $0 + 1 }
+        let staleResult = owned?.choice != nil && (revision < (agentEnablementRevision ?? -1) ||
+            status == "applied" && expectedResultRevision != revision)
+        var other: AgentEnablementRow?
+        if revision > (agentEnablementRevision ?? -1) {
+            other = rows.first { row in agentDialChoice(row.id) == nil && (agentDialCached ?? []).contains { $0.id == row.id && $0.enabled != row.enabled } }
+            agentEnablementRevision = revision
+            if rows != agentEnablementRows { agentEnablementRows = rows }
+            if rows != agentDialCached { agentDialCached = rows }
+            agentDialLastSync = Date()
+            if agentDialReview?.revision != revision { agentDialReview = nil }
+        }
+        if let owned {
+            agentDialRequest = nil
+            if let change = owned.choice {
+                if status == "conflict" || staleResult { agentDialNotice = .init(kind: change.kind, status: "conflict", id: owned.id) }
+                else if !change.target, status == "applied", agentEnablementRows.contains(where: { $0.id == change.kind && !$0.enabled }) {
+                    agentDialNotice = .init(kind: change.kind, status: "disabled", id: owned.id, revision: agentEnablementRevision)
+                } else if status == "applied" { agentDialNotice = nil }
+            } else {
+                if agentDialNotice?.status == "readFailed" { agentDialNotice = nil }
+                agentDialSynchronized = true
+            }
+        }
+        if owned?.choice == nil, let other { agentDialNotice = .init(kind: other.id, status: other.enabled ? "externalOn" : "externalOff", id: "snapshot:\(revision)") }
+        pumpAgentDial()
+    }
+
+    private func rejectAgentDial(_ message: [String: Any]) {
+        guard let request = agentDialRequest, request.id == message["requestId"] as? String else { return }
+        agentDialRequest = nil
+        if let change = request.choice, !change.target, let revision = agentEnablementRevision, revision == request.revision {
+            if agentDialScoped, let raw = message["review"] as? [String: Any], let review: AgentDialReview = jsonDecode(raw), review.kind == change.kind,
+               review.revision == revision, let total = review.total, total >= max(1, review.sessions.count), review.sessions.count <= 24,
+               review.sessions.allSatisfy({ (1...256).contains($0.count) }),
+               let token = review.token, token.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil {
+                agentDialReview = review; pumpAgentDial(); return
+            }
+            if !agentDialScoped, message["code"] as? String == "agent_disable_confirmation_required" {
+                agentDialReview = .init(kind: change.kind, revision: revision, sessions: [], total: nil, token: nil)
+                pumpAgentDial(); return
+            }
+        }
+        let status = request.choice == nil ? "readFailed" : agentEnablementRevision == request.revision ? "failed" : "conflict"
+        agentDialNotice = .init(kind: request.choice?.kind, status: status, id: request.id)
+        pumpAgentDial()
+    }
+
     @Published private(set) var selectedHostId: String?
     @Published private(set) var runtimes: [RuntimeSummary] = [] { didSet { runtimeIndex = Dictionary(runtimes.map { ($0.runtimeId, $0) }, uniquingKeysWith: { _, last in last }); markHomeMetadataChanged(); directoryInputRevision &+= 1; directoryMetadataRevision &+= 1; directoryViewRevision &+= 1 } }
     @Published private(set) var sessions: [SessionSummary] = [] {
@@ -60,8 +389,8 @@ final class HostConnection: ObservableObject {
     private var sessionCatalogTaskID = UUID()
     private var runtimeIndex: [String: RuntimeSummary] = [:]
     @Published private(set) var messages: [ChatMessage] = [] { didSet { scheduleTranscript() } }
-    @Published private(set) var selectedRuntimeId: String? { didSet { directoryViewRevision &+= 1 } }
-    @Published private(set) var connection: ConnectionState = .offline { didSet { markHomeMetadataChanged(); directoryViewRevision &+= 1 } }
+    @Published private(set) var selectedRuntimeId: String? { didSet { directoryViewRevision &+= 1; notificationCleanupChanged.send() } }
+    @Published private(set) var connection: ConnectionState = .offline { didSet { markHomeMetadataChanged(); directoryViewRevision &+= 1; notificationCleanupChanged.send() } }
     @Published private(set) var activePath: String? { didSet { homeViewRevision &+= 1 } }
     @Published private(set) var feedback = FeedbackState()
     /// Read-only compatibility projection; every writer declares F3/F4 at the call site.
@@ -70,16 +399,25 @@ final class HostConnection: ObservableObject {
     var feedbackChatVisible = false
     private var failedTransferRounds: [String: Int] = [:]
     private var toastTimeout: Task<Void, Never>?
-    struct ObjectFeedback: Equatable { let sessionId: String?; let message: String }
+    struct ObjectFeedback: Equatable {
+        let sessionId: String?
+        let message: String
+        var cardOnly = false
+    }
     @Published private(set) var objectErrors: [String: ObjectFeedback] = [:] { didSet { homeViewRevision &+= 1 } }
     @Published private(set) var composerErrors: [String: ObjectFeedback] = [:]
     @Published private(set) var sessionOperationErrors: [String: String] = [:] { didSet { directoryViewRevision &+= 1 } }
     @Published private(set) var queueErrors: [String: String] = [:]
-    @Published private(set) var interactionErrors: [String: String] = [:]
+    // Local response feedback: runtime → request → message. Never sent to the Host.
+    @Published private(set) var interactionErrors: [String: [String: String]] = [:]
     @Published private(set) var menuErrors: [String: String] = [:]
-    func objectError(_ runtimeId: String) -> String? {
-        guard let error = objectErrors[runtimeId], let runtime = runtimeIndex[runtimeId], error.sessionId == runtime.sessionId else { return nil }
+    func objectError(_ runtimeId: String, includeCardOnly: Bool = true) -> String? {
+        guard let error = objectErrors[runtimeId], includeCardOnly || !error.cardOnly,
+              let runtime = runtimeIndex[runtimeId], error.sessionId == runtime.sessionId else { return nil }
         return error.message
+    }
+    func clearObjectError(_ runtimeId: String) {
+        if objectErrors[runtimeId] != nil { objectErrors[runtimeId] = nil }
     }
     func composerError(_ runtimeId: String) -> String? {
         let runtime = runtimeIndex[runtimeId] ?? (selectedRuntime?.runtimeId == runtimeId ? selectedRuntime : nil)
@@ -97,9 +435,9 @@ final class HostConnection: ObservableObject {
     func clearSessionLaunchValidationError() {
         if sessionLaunchErrorIsValidation { sessionLaunchError = nil }
     }
-    private func inlineFeedback(_ message: String, runtimeId: String? = nil) {
+    private func inlineFeedback(_ message: String, runtimeId: String? = nil, cardOnly: Bool = false) {
         if let id = runtimeId ?? selectedRuntimeId, let runtime = runtimeIndex[id] {
-            objectErrors[id] = ObjectFeedback(sessionId: runtime.sessionId, message: FeedbackText.reason(message))
+            objectErrors[id] = ObjectFeedback(sessionId: runtime.sessionId, message: FeedbackText.reason(message), cardOnly: cardOnly)
         } else if let launch = launching, runtimeId == nil || runtimeId == launch.placeholder {
             launching?.failure = FeedbackText.reason(message)
         } else if runtimeId == nil { sessionLaunchError = FeedbackText.reason(message) }
@@ -118,13 +456,19 @@ final class HostConnection: ObservableObject {
     }
     func dismissFeedbackBanner() { feedback.dismissBanner() }
     func dismissFeedbackToast() { toastTimeout?.cancel(); toastTimeout = nil; feedback.dismissToast() }
-    func setFeedbackForeground(_ active: Bool) { feedback.setForeground(active); if !active { toastTimeout?.cancel(); toastTimeout = nil } }
+    func setFeedbackForeground(_ active: Bool) {
+        feedback.setForeground(active)
+        if !active { transfers.browserPreview.close(); toastTimeout?.cancel(); toastTimeout = nil }
+    }
     func clearFeedbackScope(preservingConnectionConditions: Bool = false) {
         toastTimeout?.cancel(); toastTimeout = nil
         if preservingConnectionConditions { feedback.clearTransientPresentation() } else { feedback.clear() }
         objectErrors = [:]; composerErrors = [:]; sessionOperationErrors = [:]; menuErrors = [:]; historyErrors = [:]; queueErrors = [:]; interactionErrors = [:]
-        sessionConfigurationError = nil; sessionLaunchError = nil; configFailures = [:]; transfers.error = nil
-        browse = nil; toolContent.close(); menuOptions.cancel(); menuOptionsTimeout?.cancel()
+        if openClawConfigurationCwd != nil {
+            configurationTimeout?.cancel(); sessionConfigurationRequest = nil; openClawConfigurationCwd = nil
+        }
+        sessionConfigurationError = nil; sessionLaunchError = nil; configFailures = [:]; transfers.error = nil; transfers.clearUploadErrors()
+        dismissBrowse(); toolContent.close(); menuOptions.cancel(); menuOptionsTimeout?.cancel()
     }
     private func connectionFeedback(_ condition: FeedbackCondition) {
         switch condition {
@@ -141,72 +485,102 @@ final class HostConnection: ObservableObject {
     @Published private(set) var commands: [String: [SlashCommand]] = [:] { didSet { homeViewRevision &+= 1; chatRewindRevision &+= 1 } }
     @Published private(set) var supportedAgents: [String]?
     @Published private(set) var launchableAgents: [String]?
+    @Published private(set) var openCodeAvailability: OpenCodeAvailability?
+    @Published private var openClawBackendAdvice: String?
+    var canLaunchOpenClaw: Bool {
+        (launchableAgents ?? supportedAgents)?.contains("openclaw") == true &&
+            openClawNegotiated && enabledAgentKinds?.contains("openclaw") != false
+    }
+    func openClawDraftDiagnostic(language: AppLanguage = AppLocalization.shared.language) -> String? {
+        guard connection == .secured, openClawNegotiated, enabledAgentKinds?.contains("openclaw") != false, !canLaunchOpenClaw,
+              let openClawBackendAdvice else { return nil }
+        return L10n.format(openClawBackendAdvice, language: language)
+    }
     @Published private(set) var sessionConfigurationSupported = false
     @Published private(set) var kimiCodeSupported = false {
         didSet { if oldValue != kimiCodeSupported { directoryInputRevision &+= 1; directoryMetadataRevision &+= 1; directoryViewRevision &+= 1 } }
     }
+    @Published private(set) var kimiCodeDesktopSupported = false {
+        didSet { if oldValue != kimiCodeDesktopSupported { directoryInputRevision &+= 1; directoryMetadataRevision &+= 1; directoryViewRevision &+= 1 } }
+    }
+    @Published private(set) var openClawNegotiated = false
+    @Published private(set) var agyNegotiated = false
+    // ADR-0090: only an authenticated Host that advertises `session.spawn.auto` changes the legacy default.
+    private var defaultSessionSpawnMode = "tui"
     @Published private(set) var sessionConfiguration: SessionConfigurationSnapshot?
     @Published private(set) var proposedSessionConfiguration: SessionConfigurationValues?
     @Published private(set) var sessionConfigurationRequest: String?
     @Published private(set) var sessionConfigurationError: String?
+    private(set) var openClawConfigurationCwd: String?
     @Published private(set) var sessionLaunchError: String? {
-        didSet { sessionLaunchErrorIsValidation = false; sessionLaunchErrorAwaitsConnection = false }
+        didSet {
+            sessionLaunchErrorIsValidation = false; sessionLaunchErrorAwaitsConnection = false
+        }
     }
     private var sessionLaunchErrorIsValidation = false
+    private var previousLaunchToReview: String? {
+        launchJournal.pending.lazy.compactMap { $0["launchId"] as? String }
+            .first { id in self.launch(id)?.following != true }
+    }
+    var canReviewPreviousLaunch: Bool { previousLaunchToReview != nil }
     /// SC102: an activation that never reached the computer is resolved by the
     /// next ready connection or successful activation write.
     private var sessionLaunchErrorAwaitsConnection = false
-    private var configuredLaunchId: String?
     private var configurationTimeout: Task<Void, Never>?
     private let launchJournalRoot: URL
     private var launchJournalURL: URL { launchJournalRoot.appendingPathComponent((selectedHostId ?? "unpaired").addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + ".json") }
     private let localStores: HostLocalStores
     private var launchJournal: ConfiguredLaunchJournal { localStores.journal(at: launchJournalURL) }
-    private var hasLaunchJournal: Bool { !launchJournal.loaded || launchJournal.snapshot != nil }
-    private func readLaunchJournal() -> [String: Any]? { launchJournal.snapshot }
+    var recoveredLaunchDraft: ConfiguredLaunchJournal.RecoveredDraft? { launchJournal.recoveredDraft }
+    private var draftReturnLaunchId: String?
+    func takeReturnedLaunchDraft() -> ConfiguredLaunchJournal.RecoveredDraft? {
+        guard let id = draftReturnLaunchId else { return nil }
+        draftReturnLaunchId = nil
+        return launchJournal.recoveredDraft(for: id)
+    }
     private func writeLaunchJournal(_ value: [String: Any], creating: Bool = false) -> Task<Bool, Never>? {
         let journal = launchJournal
-        guard let task = journal.update(expectedId: creating ? nil : value["launchId"] as? String, value: value) else { return nil }
-        let id = value["launchId"] as? String
+        guard let id = value["launchId"] as? String,
+              let task = creating ? journal.reserve(value) : journal.update(id, value: value) else { return nil }
         runAsyncTransaction { [weak self] in
-            if await !task.value, self?.launchJournal === journal, journal.launchId == id {
-                self?.sessionLaunchError = L10n.tr("无法保存启动恢复记录，请重试")
-                if self?.launching?.requestId == id {
-                    self?.launching?.unconfirmed = true
-                    self?.launching?.failure = L10n.tr("无法保存启动恢复记录，请重试")
-                }
+            if await !task.value, self?.launchJournal === journal, journal.acceptsResult(for: id) {
+                self?.markConfiguredLaunchUnconfirmed(id, reason: L10n.tr("无法保存启动恢复记录，请重试"))
             }
         }
         return task
-    }
-    private func clearLaunchJournal() {
-        let journal = launchJournal
-        journal.update(expectedId: journal.launchId, value: nil)
-        configuredLaunchId = nil
-        sessionLaunchError = nil
     }
     private func startConfigurationTimeout(_ id: String) {
         configurationTimeout?.cancel()
         configurationTimeout = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
             guard let self, self.sessionConfigurationRequest == id else { return }
-            self.sessionConfigurationRequest = nil; self.sessionConfigurationError = L10n.tr("配置未确认，请刷新核对")
+            self.sessionConfigurationRequest = nil
+            self.sessionConfigurationError = self.openClawConfigurationCwd == nil ? L10n.tr("配置未确认，请刷新核对")
+                : L10n.tr("未收到电脑回复，请检查连接后重试")
         }
     }
     var sessionConfigurationValues: SessionConfigurationValues { proposedSessionConfiguration ?? sessionConfiguration?.values ?? SessionConfigurationValues() }
 
+    func supportsSessionConfiguration(for agent: String) -> Bool {
+        enabledAgentKinds?.contains(agent) != false && sessionConfigurationSupported && (agent != "openclaw" || openClawNegotiated) && (agent != "agy" || agyNegotiated) &&
+            supportsKimiCode(kind: agent, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported)
+    }
+
     func loadSessionConfiguration(agent: String, cwd: String) {
-        guard sessionConfigurationSupported, connection == .secured, !cwd.isEmpty, agent != kimiCodeKind || kimiCodeSupported else { return }
+        guard supportsSessionConfiguration(for: agent), connection == .secured, !cwd.isEmpty else { return }
         let id = UUID().uuidString
-        startConfigurationTimeout(id)
+        openClawConfigurationCwd = agent == "openclaw" ? cwd : nil
         sessionConfigurationRequest = id; sessionConfiguration = nil; proposedSessionConfiguration = nil; sessionConfigurationError = nil
-        if !transport.send(["type": "session.configuration.read", "protocolVersion": orbisProtocolVersion, "requestId": id, "agentKind": agent, "cwd": cwd]) {
-            sessionConfigurationRequest = nil; sessionConfigurationError = L10n.tr("配置未发送，请检查连接")
+        if transport.send(["type": "session.configuration.read", "protocolVersion": orbisProtocolVersion, "requestId": id, "agentKind": agent, "cwd": cwd]) {
+            startConfigurationTimeout(id)
+        } else {
+            configurationTimeout?.cancel(); sessionConfigurationRequest = nil
+            sessionConfigurationError = agent == "openclaw" ? L10n.tr("配置请求未发送，请检查连接后重试") : L10n.tr("配置未发送，请检查连接")
         }
     }
 
     func saveSessionConfiguration(_ values: SessionConfigurationValues) {
-        guard connection == .secured, let config = sessionConfiguration else { return }
+        guard connection == .secured, let config = sessionConfiguration, config.agentKind != "openclaw" else { return }
         let id = UUID().uuidString; startConfigurationTimeout(id); sessionConfigurationRequest = id; proposedSessionConfiguration = values; sessionConfigurationError = nil
         if !transport.send(["type": "session.configuration.save", "protocolVersion": orbisProtocolVersion, "requestId": id,
                             "agentKind": config.agentKind, "cwd": config.cwd, "binding": config.binding, "revision": config.revision, "values": values.payload]) {
@@ -214,67 +588,87 @@ final class HostConnection: ObservableObject {
         }
     }
 
-    private func recoverConfiguredLaunch() {
+    private func canReadConfiguredLaunch(_ agent: String) -> Bool {
+        sessionConfigurationSupported && connection == .secured && supportsKimiCode(kind: agent, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported)
+    }
+
+    private func recoverConfiguredLaunch(_ targetId: String? = nil) {
         let journal = launchJournal, generation = connectionGeneration
         runAsyncTransaction { [weak self] in
             await journal.waitLoaded()
-            guard let self, !Task.isCancelled, generation == self.connectionGeneration,
-                  let saved = journal.snapshot, let id = journal.launchId,
-                  let persisted = self.writeLaunchJournal(saved), await persisted.value,
-                  !Task.isCancelled, generation == self.connectionGeneration, journal.launchId == id else { return }
-            self.restoreConfiguredLaunch()
+            guard let self else { return }
+            let ids = journal.pending.compactMap { $0["launchId"] as? String }
+            for (index, id) in ids.enumerated() {
+                guard !Task.isCancelled, generation == self.connectionGeneration else { return }
+                // A ready receipt may have advanced this record while another ID was being saved.
+                guard targetId == nil || targetId == id, journal.acceptsResult(for: id),
+                      let saved = journal.snapshot(id), let agent = saved["agentKind"] as? String,
+                      self.canReadConfiguredLaunch(agent) else { continue }
+                self.restoreConfiguredLaunch(saved, id: id, show: false,
+                    mayRestoreSelection: targetId == nil && index == 0 && self.allowAutomaticLaunchSelection &&
+                        self.launching == nil && self.selectedOfflineSession == nil)
+                guard let persisted = self.writeLaunchJournal(saved), await persisted.value,
+                      !Task.isCancelled, generation == self.connectionGeneration, journal.acceptsResult(for: id),
+                      self.canReadConfiguredLaunch(agent) else { continue }
+                _ = self.transport.send(["type": "session.launch.read", "protocolVersion": orbisProtocolVersion, "requestId": id, "launchId": id])
+            }
         }
     }
-    private func restoreConfiguredLaunch() {
-        guard sessionConfigurationSupported, let saved = readLaunchJournal(), let id = saved["launchId"] as? String,
-              let agent = saved["agentKind"] as? String, let cwd = saved["cwd"] as? String,
-              connection == .secured, agent != kimiCodeKind || kimiCodeSupported else { return }
-        configuredLaunchId = id
-        let rejected = saved["rejected"] as? Bool == true
-        if launching == nil && (saved["sessionId"] == nil || (saved["firstMessageId"] as? String).flatMap { pendingSends.item($0) } == nil) {
+    private func restoreConfiguredLaunch(_ saved: [String: Any], id: String, show: Bool, mayRestoreSelection: Bool = false) {
+        guard let agent = saved["agentKind"] as? String, let cwd = saved["cwd"] as? String else { return }
+        if launch(id) == nil {
             let placeholder = "launch:" + id
             _ = ledger.create(opId: id, kind: OperationKinds.launch, target: placeholder, policy: OperationKinds.launchPolicy,
                               basis: ledgerBasis(OperationKinds.runtimesDomain), payload: .launch(requestId: id, placeholder: placeholder), written: true, now: Date())
-            launching = LaunchState(requestId: id, placeholder: placeholder, target: ["type": "new", "agentKind": agent, "cwd": cwd],
-                                    title: L10n.tr("新会话"), cwd: cwd, agentKind: agent, resumed: nil, sessionId: nil)
-            if saved["following"] as? Bool == false { launching?.following = false }
-            else { selectedRuntimeId = placeholder }
-            activationRequestId = rejected ? nil : id
+            let following = mayRestoreSelection && saved["following"] as? Bool != false
+            let restored = LaunchState(requestId: id, placeholder: placeholder, target: ["type": "new", "agentKind": agent, "cwd": cwd],
+                title: L10n.tr("新会话"), cwd: cwd, agentKind: agent, resumed: nil, sessionId: nil, unconfirmed: true, configured: true,
+                following: following, codexLaunchMode: (saved["codexLaunchMode"] as? String).flatMap(CodexLaunchMode.init(rawValue:)))
+            if following { allowAutomaticLaunchSelection = false; launching = restored; selectedRuntimeId = placeholder }
+            else { backgroundLaunches[id] = restored }
             if let text = saved["firstMessage"] as? String, !text.isEmpty, let messageId = saved["firstMessageId"] as? String,
                pendingSends.item(messageId) == nil {
                 pendingSendHostId = selectedHostId
                 var send = PendingSend(messageId: messageId, commandId: saved["firstCommandId"] as? String ?? messageId,
-                    sessionId: placeholder, text: text, attachments: [], delivery: nil, createdAt: Date(), anchorMessageId: nil)
-                send.state = rejected ? .failed(saved["error"] as? String ?? L10n.tr("配置未确认")) : .unconfirmed
+                    sessionId: placeholder, runtimeId: placeholder, text: text, attachments: [], delivery: nil, createdAt: Date(), anchorMessageId: nil)
+                send.state = .unconfirmed; send.needsDeliveryEvidence = true
                 pendingSends.add(send); publishMessages()
             }
         }
-        if rejected {
-            launching?.failure = saved["error"] as? String ?? L10n.tr("配置未确认"); launching?.unconfirmed = false
-            return
+        if show, var restored = launch(id) {
+            if launching?.requestId != id { parkForegroundLaunch() }
+            allowAutomaticLaunchSelection = false
+            backgroundLaunches[id] = nil
+            restored.following = true; launching = restored
+            selectedOfflineSession = nil; selectedRuntimeId = restored.placeholder
+            activationRevision += 1
         }
-        _ = transport.send(["type": "session.launch.read", "protocolVersion": orbisProtocolVersion, "requestId": id, "launchId": id])
     }
 
     private func createConfiguredSession(agent: String, cwd: String, firstMessage: String) -> Bool {
-        guard connection == .secured, activationRequestId == nil, let config = sessionConfiguration,
-              config.agentKind == agent, config.cwd == cwd, sessionConfigurationError == nil, agent != kimiCodeKind || kimiCodeSupported else { return false }
-        guard !hasLaunchJournal else { recoverConfiguredLaunch(); sessionLaunchError = L10n.tr("请先核对上一次启动及首句结果"); return false }
+        guard enabledAgentKinds?.contains(agent) != false, connection == .secured, let config = sessionConfiguration,
+              config.agentKind == agent, config.cwd == cwd, sessionConfigurationError == nil, supportsKimiCode(kind: agent, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return false }
         let id = UUID().uuidString, placeholder = "launch:" + id
         let creation = ledger.create(opId: id, kind: OperationKinds.launch, target: placeholder, policy: OperationKinds.launchPolicy,
             basis: ledgerBasis(OperationKinds.runtimesDomain), payload: .launch(requestId: id, placeholder: placeholder), written: false, now: Date())
         guard creation == .created else { return false }
-        let payload: [String: Any] = ["type": "session.launch", "protocolVersion": orbisProtocolVersion, "requestId": id, "launchId": id,
-            "agentKind": agent, "cwd": cwd, "binding": config.binding, "revision": config.revision, "values": sessionConfigurationValues.payload, "spawnMode": kimiSpawnMode(agent)]
+        var payload: [String: Any] = ["type": "session.launch", "protocolVersion": orbisProtocolVersion, "requestId": id, "launchId": id,
+            "agentKind": agent, "cwd": cwd, "binding": config.binding, "revision": config.revision, "values": agent == "openclaw" ? SessionConfigurationValues().payload : sessionConfigurationValues.payload,
+            "spawnMode": agent == "openclaw" || agent == "agy" ? "headless" : kimiSpawnMode(agent, otherwise: defaultSessionSpawnMode)]
+        if unifiedCodexHistory, ["codex", "codexDesktop"].contains(agent) {
+            payload["codexLaunchMode"] = agent == "codexDesktop" ? "desktop" : "terminal"
+        }
         let firstId = UUID().uuidString, firstCommand = UUID().uuidString
         guard let persisted = writeLaunchJournal(payload.merging(["firstMessage": firstMessage, "firstMessageId": firstId, "firstCommandId": firstCommand]) { _, new in new }, creating: true) else {
             ledger.remove(id); return false
         }
+        parkForegroundLaunch()
         sessionLaunchError = nil
-        configuredLaunchId = id; activationRequestId = id; pendingActivation = "new"; activatingSessionId = "new"
+        activationRequestId = id; pendingActivation = "new"; activatingSessionId = "new"
         launching = LaunchState(requestId: id, placeholder: placeholder, target: ["type": "new", "agentKind": agent, "cwd": cwd],
                                 title: firstMessage.isEmpty ? (cwd.split(separator: "/").last.map(String.init) ?? L10n.tr("新会话")) : String(firstMessage.prefix(22)),
-                                cwd: cwd, agentKind: agent, resumed: nil, sessionId: nil)
+                                cwd: cwd, agentKind: agent, resumed: nil, sessionId: nil, configured: true,
+                                codexLaunchMode: (payload["codexLaunchMode"] as? String).flatMap(CodexLaunchMode.init(rawValue:)))
         toolContent.close(); turnFileChanges.clear(); dismissPreview(); selectedOfflineSession = nil; selectedRuntimeId = placeholder; messages = []
         activationRevision += 1
         if !firstMessage.isEmpty, let runtime = selectedRuntime, let operation = ledger.operation(id) {
@@ -283,13 +677,23 @@ final class HostConnection: ObservableObject {
         let generation = connectionGeneration
         runAsyncTransaction { [weak self] in
             guard await persisted.value, let self, !Task.isCancelled, generation == self.connectionGeneration,
-                  self.configuredLaunchId == id, self.connection == .secured, agent != kimiCodeKind || self.kimiCodeSupported else { return }
+                  self.launchJournal.acceptsResult(for: id), self.connection == .secured, supportsKimiCode(kind: agent, web: self.kimiCodeSupported, desktop: self.kimiCodeDesktopSupported) else { return }
             if self.transport.send(payload) { self.handleLedger(self.ledger.written(id, now: Date())) }
-            else { self.launching?.unconfirmed = true }
+            else { self.markConfiguredLaunchUnconfirmed(id) }
         }
         return true
     }
     @Published private(set) var codexDesktop: CodexDesktopAttach?
+    @Published private(set) var unifiedCodexHistory = false {
+        didSet {
+            if oldValue != unifiedCodexHistory { directoryInputRevision &+= 1; directoryMetadataRevision &+= 1; directoryViewRevision &+= 1 }
+        }
+    }
+    var directoryEnabledAgentKinds: Set<String>? {
+        guard unifiedCodexHistory, var kinds = enabledAgentKinds else { return enabledAgentKinds }
+        if kinds.remove("codexDesktop") != nil { kinds.insert("codex") }
+        return kinds
+    }
     /// PERF-12 (Android parity): the composer owns the text it is editing; a keystroke is stored and
     /// persisted here without publishing. Writes that originate in the store advance `draftRevision`
     /// so a visible composer reloads them.
@@ -305,7 +709,7 @@ final class HostConnection: ObservableObject {
     @Published private(set) var interactions: [String: [InteractionRequest]] = [:] { didSet { homeInputRevision &+= 1 } }
     /// 回答结算后在原位短暂显示的结果（约 2.5 秒，V16）：runtimeId → 结果。
     @Published private(set) var interactionOutcomes: [String: InteractionOutcome] = [:]
-    struct InteractionOutcome: Equatable { let id: UUID; let text: String }
+    struct InteractionOutcome: Equatable { let id: UUID; let requestId: String; let text: String }
     @Published private(set) var queuedMessages: [String: [QueuedMessage]] = [:]
     /// ADR-0049：本机已发出、尚未在源端落地的消息。按 Session 归属，只属于 `pendingSendHostId`。
     @Published private(set) var pendingSends = PendingSendOutbox()
@@ -350,10 +754,36 @@ final class HostConnection: ObservableObject {
         var sessionId: String?
         var failure: String?
         var unconfirmed = false
+        var configured = false
+        var rejected = false
+        var endingWait = false
+        var canEndConfiguredLaunch: Bool { configured && (unconfirmed || failure != nil) }
         /// 用户仍停在这个启动页：成功后切到真实会话；离开后不再把用户拉回，会话照常出现在首页。
         var following = true
+        var spawnModeOverride: String? = nil
+        var codexLaunchMode: CodexLaunchMode? = nil
     }
     @Published private(set) var launching: LaunchState?
+    @Published private var backgroundLaunches: [String: LaunchState] = [:]
+    /// Cold recovery can restore a launch page only until the user chooses where to go.
+    private var allowAutomaticLaunchSelection = true
+    private var trackedLaunches: [LaunchState] { [launching].compactMap { $0 } + backgroundLaunches.values }
+    private func launch(_ id: String) -> LaunchState? { launching?.requestId == id ? launching : backgroundLaunches[id] }
+    private func updateLaunch(_ value: LaunchState) {
+        if launching?.requestId == value.requestId { launching = value }
+        else { backgroundLaunches[value.requestId] = value }
+    }
+    private func parkForegroundLaunch() {
+        stopFollowingLaunch()
+        guard let previous = launching else { return }
+        if previous.rejected {
+            retireConfiguredLaunch(previous.requestId, firstId: launchJournal.snapshot(previous.requestId)?["firstMessageId"] as? String)
+            return
+        }
+        backgroundLaunches[previous.requestId] = previous
+        launching = nil; launchComposerFocused = false
+        if activationRequestId == previous.requestId || (activationRequestId == nil && pendingActivation == previous.sessionId) { clearActivation() }
+    }
     /// 启动期间消息的占位 Session → 确认后的 Session。
     private var launchSessions: [String: String] = [:]
     /// 启动页输入框是否有焦点；会话上线切到真实会话页时把焦点交给新页面，正在输入不被打断（ADR-0049 §6.8）。
@@ -365,6 +795,13 @@ final class HostConnection: ObservableObject {
     /// 此快照只在当前配对的内存中保留，不把磁盘目录缓存当成本次在线会话。
     @Published private(set) var homePresentation: HomePresentation = .preparing { didSet { homeViewRevision &+= 1 } }
     private var homeDirectoryReceived = false { didSet { markHomeMetadataChanged() } }
+    // SC121: keep destructive notification reads separate from the cached home UI.
+    let notificationCleanupChanged = PassthroughSubject<Void, Never>()
+    private var notificationConnectionStartedAt = Date()
+    private var notificationDirectoryConfirmedAt: Date?
+    private var notificationDirectoryUpdates = 0
+    private var notificationOfflineRuntimes: Set<String> = []
+    private var replyNotificationCompletions: Set<ReplyNotificationCleanup.Turn> = []
     private var homeInputRevision = 0
     private var homeMetadataRevision = 0
     private var preparedSyncRevision = -1
@@ -401,7 +838,9 @@ final class HostConnection: ObservableObject {
             while !Task.isCancelled {
                 let revision = self.directoryInputRevision, metadata = self.directoryMetadataRevision
                 let catalog = await self.directoryWorker.resolve(sessions: self.sessions, runtimes: self.runtimes,
-                    messages: self.conversations, archived: OperationKinds.archiveOverrides(self.ledger), kimiCodeSupported: self.kimiCodeSupported)
+                    messages: self.conversations, archived: OperationKinds.archiveOverrides(self.ledger), kimiCodeSupported: self.kimiCodeSupported,
+                    kimiCodeDesktopSupported: self.kimiCodeDesktopSupported,
+                    unifiedCodex: self.unifiedCodexHistory)
                 guard !Task.isCancelled else { break }
                 // Transcript chunks may arrive continuously. A serial, older result may advance
                 // the same catalog; newer metadata/archives must fence it out.
@@ -426,12 +865,363 @@ final class HostConnection: ObservableObject {
     var homeRuntimesUpdating: Bool {
         connection != .secured || !homeDirectoryReceived || !runtimes.allSatisfy(homeFactsComplete)
     }
+    func liveActivityInventoryComplete(_ eligibleRuntimes: [RuntimeSummary]) -> Bool {
+        connection == .secured && homeDirectoryReceived && eligibleRuntimes.allSatisfy(homeFactsComplete)
+    }
+
+    func replyNotificationFacts() -> ReplyNotificationCleanup.HostFacts? {
+        guard connection == .secured, homeDirectoryReceived, filteredReady == nil, notificationDirectoryUpdates == 0,
+              let directoryConfirmedAt = notificationDirectoryConfirmedAt else { return nil }
+        var facts = ReplyNotificationCleanup.HostFacts(generation: historyGeneration, approvals: notificationOfflineRuntimes.isEmpty ? [:] : nil,
+            approvalsConfirmedThrough: runtimes.isEmpty ? directoryConfirmedAt : nil)
+        let completionReady = !homeRuntimesUpdating
+        if completionReady {
+            facts.knownCompletions = replyNotificationCompletions
+            facts.localTurnStarts = replyCompletions.completedTurnStarts
+        }
+        for runtime in runtimes {
+            let id = runtime.runtimeId
+            let snapshot = agentState.snapshots[id]
+            if let session = runtime.sessionId, let snapshot, snapshot.sessionId == session, snapshot.error == nil, !snapshot.truncated {
+                if completionReady, !snapshot.pending.contains("execution"), snapshot.missing["execution"] == nil,
+                   let execution = snapshot.domains["execution"], execution.availability == "ready", execution.completeness == "complete",
+                   let turn = ReplyNotificationCleanup.Turn(runtime: id, session: session, value: execution.value["turn"]) {
+                    facts.latestTurns.append(turn)
+                }
+                if !snapshot.pending.contains("interactions"), snapshot.missing["interactions"] == nil,
+                   let approvals = snapshot.approvalInventory, let checked = approvals.confirmedAt {
+                    facts.approvals?[id] = approvals.pending
+                    facts.settledApprovals[id] = approvals.removed
+                    facts.approvalsConfirmedThrough = min(facts.approvalsConfirmedThrough ?? checked, checked)
+                    continue
+                }
+            }
+            // One unreconciled runtime is sufficient to withhold Host-wide absence.
+            facts.approvals = nil
+        }
+        if completionReady, historyWindowVisible, !isLaunchPage, let selected = selectedRuntime, let session = selected.sessionId,
+           !session.isEmpty, runtimes.filter({ $0.sessionId == session }).count <= 1 {
+            facts.viewedSessions.insert(session)
+            // An offline Codex selection can carry the catalog ID rather than the
+            // wire ID. Use the committed catalog alias only when it is unique.
+            if selectedOfflineSession != nil {
+                let live = runtimes.filter { $0.directorySessionId == session }
+                if live.count == 1, let wireSession = live[0].sessionId,
+                   runtimes.filter({ $0.sessionId == wireSession }).count == 1 { facts.viewedSessions.insert(wireSession) }
+            }
+        }
+        return facts
+    }
+
+    func recheckReplyNotificationApprovals() {
+        guard connection == .secured, homeDirectoryReceived, notificationDirectoryUpdates == 0 else { return }
+        for runtime in runtimes { agentState.subscribe(runtime: runtime, recheck: true) }
+    }
+
+    private func rememberReplyNotificationCompletions(_ turns: [ReplyNotificationCleanup.Turn]) {
+        let count = replyNotificationCompletions.count
+        replyNotificationCompletions.formUnion(turns)
+        guard replyNotificationCompletions.count != count else { return }
+        if replyNotificationCompletions.count > 512 {
+            replyNotificationCompletions = Set(replyNotificationCompletions.sorted { $0.startedAt > $1.startedAt }.prefix(512))
+        }
+        notificationCleanupChanged.send()
+    }
     var homeCards: [HomeRuntimeCard] {
         guard case .ready(let cards) = homePresentation else { return [] }
         let closing = closingRuntimeIds
         return cards.filter { !closing.contains($0.id) }.map { card in var copy = card; copy.error = runtimeIndex[card.id]?.sessionId == card.runtime.sessionId ? objectError(card.id) : nil; return copy }
     }
     var homeRuntimes: [RuntimeSummary] { homeCards.map(\.runtime) }
+    /// IMPORT-06: read the live catalog, not the selected chat or cached history.
+    func externalImportRuntime(_ target: ExternalImportTarget) -> RuntimeSummary? {
+        guard let host = selectedHost, target.hostId == host.hostId,
+              target.pairingKey == PushNotificationIdentity.pairingKey(host) else { return nil }
+        return externalImportRuntimes().first { $0.sessionId == target.sessionId && $0.cwd == target.cwd }
+    }
+
+    func externalImportDestinations() -> [ExternalImportDestination] { externalImportChoices().map(\.destination) }
+
+    /// `current` marks this connection's open chat; the caller decides whether this Host is the foreground one.
+    func externalImportChoices() -> [ExternalImportChoice] {
+        guard let host = selectedHost else { return [] }
+        let pairingKey = PushNotificationIdentity.pairingKey(host)
+        return externalImportRuntimes().compactMap { runtime in
+            guard let sessionId = runtime.sessionId else { return nil }
+            return ExternalImportChoice(destination: ExternalImportDestination(target: .init(hostId: host.hostId, pairingKey: pairingKey,
+                sessionId: sessionId, cwd: runtime.cwd), hostName: host.hostName,
+                sessionName: directoryCatalog.titles[sessionId] ?? sessionTitle(runtime: runtime, session: sessionIndex[sessionId])),
+                agentKind: agentKind(runtime), running: runtime.status == "running", current: runtime.runtimeId == selectedRuntimeId)
+        }
+    }
+
+    /// True while this pairing may still publish sessions, so an empty picker is not yet final.
+    var externalImportConnecting: Bool {
+        connection == .connecting || connection == .online || (connection == .secured && !homeDirectoryReceived)
+    }
+
+    private func externalImportRuntimes() -> [RuntimeSummary] {
+        guard connection == .secured, homeDirectoryReceived else { return [] }
+        let counts = Dictionary(grouping: runtimes.compactMap(\.sessionId), by: { $0 }).mapValues(\.count)
+        let closing = closingRuntimeIds, archiving = OperationKinds.archiveOverrides(ledger), enabled = enabledAgentKinds
+        return runtimes.filter { runtime in
+            guard enabled?.contains(agentKind(runtime) ?? "pi") != false, let id = runtime.sessionId, !id.isEmpty, counts[id] == 1, !runtime.cwd.isEmpty,
+                  ["idle", "running"].contains(runtime.status), !closing.contains(runtime.runtimeId),
+                  archiving[id] == nil else { return false }
+            guard let session = sessionIndex[id] else { return true }
+            return session.archived != true && providerMismatch(session) == nil
+        }
+    }
+    // IMPORT-06: sending a draft must not resolve through the currently selected chat or Host.
+    private var importReady = false
+    @Published private(set) var supportsHostResources = false
+    @Published private(set) var resourceSnapshot: HostResourceSnapshotUi?
+    @Published private(set) var resourcesLoading = false
+    @Published private(set) var resourceActionBusy = false
+    @Published private(set) var resourceError: String?
+    private var resourceActionRequestId: String?
+    private func resetHostResources() {
+        supportsHostResources = false
+        resourceSnapshot = nil
+        resourcesLoading = false
+        resourceActionBusy = false
+        resourceError = nil
+        resourceActionRequestId = nil
+    }
+    private var importDeliveryActive = false
+    private var importWait: (attempt: ExternalImportAttempt, target: ExternalImportTarget, query: Bool,
+                             continuation: CheckedContinuation<ExternalImportReceipt, Never>, timeout: Task<Void, Never>)?
+
+    private func importConnection(_ target: ExternalImportTarget) -> Bool {
+        guard let host = selectedHost, host.hostId == target.hostId,
+              PushNotificationIdentity.pairingKey(host) == target.pairingKey else { return false }
+        return connection == .secured && homeDirectoryReceived && importReady && transport.allowsExternalImports
+    }
+
+    var canLaunchExternalImport: Bool {
+        connection == .secured && homeDirectoryReceived && importReady && transport.allowsExternalImports && sessionConfigurationSupported
+    }
+
+    private enum ImportLaunchResult: Equatable { case ready(String), failed, unconfirmed }
+    private var importLaunchWait: (launch: ExternalImportLaunch, requestId: String, query: Bool,
+                                   continuation: CheckedContinuation<ImportLaunchResult, Never>, timeout: Task<Void, Never>)?
+
+    private func matchesImportLaunch(_ launch: ExternalImportLaunch) -> Bool {
+        guard let host = selectedHost else { return false }
+        return host.hostId == launch.hostId && PushNotificationIdentity.pairingKey(host) == launch.pairingKey && canLaunchExternalImport
+    }
+
+    func launchExternalImport(_ batch: ExternalImportBatch, from inbox: ExternalImportStore,
+                              agent: String, cwd: String, instruction: String,
+                              phase: @escaping @MainActor (ExternalImportPhase) -> Void = { _ in }) async throws {
+        guard !importDeliveryActive else { throw ExternalImportProblem.busy }
+        guard canLaunchExternalImport, let host = selectedHost else { throw ExternalImportProblem.hostUpgrade }
+        guard enabledAgentKinds?.contains(agent) != false, let config = sessionConfiguration, config.agentKind == agent, config.cwd == cwd,
+              sessionConfigurationRequest == nil, sessionConfigurationError == nil,
+              (launchableAgents ?? supportedAgents ?? []).contains(agent), !cwd.isEmpty else { throw ExternalImportProblem.launchConfiguration }
+        importDeliveryActive = true; defer { importDeliveryActive = false }
+        let launch = ExternalImportLaunch(id: "import-launch:" + UUID().uuidString, hostId: host.hostId,
+            pairingKey: PushNotificationIdentity.pairingKey(host), hostName: host.hostName, agent: agent, cwd: cwd, instruction: instruction)
+        let generation = connectionGeneration, history = historyGeneration, epoch = admittedModelEpoch
+        let fallback = L10n.tr("请查看附件。"), prefix = L10n.tr("导入的内容：")
+        try await Task.detached {
+            _ = try ExternalImportStore.messageBody(text: batch.text, instruction: instruction, attachmentFallback: fallback, quotedPrefix: prefix)
+            try inbox.reserveLaunch(batch.id, launch: launch)
+        }.value
+        guard matchesImportLaunch(launch), generation == connectionGeneration, history == historyGeneration, epoch == admittedModelEpoch,
+              enabledAgentKinds?.contains(agent) != false, config == sessionConfiguration,
+              sessionConfigurationRequest == nil, sessionConfigurationError == nil else {
+            try await Task.detached { try inbox.failLaunch(batch.id, launchId: launch.id) }.value
+            throw ExternalImportProblem.launchConfiguration
+        }
+        let result = await waitForExternalLaunch(launch, configuration: config)
+        try await continueExternalLaunch(batch, launch: launch, result: result, inbox: inbox, phase: phase)
+    }
+
+    /// Recovery reads the original Host launch. It never sends another create, even if Host reports absence.
+    func recoverExternalLaunch(_ batch: ExternalImportBatch, in inbox: ExternalImportStore,
+                               phase: @escaping @MainActor (ExternalImportPhase) -> Void = { _ in }) async throws {
+        guard !importDeliveryActive else { throw ExternalImportProblem.busy }
+        guard batch.attempt == nil, let launch = batch.launch, !launch.failed, matchesImportLaunch(launch) else { throw ExternalImportProblem.targetUnavailable }
+        importDeliveryActive = true; defer { importDeliveryActive = false }
+        let result = await waitForExternalLaunch(launch, configuration: nil)
+        try await continueExternalLaunch(batch, launch: launch, result: result, inbox: inbox, phase: phase)
+    }
+
+    private func continueExternalLaunch(_ batch: ExternalImportBatch, launch: ExternalImportLaunch, result: ImportLaunchResult,
+                                        inbox: ExternalImportStore, phase: @escaping @MainActor (ExternalImportPhase) -> Void) async throws {
+        if result == .failed { try await Task.detached { try inbox.failLaunch(batch.id, launchId: launch.id) }.value; return }
+        guard case .ready(let sessionId) = result, matchesImportLaunch(launch) else { return }
+        let target = ExternalImportTarget(hostId: launch.hostId, pairingKey: launch.pairingKey, sessionId: sessionId, cwd: launch.cwd)
+        let bound = try await Task.detached {
+            try inbox.bindLaunch(batch.id, launch: launch, destination: .init(target: target, hostName: launch.hostName,
+                sessionName: directoryTitle(launch.cwd)))
+        }.value
+        // Ready confirms configuration separately from the live runtime directory.
+        for _ in 0..<50 {
+            guard matchesImportLaunch(launch) else { return }
+            if let runtime = externalImportRuntime(target), agentKind(runtime) == launch.agent {
+                try await deliverExternalBatch(bound, from: inbox, instruction: launch.instruction, phase: phase)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw ExternalImportProblem.targetUnavailable
+    }
+
+    private func waitForExternalLaunch(_ launch: ExternalImportLaunch, configuration: SessionConfigurationSnapshot?) async -> ImportLaunchResult {
+        await withCheckedContinuation { continuation in
+            let query = configuration == nil, requestId = "import-launch:" + UUID().uuidString
+            let timeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(query ? 20 : 90)) } catch { return }
+                guard self?.importLaunchWait?.requestId == requestId else { return }
+                self?.finishExternalLaunch(.unconfirmed)
+            }
+            importLaunchWait = (launch, requestId, query, continuation, timeout)
+            var wire: [String: Any] = ["type": query ? "session.launch.read" : "session.launch", "protocolVersion": orbisProtocolVersion,
+                                       "requestId": requestId, "launchId": launch.id]
+            if let configuration {
+                wire["agentKind"] = launch.agent; wire["cwd"] = launch.cwd; wire["binding"] = configuration.binding
+                wire["revision"] = configuration.revision; wire["values"] = configuration.values.payload; wire["spawnMode"] = defaultSessionSpawnMode
+            }
+            if !transport.send(wire) { finishExternalLaunch(.unconfirmed) }
+        }
+    }
+
+    private func finishExternalLaunch(_ result: ImportLaunchResult) {
+        guard let wait = importLaunchWait else { return }
+        importLaunchWait = nil; wait.timeout.cancel(); wait.continuation.resume(returning: result)
+    }
+
+    private func consumeExternalLaunch(_ message: [String: Any], type: String) -> Bool {
+        guard type == "session.launch.result" || type == "protocol.error",
+              let request = message["requestId"] as? String, request.hasPrefix("import-launch:") else { return false }
+        guard let wait = importLaunchWait, wait.requestId == request else { return true }
+        if type == "protocol.error" { finishExternalLaunch(.unconfirmed); return true }
+        guard message["launchId"] as? String == wait.launch.id else { return true }
+        switch message["phase"] as? String {
+        case "ready":
+            if message["agentKind"] as? String == wait.launch.agent, message["cwd"] as? String == wait.launch.cwd,
+               let sessionId = message["sessionId"] as? String, !sessionId.isEmpty {
+                finishExternalLaunch(.ready(sessionId))
+            } else { finishExternalLaunch(.unconfirmed) }
+        case "failed": finishExternalLaunch(message["sessionId"] == nil ? .failed : .unconfirmed)
+        case "unknown", "absent": finishExternalLaunch(.unconfirmed)
+        default: if wait.query { finishExternalLaunch(.unconfirmed) }
+        }
+        return true
+    }
+
+    func sendExternalImport(_ batch: ExternalImportBatch, from inbox: ExternalImportStore, instruction: String,
+                            phase: @escaping @MainActor (ExternalImportPhase) -> Void = { _ in }) async throws {
+        guard !importDeliveryActive else { throw ExternalImportProblem.busy }
+        importDeliveryActive = true; defer { importDeliveryActive = false }
+        try await deliverExternalBatch(batch, from: inbox, instruction: instruction, phase: phase)
+    }
+
+    private func deliverExternalBatch(_ batch: ExternalImportBatch, from inbox: ExternalImportStore, instruction: String,
+                                      phase: @escaping @MainActor (ExternalImportPhase) -> Void) async throws {
+        guard let target = batch.destination?.target, let runtime = externalImportRuntime(target) else { throw ExternalImportProblem.targetUnavailable }
+        guard importConnection(target) else { throw ExternalImportProblem.hostUpgrade }
+        let generation = connectionGeneration, history = historyGeneration, epoch = admittedModelEpoch
+        let runtimeId = runtime.runtimeId, ownership = runtimeOwnership[runtimeId]
+        func current() -> Bool {
+            !Task.isCancelled && connectionGeneration == generation && historyGeneration == history && admittedModelEpoch == epoch &&
+                runtimeOwnership[runtimeId] == ownership && importConnection(target) && externalImportRuntime(target)?.runtimeId == runtimeId
+        }
+        let sources = try await Task.detached { try inbox.uploadSources(batch.id, target: target) }.value
+        let fallback = L10n.tr("请查看附件。"), prefix = L10n.tr("导入的内容：")
+        let body = try await Task.detached {
+            try ExternalImportStore.messageBody(text: batch.text, instruction: instruction, attachmentFallback: fallback, quotedPrefix: prefix)
+        }.value
+        var paths: [String] = []
+        for (index, (source, file)) in sources.enumerated() {
+            phase(.uploading(index + 1, sources.count))
+            paths.append(try await transfers.uploadImport(source, file: file, target: target, runtimeId: runtimeId, ifReady: current))
+        }
+        phase(.sending)
+        guard current() else { throw ExternalImportProblem.targetUnavailable }
+        let attempt = ExternalImportAttempt(id: UUID(), runtimeId: runtimeId, receipt: .pending, instruction: instruction)
+        try await Task.detached { try inbox.beginDelivery(batch.id, target: target, attempt: attempt) }.value
+        let receipt: ExternalImportReceipt
+        if current(), let runtime = externalImportRuntime(target) {
+            let id = attempt.id.uuidString
+            var command: [String: Any] = ["type": "user_message", "text": body, "messageId": id]
+            if runtime.status == "running" { command["delivery"] = "followUp" }
+            if !paths.isEmpty { command["attachments"] = paths }
+            receipt = await waitForImport(attempt, target: target, query: false, command: command)
+        } else { receipt = .failed }
+        try await Task.detached { try inbox.recordDelivery(batch.id, attempt: attempt.id, receipt: receipt) }.value
+    }
+
+    func checkExternalImport(_ batch: ExternalImportBatch, in inbox: ExternalImportStore) async throws {
+        guard !importDeliveryActive else { throw ExternalImportProblem.busy }
+        guard let target = batch.destination?.target, let attempt = batch.attempt,
+              attempt.receipt != .accepted, attempt.receipt != .failed else { return }
+        guard importConnection(target) else { throw ExternalImportProblem.targetUnavailable }
+        importDeliveryActive = true; defer { importDeliveryActive = false }
+        let receipt = await waitForImport(attempt, target: target, query: true)
+        try await Task.detached { try inbox.recordDelivery(batch.id, attempt: attempt.id, receipt: receipt) }.value
+    }
+
+    private func waitForImport(_ attempt: ExternalImportAttempt, target: ExternalImportTarget, query: Bool,
+                               command: [String: Any]? = nil) async -> ExternalImportReceipt {
+        guard importConnection(target) else { return query ? .unconfirmed : .failed }
+        return await withCheckedContinuation { completion in
+            let id = attempt.id.uuidString
+            let timeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(query ? 10 : 65)) } catch { return }
+                guard self?.importWait?.attempt.id == attempt.id else { return }
+                self?.finishExternalImport(.unconfirmed)
+            }
+            importWait = (attempt, target, query, completion, timeout)
+            var wire: [String: Any] = ["type": query ? "external-import.result.read" : "runtime.command",
+                "protocolVersion": orbisProtocolVersion, "runtimeId": attempt.runtimeId, "commandId": id,
+                "importTarget": ["sessionId": target.sessionId, "cwd": target.cwd]]
+            if let command { wire["command"] = command }
+            if !transport.send(wire) { finishExternalImport(query ? .unconfirmed : .failed) }
+        }
+    }
+
+    private func finishExternalImport(_ result: ExternalImportReceipt) {
+        guard let wait = importWait else { return }
+        importWait = nil; wait.timeout.cancel(); wait.continuation.resume(returning: result)
+    }
+
+    private func consumeExternalImport(_ message: [String: Any], type: String) -> Bool {
+        if type == "external-import.result" {
+            if let wait = importWait, wait.query, message["commandId"] as? String == wait.attempt.id.uuidString,
+               message["runtimeId"] as? String == wait.attempt.runtimeId, let target = message["importTarget"] as? [String: String],
+               target["sessionId"] == wait.target.sessionId, target["cwd"] == wait.target.cwd,
+               let status = (message["status"] as? String).flatMap(ExternalImportReceipt.init(rawValue:)) {
+                finishExternalImport(status)
+            }
+            return true
+        }
+        guard let wait = importWait else { return false }
+        if type == "protocol.error", message["commandId"] as? String == wait.attempt.id.uuidString {
+            let definite = ["import_target_changed", "import_attachments_unverified", "runtime_offline", "unsupported_command", "provider_switching", "host_busy", "invalid_command"]
+            finishExternalImport(!wait.query && definite.contains(message["code"] as? String ?? "") ? .failed : .unconfirmed)
+            return true
+        }
+        if type == "runtime.event", !wait.query, message["runtimeId"] as? String == wait.attempt.runtimeId,
+           let event = message["event"] as? [String: Any], event["commandId"] as? String == wait.attempt.id.uuidString {
+            switch event["type"] as? String {
+            case "command.result":
+                switch event["status"] as? String {
+                case "pending": break
+                case "failure": finishExternalImport(.failed)
+                case "success", nil: finishExternalImport(event["ok"] as? Bool == true ? .accepted : .failed)
+                default: finishExternalImport(.unconfirmed)
+                }
+                return true
+            case "runtime.error": finishExternalImport(.unconfirmed); return true
+            default: break
+            }
+        }
+        return false
+    }
+
     private var homeActionsRevision = -1
     private var selectableHomeIds: Set<String> = []
     private var closableHomeIds: Set<String> = []
@@ -476,6 +1266,9 @@ final class HostConnection: ObservableObject {
                 guard !Task.isCancelled, host == self.selectedHostId, self.connection == .secured else { break }
                 guard revision == self.homeInputRevision else { continue }
                 self.homeFallbackRuntimes = next.fallback
+                if !next.capturedPreviews.isEmpty {
+                    _ = self.queueSessionCatalog([], previewTitles: next.capturedPreviews)
+                }
                 let presentation = HomePresentation.ready(next.cards)
                 if self.homePresentation != presentation { self.homePresentation = presentation }
                 break
@@ -522,17 +1315,12 @@ final class HostConnection: ObservableObject {
     private var agentStateObservation: AnyCancellable?
     private let secure: SecureStorage
     private let transport: OrbisTransport
-    var relayTransportKind: RelayTransportKind? { transport.relayTransportKind }
-    var relayTransportMode: RelayTransportMode { transport.relayTransportMode }
-    func setRelayTransportMode(_ mode: RelayTransportMode) {
-        transport.setRelayTransportMode(mode)
-        objectWillChange.send()
-    }
     private let deviceName: String
     private let preferences: UserDefaults?
+    private let downloadBrowserPaths: DownloadBrowserPathStore
     let historyWorker: SessionHistoryWorker
     @Published private(set) var cachedSessionIds: Set<String> = []
-    @Published private(set) var selectedOfflineSession: SessionSummary?
+    @Published private(set) var selectedOfflineSession: SessionSummary? { didSet { notificationCleanupChanged.send() } }
     @Published private(set) var cachedHistoryOptions: [RuntimeOption] = []
     @Published private(set) var turnTimings: [String: SessionTurnTiming] = [:] { didSet { scheduleTranscript() } }
     @Published private(set) var chatTranscript = ChatTranscript.empty
@@ -569,7 +1357,7 @@ final class HostConnection: ObservableObject {
                 guard let input = self.transcriptInput else { break }
                 let next = await self.transcriptWorker.publish(identity: owner, input: input)
                 guard !Task.isCancelled else { break }
-                let pendingIds = self.pendingSends.chatRows(sessionId: self.selectedRuntime?.sessionId).map(\.messageId)
+                let pendingIds = self.pendingSends.chatRows(sessionId: self.selectedRuntime?.sessionId, runtimeId: self.selectedRuntime?.runtimeId).map(\.messageId)
                 if owner == self.transcriptIdentity && (!input.requiresPendingMatch || input.pending.map(\.messageId) == pendingIds) {
                     let trace = ChatSchedulingTrace.transcriptCommitBegan()
                     defer { ChatSchedulingTrace.transcriptCommitEnded(trace) }
@@ -586,7 +1374,7 @@ final class HostConnection: ObservableObject {
                     self.committingTranscript = false
                     self.renderedTranscriptIdentity = owner
                     if self.connection == .secured, let runtime = self.selectedRuntime, let session = runtime.sessionId,
-                       let host = self.selectedHost, let kind = self.agentKind(runtime), kind != kimiCodeKind {
+                       let host = self.selectedHost, let kind = self.agentKind(runtime), !isKimiCode(kind: kind, id: runtime.runtimeId) {
                         self.turnFileChanges.observe(runtimeId: runtime.runtimeId,
                             agent: ToolAgent(hostId: host.hostId, agentKind: kind, sessionId: session),
                             entryIds: next.changeEntries, turnIds: next.changeTurns)
@@ -642,6 +1430,7 @@ final class HostConnection: ObservableObject {
     private var identity: DeviceIdentity?
     private var pairingTransport: RelayTransport?
     private var connectionGeneration = UUID()
+    private var runtimeCloseNegotiated = false { didSet { if oldValue != runtimeCloseNegotiated { homeViewRevision &+= 1 } } }
     private var historyGeneration = UUID()
     private var historyConnected = false
     private var projectionInputRevision = 0
@@ -716,6 +1505,7 @@ final class HostConnection: ObservableObject {
         self.localStores = localStores ?? HostLocalStores()
         self.transport = transport ?? RelayTransport()
         self.preferences = preferences
+        downloadBrowserPaths = DownloadBrowserPathStore(preferences: preferences)
         replyCompletions = ReplyCompletionTracker(preferences: preferences, owner: initialPairing.map(FileTransfers.pairingKey) ?? "unpaired")
         let root = transferRoot ?? (preferences == nil ? FileManager.default.temporaryDirectory.appendingPathComponent("orbis-preview-" + UUID().uuidString) :
             FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Orbis"))
@@ -734,10 +1524,16 @@ final class HostConnection: ObservableObject {
         do { identity = try secure.deviceIdentity() }
         catch { recordConnectionEvent(String(describing: error)); connectionFeedback(.pairing) }
         transfers.send = { [weak self] in self?.transport.send($0) ?? false }
+        transfers.browserPreview.send = { [weak self] in self?.transport.sendFilePreviewControl($0) ?? false }
+        transfers.canUploadImport = { [weak self] target, runtimeId in
+            guard let self else { return false }
+            return self.importConnection(target) && self.externalImportRuntime(target)?.runtimeId == runtimeId
+        }
         hostState.send = { [weak self] in self?.transport.send($0) ?? false }
         agentState.send = { [weak self] in self?.transport.send($0) ?? false }
         agentStateObservation = agentState.objectWillChange.sink { [weak self] _ in
             self?.markHomeMetadataChanged()
+            self?.notificationCleanupChanged.send()
             self?.objectWillChange.send()
         }
         notifications.send = { [weak self] in self?.transport.send($0) ?? false }
@@ -747,9 +1543,14 @@ final class HostConnection: ObservableObject {
                   let projection = AgentProjection.make(runtime: self.runtimes[index], hostId: hostId, domains: domains,
                     commands: self.commands[runtimeId] ?? [], interactions: self.interactions[runtimeId] ?? [], queuedMessages: self.queuedMessages[runtimeId] ?? []) else { return false }
             self.runtimes[index] = projection.runtime
+            if let execution = domains["execution"], execution.availability == "ready", execution.completeness == "complete",
+               execution.value["turn"]["outcome"].string == "completed",
+               let turn = ReplyNotificationCleanup.Turn(runtime: runtimeId, session: sessionId, value: execution.value["turn"]) {
+                self.rememberReplyNotificationCompletions([turn])
+            }
             if domains["identity"]?.availability == "ready" { self.persistIdentity(projection.runtime) }
             self.commands[runtimeId] = projection.commands
-            self.interactions[runtimeId] = projection.interactions
+            self.replaceInteractions(runtimeId, with: projection.interactions)
             self.queuedMessages[runtimeId] = projection.queuedMessages
             if domains["delivery"] != nil { self.ledgerAuthority(OperationKinds.queueDomain(runtimeId), read: nil, complete: true) }
             if domains["interactions"] != nil { self.ledgerAuthority(OperationKinds.interactionsDomain(runtimeId), read: nil, complete: true) }
@@ -757,13 +1558,22 @@ final class HostConnection: ObservableObject {
             self.updateSyncing()
             return true
         }
-        hostState.didProject = { [weak self] domains in
+        agentState.didCommitIdentity = { [weak self] runtimeId in
+            self?.reconcileIdentityLaunch(runtimeId: runtimeId)
+        }
+        hostState.didProject = { [weak self] domains, missing in
             guard let self else { return }
             if domains["providers"] != nil { self.directoryViewRevision &+= 1; self.objectWillChange.send() }
+            if let backends = domains["backends"] {
+                self.openClawBackendAdvice = backends.availability == "ready" ? FeedbackText.openClawBackendAdvice(backends.value["backends"]) : nil
+            } else if missing.contains("backends") {
+                self.openClawBackendAdvice = nil
+            }
             if let backends = domains["backends"], backends.availability == "ready" {
                 // A missing list means unknown (no restriction), the same as Android; never "nothing can start".
                 self.supportedAgents = backends.value["agents"].isArray ? backends.value["agents"].array.compactMap(\.string) : nil
                 self.launchableAgents = backends.value["launchableAgents"].isArray ? backends.value["launchableAgents"].array.compactMap(\.string) : nil
+                self.openCodeAvailability = OpenCodeAvailability(backends: backends.value["backends"])
                 self.codexDesktop = backends.value["codexDesktop"].decoded(CodexDesktopAttach.self).flatMap { $0.valid ? $0 : nil }
             }
         }
@@ -843,21 +1653,24 @@ final class HostConnection: ObservableObject {
         if let launch = launching, selectedRuntimeId == launch.placeholder || launch.resumed != nil && selectedOfflineSession?.sessionId == launch.resumed {
             let session = selectedOfflineSession
             return RuntimeSummary(runtimeId: session.map { "cached:" + $0.sessionId } ?? launch.placeholder, name: session?.name ?? launch.title,
-                cwd: session?.cwd ?? launch.cwd, status: launch.failure != nil ? "error" : launch.unconfirmed ? "launch_unconfirmed" : "starting",
+                cwd: session?.cwd ?? launch.cwd, status: launch.unconfirmed ? "launch_unconfirmed" : launch.failure != nil ? "error" : "starting",
                 // 标题用启动目标的名称；sessionName 为空时 sessionTitle 会退回到占位 id。
                 sessionId: session?.sessionId ?? launch.resumed ?? launch.placeholder, sessionName: session?.name ?? launch.title,
-                hostname: session?.hostname, agentKind: session?.agentKind ?? launch.agentKind)
+                hostname: session?.hostname, agentKind: session?.agentKind ?? launch.agentKind,
+                codexCatalogId: session?.sessionId.hasPrefix("codex-history:") == true ? session?.sessionId : nil)
         }
         if let session = selectedOfflineSession {
             return RuntimeSummary(runtimeId: "cached:" + session.sessionId, name: session.name ?? session.sessionId,
                 cwd: session.cwd, status: "offline", sessionId: session.sessionId, sessionName: session.name,
-                hostname: session.hostname, agentKind: session.agentKind)
+                hostname: session.hostname, agentKind: session.agentKind,
+                codexCatalogId: session.sessionId.hasPrefix("codex-history:") ? session.sessionId : nil)
         }
         return runtimes.first { $0.runtimeId == selectedRuntimeId }
     }
     var canSend: Bool {
         // ADR-0049 §6.8：启动中可以输入草稿和发送，消息等会话上线后再提交。
-        connection == .secured && selectedRuntime != nil && (selectedOfflineSession == nil || isLaunchPage) && launching?.failure == nil
+        connection == .secured && selectedRuntime != nil && (selectedOfflineSession == nil || isLaunchPage)
+            && (!isLaunchPage || (launching?.failure == nil && launching?.endingWait != true))
     }
     /// 当前聊天页是启动中的会话（占位或缓存历史）。
     /// 启动页上输入框焦点的变化；只在启动页记录，供会话上线时交接。
@@ -874,12 +1687,12 @@ final class HostConnection: ObservableObject {
     }
 
     func displayName(_ runtime: RuntimeSummary) -> String {
-        sessionTitle(runtime: runtime, session: runtime.sessionId.flatMap { sessionIndex[$0] },
+        sessionTitle(runtime: runtime, session: runtime.directorySessionId.flatMap { sessionIndex[$0] },
                      messages: conversations[runtime.runtimeId] ?? [])
     }
 
     func displayName(_ session: SessionSummary) -> String {
-        if let runtime = runtimes.first(where: { $0.sessionId == session.sessionId }) { return displayName(runtime) }
+        if let runtime = runtimes.first(where: { $0.directorySessionId == session.sessionId }) { return displayName(runtime) }
         return sessionTitle(runtime: nil, session: session)
     }
     func draft(for runtime: RuntimeSummary) -> String { drafts[localSessionKey(host: selectedHost, runtime: runtime)] ?? "" }
@@ -888,7 +1701,8 @@ final class HostConnection: ObservableObject {
     /// composition update.
     func editDraft(_ text: String, for runtime: RuntimeSummary, persist: Bool = true) {
         if composerErrors[runtime.runtimeId] != nil { composerErrors[runtime.runtimeId] = nil }
-        if objectError(runtime.runtimeId) != nil { objectErrors[runtime.runtimeId] = nil }
+        if objectError(runtime.runtimeId, includeCardOnly: false) != nil { objectErrors[runtime.runtimeId] = nil }
+        transfers.clearUploadError(for: runtime)
         let key = localSessionKey(host: selectedHost, runtime: runtime)
         updateDrafts(reload: false, persist: persist) { $0[key] = text.isEmpty ? nil : text }
     }
@@ -921,13 +1735,15 @@ final class HostConnection: ObservableObject {
             }
             localStores.saveCatalog(nil, key: sessionCacheKey(host), preferences: preferences)
             preferences?.removeObject(forKey: lastSessionKey(host))
+            downloadBrowserPaths.remove(hostId: hostId)
             historyWorker.invalidate(host: host)
             cleanupTask = Task { [historyWorker] in try? await historyWorker.remove(host: host) }
             updateDrafts(reload: true) { drafts in drafts = drafts.filter { !$0.key.hasPrefix(prefix) } }
         }
         pairings = []
         guard selectedHostId == hostId else { return }
-        connectionGeneration = UUID()
+        importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
+        connectionGeneration = UUID(); runtimeCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
         admittedRuntimeSessions = [:]; admittedModelEpoch = nil; runtimeOwnership = [:]
         cancelPendingWork()
@@ -944,13 +1760,14 @@ final class HostConnection: ObservableObject {
         agentState.setConnection(nil, connected: false)
         notifications.setConnection(nil, connected: false)
         toolContent.close(); turnFileChanges.clear(); toolInventories.clear(); toolAcknowledgements = [:]; pendingAppliedBaselines = [:]
-        interactions = [:]; queuedMessages = [:]; interactionOutcomes = [:]; workingBranches = [:]; dismissPreview()
+        interactions = [:]; interactionErrors = [:]; queuedMessages = [:]; interactionOutcomes = [:]; workingBranches = [:]; dismissPreview()
         pendingSends.removeAll(); pendingSendHostId = nil; sessionRevisions = [:]
     }
 
     func shutdown() {
         clearFeedbackScope()
-        connectionGeneration = UUID()
+        importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
+        connectionGeneration = UUID(); runtimeCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
         admittedRuntimeSessions = [:]; admittedModelEpoch = nil; runtimeOwnership = [:]
         cancelPendingWork()
@@ -980,7 +1797,11 @@ final class HostConnection: ObservableObject {
 
     private func connect(pairing: HostPairing, identity: DeviceIdentity) {
         homeDirectoryReceived = false
-        connectionGeneration = UUID()
+        notificationConnectionStartedAt = Date(); notificationDirectoryConfirmedAt = nil
+        notificationDirectoryUpdates = 0; notificationOfflineRuntimes = []
+        defaultSessionSpawnMode = "tui"
+        importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
+        connectionGeneration = UUID(); runtimeCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
         admittedRuntimeSessions = [:]; admittedModelEpoch = nil; runtimeOwnership = [:]
         cancelPendingWork()
@@ -993,6 +1814,7 @@ final class HostConnection: ObservableObject {
         restoreWaitingCopies()
         // 换电脑：旧电脑上的操作全部失效（L7）；同一台电脑重连：已写入的操作转结果不明（L4）。
         if ledgerHostId != pairing.hostId {
+            launching = nil; backgroundLaunches = [:]; draftReturnLaunchId = nil
             ledgerConnectionOpen = false; ledgerReads = [:]
             handleLedger(ledger.expire { _ in true }); ledgerHostId = pairing.hostId
         } else { ledgerCloseConnection() }
@@ -1018,10 +1840,10 @@ final class HostConnection: ObservableObject {
         sharedSessionContent = SharedSessionContentWorker()
         sourcePositions = [:]; appliedBaselines = [:]; retiredEpochs = [:]; graphs = [:]; runtimeEventSequences = [:]
         pendingActivation = nil; activePath = nil
-        interactions = [:]; queuedMessages = [:]; interactionOutcomes = [:]
+        interactions = [:]; interactionErrors = [:]; queuedMessages = [:]; interactionOutcomes = [:]
         workingBranches = [:]; dismissPreview()
         actionTimeouts.values.forEach { $0.cancel() }; actionTimeouts = [:]; runtimeActions = [:]; composerActionDrafts = [:]; pendingActionIds = []; setActionFeedback(nil)
-        pathRTT = nil; commands = [:]; supportedAgents = nil; launchableAgents = nil; codexDesktop = nil; kimiCodeSupported = false
+        pathRTT = nil; commands = [:]; supportedAgents = nil; launchableAgents = nil; codexDesktop = nil; kimiCodeSupported = false; kimiCodeDesktopSupported = false; openCodeAvailability = nil; openClawBackendAdvice = nil
         dismissBrowse(); clearActivation()
         clearSyncs()
         transport.connect(pairing: pairing, identity: identity, receive: { [weak self] message, channel in
@@ -1031,14 +1853,24 @@ final class HostConnection: ObservableObject {
             guard let self, self.connectionGeneration == generation else { return }
             self.setHistoryConnection(state == .secured)
             // 断线时已写入的操作结果未知，列表类保持叠加（L4）；新连接的首个 device.ready 再核对。
-            if state != .secured { self.pendingSends.connectionLost(); self.ledgerCloseConnection(); self.replyCompletions.resetActive() }
+            if state != .secured {
+                if self.connection == .secured { self.notificationConnectionStartedAt = Date() }
+                self.pendingSends.connectionLost(); self.ledgerCloseConnection(); self.replyCompletions.resetActive()
+            }
             else { self.ledgerOpenConnection() }
             self.connection = state
+            if state == .secured, self.agentEnablementAvailable, !self.agentDialSynchronized { self.refreshAgentEnablement() }
+            if state == .secured, self.agentExtensionsAvailable, self.agentExtensionsSnapshot == nil, self.agentExtensionsRequestId == nil { self.refreshAgentExtensions() }
+            if state != .secured, self.browse?.forDownload == true, self.browse?.loading == true { self.dismissDownloadBrowser() }
             if state != .secured { self.pathRTT = nil }
-            if state != .secured { self.homeDirectoryReceived = false }
+            if state != .secured { self.homeDirectoryReceived = false; self.defaultSessionSpawnMode = "tui"; self.filteredReady = nil; self.resetAgentEnablement(); self.importReady = false; self.resetHostResources(); self.finishExternalImport(.unconfirmed); self.finishExternalLaunch(.unconfirmed) }
             self.recordConnectionEvent(L10n.tr("连接：{0}", state.rawValue))
             self.transfers.setConnection(self.selectedHost, connected: state == .secured)
-            if state != .secured { self.kimiCodeSupported = false; self.hostState.setConnection(self.selectedHost, connected: false); self.agentState.setConnection(self.selectedHost, connected: false); self.notifications.setConnection(self.selectedHost, connected: false) }
+            if state != .secured {
+                self.openClawNegotiated = false; self.openClawBackendAdvice = nil; self.agyNegotiated = false
+                self.kimiCodeSupported = false; self.kimiCodeDesktopSupported = false
+                self.hostState.setConnection(self.selectedHost, connected: false); self.agentState.setConnection(self.selectedHost, connected: false); self.notifications.setConnection(self.selectedHost, connected: false)
+            }
             if state == .offline || state == .connecting {
                 self.toolContent.close(); self.turnFileChanges.disconnected()
                 self.activePath = nil
@@ -1057,7 +1889,8 @@ final class HostConnection: ObservableObject {
 
     func selectRuntime(_ runtimeId: String) {
         guard runtimes.contains(where: { $0.runtimeId == runtimeId }) else { return }
-        if selectedRuntimeId != runtimeId { toolContent.close(); turnFileChanges.closeViewer() }
+        stopFollowingLaunch()
+        if selectedRuntimeId != runtimeId { transfers.browserPreview.close(); toolContent.close(); turnFileChanges.closeViewer() }
         selectedRuntimeId = runtimeId; selectedOfflineSession = nil; cachedHistoryOptions = []
         cancelForegroundReads(except: runtimeId)
         if let runtime = selectedRuntime { seedCachedHistory(runtime) }
@@ -1096,7 +1929,8 @@ final class HostConnection: ObservableObject {
             entryPreview = EntryPreview(requestId: id, runtimeId: runtime.runtimeId, sessionId: sessionId, entryId: entryId)
             runAsyncTransaction { [weak self] in
                 guard let self else { return }
-                let page = try? await self.historyWorker.page(host: host, sessionId: sessionId, leafId: entryId, limit: 1)
+                let page = try? await self.historyWorker.page(host: host, sessionId: sessionId, cacheId: runtime.codexCatalogId,
+                    leafId: entryId, limit: 1)
                 guard generation == self.connectionGeneration, self.entryPreview?.requestId == id else { return }
                 self.entryPreview?.message = page?.messages.last
                 self.entryPreview?.loading = false
@@ -1171,7 +2005,6 @@ final class HostConnection: ObservableObject {
         guard connection == .secured, request.expiresAt > Int64(Date().timeIntervalSince1970 * 1000), request.acceptsResponse(response),
               interactions[request.runtimeId]?.contains(where: { $0 == request && $0.submitted != true }) == true else { return false }
         let id = UUID().uuidString
-        interactionErrors[request.runtimeId] = nil
         let creation = ledger.create(opId: id, kind: OperationKinds.respond,
                                      target: OperationKinds.respondTarget(runtimeId: request.runtimeId, requestId: request.requestId),
                                      policy: OperationKinds.respondPolicy, basis: ledgerBasis(OperationKinds.interactionsDomain(request.runtimeId)),
@@ -1179,26 +2012,62 @@ final class HostConnection: ObservableObject {
                                                        summary: OperationKinds.respondSummary(request, response: response)),
                                      written: false, now: Date())
         guard creation == .created else { return false }
+        setInteractionResponseError(nil, runtimeId: request.runtimeId, requestId: request.requestId)
         guard sendCommand(runtimeId: request.runtimeId, commandId: id, command: ["type": "interaction.respond", "requestId": request.requestId,
                         "extensionId": request.extensionId, "response": response]) else {
             ledger.remove(id); handleLedger([])
-            inlineFeedback(L10n.tr("交互响应未送达，请连接后重试。"), runtimeId: request.runtimeId); return false
+            setInteractionResponseError(L10n.tr("回答未发送，请检查连接后重试"), runtimeId: request.runtimeId, requestId: request.requestId)
+            return false
         }
         handleLedger(ledger.written(id, now: Date()))
         return true
     }
 
+    private func setInteractionResponseError(_ message: String?, runtimeId: String, requestId: String) {
+        if message != nil, interactions[runtimeId]?.contains(where: { $0.requestId == requestId && $0.submitted != true }) != true { return }
+        var errors = interactionErrors[runtimeId] ?? [:]
+        guard errors[requestId] != message else { return }
+        errors[requestId] = message
+        interactionErrors[runtimeId] = errors.isEmpty ? nil : errors
+    }
+
+    private func replaceInteractions(_ runtimeId: String, with requests: [InteractionRequest]) {
+        interactions[runtimeId] = requests
+        if let errors = interactionErrors[runtimeId] {
+            let answerable = Set(requests.lazy.filter { $0.submitted != true }.map(\.requestId))
+            let remaining = errors.filter { answerable.contains($0.key) }
+            if remaining != errors { interactionErrors[runtimeId] = remaining.isEmpty ? nil : remaining }
+        }
+    }
+
     /// 正在回答、尚未结算的请求：面板收起，草稿保留。
     func respondingRequestIds(_ runtimeId: String) -> Set<String> { OperationKinds.respondingRequestIds(ledger, runtimeId: runtimeId) }
-    /// 原位短状态：账本中未结算的回答，或刚结算的结果。
-    func interactionStatus(_ runtimeId: String) -> (text: String, pending: Bool)? {
-        OperationKinds.respondStatus(ledger, runtimeId: runtimeId) ?? interactionErrors[runtimeId].map { ($0, false) } ?? interactionOutcomes[runtimeId].map { ($0.text, false) }
+
+    func chatNoticeProjection(_ runtimeId: String, sessionId: String?, now: Date = Date()) -> RuntimeNoticeProjection? {
+        guard let projection = notifications.visibleProjection(runtimeId), projection.sessionId == sessionId else { return nil }
+        guard projection.items.contains(where: \.isResponseOutcome) else { return projection }
+        let responding = respondingRequestIds(runtimeId)
+        let displayed = (interactions[runtimeId] ?? []).filter { !responding.contains($0.requestId) }
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        var owners = Set(displayed.lazy.filter { $0.submitted != true && $0.expiresAt > nowMs && $0.validForModel &&
+            self.interactionErrors[runtimeId]?[$0.requestId] != nil }.map(\.requestId))
+        let terminal = notifications.projections[runtimeId]?.interactionResultRequestIds ?? []
+        if displayed.isEmpty, let status = interactionStatus(runtimeId) { owners.insert(status.requestId) }
+        return projection.hidingResponseOutcomes(ownedBy: owners, terminal: terminal)
+    }
+
+    /// 原位短状态：明确的 Host 终态优先于同一请求的短状态。
+    func interactionStatus(_ runtimeId: String) -> (text: String, pending: Bool, requestId: String)? {
+        let projection = notifications.projections[runtimeId]
+        let terminal = projection?.sessionId == runtimeIndex[runtimeId]?.sessionId ? projection?.interactionResultRequestIds ?? [] : []
+        return OperationKinds.respondStatus(ledger, runtimeId: runtimeId, excluding: terminal)
+            ?? interactionOutcomes[runtimeId].flatMap { terminal.contains($0.requestId) ? nil : ($0.text, false, $0.requestId) }
     }
 
     /// 回答已结算：在原位短暂显示结果，约 2.5 秒后消失（V16）。成功回执显示摘要；只因请求已不在而结算的显示“已处理”，不声称是本机回答生效。
     private func showInteractionOutcome(_ op: AppLedger.Operation) {
-        guard case .respond(let runtimeId, _, let summary) = op.payload else { return }
-        let outcome = InteractionOutcome(id: UUID(), text: op.succeeded ? summary : L10n.tr("已处理"))
+        guard case .respond(let runtimeId, let requestId, let summary) = op.payload else { return }
+        let outcome = InteractionOutcome(id: UUID(), requestId: requestId, text: op.succeeded ? summary : L10n.tr("已处理"))
         interactionOutcomes[runtimeId] = outcome
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -1266,7 +2135,7 @@ final class HostConnection: ObservableObject {
         seedCachedHistory(runtime)
         let syncId = UUID().uuidString, commandId = "session-sync:" + UUID().uuidString
         var command: [String: Any] = ["type": "session.sync", "sessionId": sessionId, "syncId": syncId, "range": "preview", "maxEntries": 30]
-        let loadedProjection = graphs[sessionId]?.displayVersion
+        let loadedProjection = graphs[runtime.directorySessionId ?? sessionId]?.displayVersion
         let known = loadedProjection == nil || expectedMessageDisplayVersion == nil || loadedProjection == expectedMessageDisplayVersion
             ? appliedBaselines[runtime.runtimeId] : nil
         if let known { command["knownState"] = known.wire }
@@ -1330,7 +2199,7 @@ final class HostConnection: ObservableObject {
         runAsyncTransaction { [weak self] in
             guard let self else { return }
             do {
-                let page = try await self.historyWorker.page(host: host, sessionId: sessionId,
+                let page = try await self.historyWorker.page(host: host, sessionId: sessionId, cacheId: runtime.codexCatalogId,
                     leafId: self.sessionReads.operations[operation]?.targetLeafId, beforeEntryId: boundary,
                     limit: prefetch?.nextMaxEntries ?? 30)
                 guard let current = self.readOwner(runtime), self.sessionReads.owns(operation, current: current) else { return }
@@ -1349,8 +2218,9 @@ final class HostConnection: ObservableObject {
 
     private func automaticHistoryScope(_ runtime: RuntimeSummary) -> String? {
         guard let host = selectedHost, let session = runtime.sessionId else { return nil }
-        return [hostKeyPrefix(host), host.relay.deviceId, runtime.runtimeId, session,
-            String(branchGenerations[runtime.runtimeId] ?? 0), graphs[session]?.epoch ?? "",
+        let storage = runtime.directorySessionId ?? session
+        return [hostKeyPrefix(host), host.relay.deviceId, runtime.runtimeId, storage,
+            String(branchGenerations[runtime.runtimeId] ?? 0), graphs[storage]?.epoch ?? "",
             oldestEntries[runtime.runtimeId] ?? ""].joined(separator: "\u{0}")
     }
 
@@ -1370,7 +2240,9 @@ final class HostConnection: ObservableObject {
     }
 
     func setHistoryWindowVisible(_ visible: Bool) {
+        let changed = visible != historyWindowVisible
         historyWindowVisible = visible
+        if changed { notificationCleanupChanged.send() }
         sendHistoryInterest()
         if !visible {
             for runtime in runtimes { cancelAutomaticHistoryReads(runtimeId: runtime.runtimeId) }
@@ -1432,7 +2304,7 @@ final class HostConnection: ObservableObject {
               (selectedOfflineSession?.sessionId == session && selectedRuntimeId == runtime.runtimeId) else { return nil }
         return SessionReadOwner(hostKey: hostKeyPrefix(host), deviceId: host.relay.deviceId,
             historyKey: runtime.runtimeId, sessionId: session, branchGeneration: branchGenerations[runtime.runtimeId] ?? 0,
-            cacheEpoch: graphs[session]?.epoch, connectionGeneration: historyGeneration, selected: selectedRuntimeId == runtime.runtimeId)
+            cacheEpoch: graphs[runtime.directorySessionId ?? session]?.epoch, connectionGeneration: historyGeneration, selected: selectedRuntimeId == runtime.runtimeId)
     }
 
     private func cancelForegroundReads(except key: String?) {
@@ -1494,7 +2366,8 @@ final class HostConnection: ObservableObject {
                 }
             } else if kind == .history || kind == .firstPage {
                 let generation = historyGeneration, branch = branchGenerations[runtime.runtimeId] ?? 0
-                let sourceRevision = sessionRevisions[session] ?? 0
+                let storageId = runtime.directorySessionId ?? session
+                let sourceRevision = sessionRevisions[storageId] ?? 0
                 runAsyncTransaction { [weak self] in
                     guard let self else { return }
                     defer {
@@ -1505,7 +2378,7 @@ final class HostConnection: ObservableObject {
                     }
                     guard generation == self.historyGeneration,
                           branch == self.branchGenerations[runtime.runtimeId] ?? 0,
-                          kind != .firstPage || sourceRevision == self.sessionRevisions[session] ?? 0,
+                          kind != .firstPage || sourceRevision == self.sessionRevisions[storageId] ?? 0,
                           await self.installCachedPage(page, runtimeId: runtime.runtimeId, sessionId: session,
                         replacing: kind == .firstPage) else { return }
                     if self.selectedOfflineSession?.sessionId == session { self.updateCachedOptions(page.graph) }
@@ -1569,6 +2442,8 @@ final class HostConnection: ObservableObject {
     @discardableResult
     func openCachedSession(_ session: SessionSummary) -> Bool {
         guard let host = selectedHost else { return false }
+        allowAutomaticLaunchSelection = false
+        if launching?.resumed != session.sessionId { stopFollowingLaunch() }
         toolContent.close(); turnFileChanges.clear(); dismissPreview()
         selectedOfflineSession = session; selectedRuntimeId = "cached:" + session.sessionId
         cancelForegroundReads(except: selectedRuntimeId)
@@ -1580,12 +2455,14 @@ final class HostConnection: ObservableObject {
         runAsyncTransaction { [weak self] in
             guard let self else { return }
             do {
-                let page = try await self.historyWorker.page(host: host, sessionId: session.sessionId, limit: 30)
+                let cacheId = session.sessionId.hasPrefix("codex-history:") ? session.sessionId : nil
+                let page = try await self.historyWorker.page(host: host, sessionId: session.sessionId, cacheId: cacheId, limit: 30)
                 guard generation == self.connectionGeneration, self.selectedOfflineSession?.sessionId == session.sessionId,
                       let current = self.readOwner(runtime) else { return }
                 let effect = self.sessionReads.localResult(operation, page: page, current: current)
                 self.applyReadEffect(effect, operation: operation, runtime: runtime)
-                let branches = try await self.historyWorker.branches(host: host, sessionId: session.sessionId)
+                let branches = try await self.historyWorker.branches(host: host, sessionId: session.sessionId,
+                    cacheId: session.sessionId.hasPrefix("codex-history:") ? session.sessionId : nil)
                 guard generation == self.connectionGeneration, self.selectedOfflineSession?.sessionId == session.sessionId else { return }
                 for branch in branches where !self.cachedHistoryOptions.contains(where: { $0.value == branch.leafId }) {
                     self.cachedHistoryOptions.append(RuntimeOption(value: branch.leafId, label: branch.message?.text ?? branch.leafId,
@@ -1605,7 +2482,9 @@ final class HostConnection: ObservableObject {
               let operation = sessionReads.begin(kind: .firstPage, owner: owner, targetLeafId: leafId).operationId else { return }
         let generation = connectionGeneration
         runAsyncTransaction { [weak self] in
-            guard let self, let page = try? await self.historyWorker.page(host: host, sessionId: session.sessionId, leafId: leafId, limit: 30),
+            let cacheId = session.sessionId.hasPrefix("codex-history:") ? session.sessionId : nil
+            guard let self, let page = try? await self.historyWorker.page(host: host, sessionId: session.sessionId,
+                    cacheId: cacheId, leafId: leafId, limit: 30),
                   generation == self.connectionGeneration, self.selectedOfflineSession?.sessionId == session.sessionId,
                   let current = self.readOwner(runtime) else { return }
             let effect = self.sessionReads.localResult(operation, page: page, current: current)
@@ -1640,7 +2519,7 @@ final class HostConnection: ObservableObject {
         runAsyncTransaction { [weak self] in
             guard let self else { return }
             defer { if self.cacheLoading[runtime.runtimeId] == operation { self.cacheLoading[runtime.runtimeId] = nil } }
-            guard let page = try? await self.historyWorker.page(host: host, sessionId: sessionId, limit: 30),
+            guard let page = try? await self.historyWorker.page(host: host, sessionId: sessionId, cacheId: runtime.codexCatalogId, limit: 30),
                   generation == self.connectionGeneration, self.selectedRuntimeId == runtime.runtimeId,
                   let current = self.readOwner(runtime) else { return }
             guard self.conversations[runtime.runtimeId] == nil else { self.sessionReads.finish(operation, phase: .superseded); return }
@@ -1651,26 +2530,42 @@ final class HostConnection: ObservableObject {
 
     private func installCachedPage(_ page: SessionHistoryPage, runtimeId: String, sessionId: String, replacing: Bool) async -> Bool {
         let generation = historyGeneration, branch = branchGenerations[runtimeId] ?? 0
-        let sourceRevision = sessionRevisions[sessionId] ?? 0
+        let runtime = runtimeIndex[runtimeId] ?? selectedRuntime.flatMap { $0.runtimeId == runtimeId ? $0 : nil }
+        let storageId = runtime?.sessionId == sessionId ? (runtime?.directorySessionId ?? sessionId) : sessionId
+        let sourceRevision = sessionRevisions[storageId] ?? 0
         while !Task.isCancelled {
-            if !replacing, let graph = graphs[sessionId],
+            if !replacing, let graph = graphs[storageId],
                graph.epoch != page.graph.epoch || graph.displayVersion != page.graph.displayVersion { return false }
             let revision = projectionInputRevision
-            let next = await sessionProjectionWorker.install(page: page, previousGraph: graphs[sessionId],
+            let next = await sessionProjectionWorker.install(page: page, previousGraph: graphs[storageId],
                 messages: conversations[runtimeId] ?? [], displayIds: displayMessageIds[runtimeId] ?? [:],
-                timings: timingsBySession[sessionId] ?? [:], replacing: replacing)
+                timings: timingsBySession[storageId] ?? [:], replacing: replacing)
             guard generation == historyGeneration, branch == branchGenerations[runtimeId] ?? 0,
                   runtimes.contains(where: { $0.runtimeId == runtimeId && $0.sessionId == sessionId }) ||
                     selectedOfflineSession?.sessionId == sessionId && selectedRuntimeId == runtimeId else { return false }
-            if replacing, sourceRevision != sessionRevisions[sessionId] ?? 0 { return false }
+            if replacing, sourceRevision != sessionRevisions[storageId] ?? 0 { return false }
             // A live source commit may arrive during a local read. Rebase the page on its
             // newer input, retaining newer messages rather than overwriting their array.
             if revision != projectionInputRevision { continue }
-            graphs[sessionId] = next.graph; conversations[runtimeId] = next.messages
-            displayMessageIds[runtimeId] = next.displayIds; timingsBySession[sessionId] = next.timings
+            graphs[storageId] = next.graph; conversations[runtimeId] = next.messages
+            displayMessageIds[runtimeId] = next.displayIds; timingsBySession[storageId] = next.timings
             oldestEntries[runtimeId] = page.entries.first?.entryId ?? oldestEntries[runtimeId]
             if replacing || sessionLeaves[runtimeId] == nil { sessionLeaves[runtimeId] = page.graph.leafId }
             hasOlderHistory[runtimeId] = page.hasOlder
+            if !page.hasOlder {
+                let targetId = sessionIndex[storageId] != nil ? storageId : sessionId
+                if let entry = sessionIndex[targetId],
+                   (entry.cachedDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                   (entry.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                   (entry.firstMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                    for message in next.messages where message.role == "user" {
+                        if let preview = sessionMessagePreview(message.content.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n")) {
+                            _ = queueSessionCatalog([], previewTitles: [targetId: preview])
+                            break
+                        }
+                    }
+                }
+            }
             historyPageRevision += 1; publishMessages()
             return true
         }
@@ -1726,7 +2621,7 @@ final class HostConnection: ObservableObject {
         await localStores.flush()
     }
 
-    private var incomingMessages: [(message: [String: Any], channel: String?, payload: Data?, ownership: UUID?)] = []
+    private var incomingMessages: [(message: [String: Any], channel: String?, payload: Data?, ownership: UUID?, directoryUpdate: Bool)] = []
     private var incomingBytes = 0
     private var inboundTask: Task<Void, Never>?
     private var admittedRuntimeSessions: [String: String] = [:]
@@ -1780,7 +2675,13 @@ final class HostConnection: ObservableObject {
         }
         fenceIncomingOwnership(message, channel: channel)
         let ownership = (message["runtimeId"] as? String).flatMap { runtimeOwnership[$0] }
-        incomingMessages.append((message, channel, payload, ownership)); incomingBytes += bytes
+        let directoryUpdate: Bool
+        switch message["type"] as? String {
+        case "device.ready", "runtime.online", "runtime.offline": directoryUpdate = channel != nil
+        default: directoryUpdate = false
+        }
+        if directoryUpdate { notificationDirectoryUpdates += 1; notificationCleanupChanged.send() }
+        incomingMessages.append((message, channel, payload, ownership, directoryUpdate)); incomingBytes += bytes
         guard inboundTask == nil else { return }
         let generation = connectionGeneration
         inboundTask = Task { [weak self] in
@@ -1790,6 +2691,9 @@ final class HostConnection: ObservableObject {
                 let item = self.incomingMessages.removeFirst()
                 self.incomingBytes -= item.payload?.count ?? 4096
                 await self.receive(item.message, channel: item.channel, payload: item.payload, ownership: item.ownership)
+                if item.directoryUpdate, generation == self.connectionGeneration {
+                    self.notificationDirectoryUpdates -= 1; self.notificationCleanupChanged.send()
+                }
                 await Task.yield()
             }
             if generation == self.connectionGeneration { self.inboundTask = nil }
@@ -1834,41 +2738,56 @@ final class HostConnection: ObservableObject {
         conversations[runtimeId] = older + (conversations[runtimeId] ?? []).filter { !ids.contains($0.messageId) }
     }
 
-    func activate(_ session: SessionSummary) {
-        let kimi = isKimiCode(kind: session.agentKind, id: session.sessionId)
-        guard !kimi || kimiCodeSupported else { return }
+    func activate(_ session: SessionSummary, codexLaunchMode: CodexLaunchMode? = nil) {
+        let unified = session.sessionId.hasPrefix("codex-history:")
+        guard !unified || unifiedCodexHistory else { return }
+        let kimi = resolvedKimiCodeKind(kind: session.agentKind, id: session.sessionId)
+        guard supportsKimiCode(kind: kimi, id: session.sessionId, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return }
+        if session.agentKind == "openclaw", !openClawNegotiated { return }
+        if session.sessionId.hasPrefix("agy:"), !agyNegotiated { return }
         if let mismatch = providerMismatch(session) { sessionOperationErrors[session.sessionId] = mismatch; return }
-        if let runtime = runtimes.first(where: { $0.sessionId == session.sessionId }) {
+        if codexLaunchMode == nil, let runtime = runtimes.first(where: { (unified ? $0.codexCatalogId : $0.sessionId) == session.sessionId }) {
             selectRuntime(runtime.runtimeId)
             return
         }
         var target: [String: Any] = ["type": "resume", "sessionId": session.sessionId]
-        let kind = kimi ? kimiCodeKind : session.agentKind
+        let kind = kimi ?? session.agentKind
         if let kind { target["agentKind"] = kind }
-        activateTarget(target, sessionId: session.sessionId, spawnMode: kimiSpawnMode(kind))
+        let modes = codexResumeModes(session)
+        let mode = codexLaunchMode ?? (modes.count == 1 ? modes.first : nil)
+        if unified && (mode == nil || !modes.contains(mode!)) { return }
+        activateTarget(target, sessionId: session.sessionId, spawnMode: kimi != nil ? "headless" : nil, codexLaunchMode: mode)
+    }
+
+    func codexResumeModes(_ session: SessionSummary) -> [CodexLaunchMode] {
+        guard unifiedCodexHistory, session.sessionId.hasPrefix("codex-history:"), session.archived != true else { return [] }
+        return (session.codexLaunchModes ?? []).filter { mode in
+            enabledAgentKinds?.contains(mode.agentKind) != false && (supportedAgents ?? []).contains(mode.agentKind)
+        }
     }
 
     func createSession(agentKind: String, cwd: String) {
-        guard !cwd.isEmpty, agentKind != kimiCodeKind || kimiCodeSupported && sessionConfigurationSupported else { return }
-        if sessionConfigurationSupported { _ = createSession(agentKind: agentKind, cwd: cwd, firstMessage: ""); return }
-        activateTarget(["type": "new", "agentKind": agentKind, "cwd": cwd], sessionId: "new")
+        _ = createSession(agentKind: agentKind, cwd: cwd, firstMessage: "")
     }
-    /// S49 / SC70: an empty draft reuses the original windowed launch; a first sentence also queues a send.
+    /// S49 / SC70: an empty draft only launches; a first sentence also queues a send.
     func createSession(agentKind: String, cwd: String, firstMessage: String) -> Bool {
         reconcilePendingSends()
-        guard !cwd.isEmpty, connection == .secured, activationRequestId == nil,
-              agentKind != kimiCodeKind || kimiCodeSupported && sessionConfigurationSupported else { return false }
-        if !sessionConfigurationSupported && hasLaunchJournal {
-            sessionLaunchError = L10n.tr("请先核对上一次启动及首句结果"); return false
+        guard !cwd.isEmpty, connection == .secured else { return false }
+        if ["openclaw", "agy", kimiCodeKind, kimiCodeDesktopKind].contains(agentKind) {
+            guard supportsSessionConfiguration(for: agentKind), (launchableAgents ?? supportedAgents ?? []).contains(agentKind) else { return false }
+            if firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
+                composerFeedback(L10n.tr("请从命令菜单选择斜杠命令。"), newSession: true); return false
+            }
         }
-        if sessionConfigurationSupported {
+        if supportsSessionConfiguration(for: agentKind) {
             let text = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
             guard text.isEmpty || validatedMessageBody(text, newSession: true) != nil else { return false }
             guard ledger.operations.filter({ !$0.phase.isSettled }).count + (text.isEmpty ? 1 : 2) <= ledger.capacity else { return false }
             return createConfiguredSession(agent: agentKind, cwd: cwd, firstMessage: text)
         }
+        guard !isLaunchPage || launching?.following != true else { return false }
         if firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            createSession(agentKind: agentKind, cwd: cwd)
+            activateTarget(["type": "new", "agentKind": agentKind, "cwd": cwd], sessionId: "new")
             return activationRequestId != nil
         }
         guard let text = validatedMessageBody(firstMessage, newSession: true) else { return false }
@@ -1884,26 +2803,29 @@ final class HostConnection: ObservableObject {
     #if DEBUG
     func createCaptureSession(agentKind: String, cwd: String) {
         guard !cwd.isEmpty else { return }
-        if agentKind == kimiCodeKind { createSession(agentKind: agentKind, cwd: cwd); return }
+        if [kimiCodeKind, kimiCodeDesktopKind].contains(agentKind) { createSession(agentKind: agentKind, cwd: cwd); return }
         activateTarget(["type": "new", "agentKind": agentKind, "cwd": cwd], sessionId: "new", spawnMode: "headless")
     }
     #endif
 
-    private func activateTarget(_ target: [String: Any], sessionId: String, spawnMode: String = "tui", displayTitle: String? = nil) {
-        guard connection == .secured, activationRequestId == nil else { return }
+    private func activateTarget(_ target: [String: Any], sessionId: String, spawnMode: String? = nil, displayTitle: String? = nil, codexLaunchMode: CodexLaunchMode? = nil) {
+        guard connection == .secured, activationRequestId == nil || launching != nil,
+              (codexLaunchMode?.agentKind ?? target["agentKind"] as? String).map({ enabledAgentKinds?.contains($0) != false }) != false,
+              !sessionId.hasPrefix("codex-history:") || unifiedCodexHistory else { return }
         let requestId = UUID().uuidString
         let placeholder = "launch:" + requestId
         let creation = ledger.create(opId: requestId, kind: OperationKinds.launch, target: placeholder, policy: OperationKinds.launchPolicy,
                                      basis: ledgerBasis(OperationKinds.runtimesDomain),
                                      payload: .launch(requestId: requestId, placeholder: placeholder), written: false, now: Date())
         guard creation == .created else { return }
-        guard transport.send(["type": "session.activate", "protocolVersion": orbisProtocolVersion,
-                              "requestId": requestId, "target": target, "spawnMode": spawnMode]) else {
+        var payload: [String: Any] = ["type": "session.activate", "protocolVersion": orbisProtocolVersion,
+                                      "requestId": requestId, "target": target, "spawnMode": spawnMode ?? (sessionId.hasPrefix("codex-history:") ? "auto" : defaultSessionSpawnMode)]
+        if let codexLaunchMode { payload["codexLaunchMode"] = codexLaunchMode.rawValue }
+        guard transport.send(payload) else {
             ledger.remove(requestId); handleLedger([])
             sessionLaunchError = L10n.tr("未连接到电脑，连接恢复后可重试。"); sessionLaunchErrorAwaitsConnection = true; return
         }
-        // SC100: only a new-session admission resolves the previous-launch hint;
-        // resuming another session leaves it for reconciliation (as on Android).
+        parkForegroundLaunch()
         if target["type"] as? String == "new" || sessionLaunchErrorAwaitsConnection { sessionLaunchError = nil }
         activationRequestId = requestId; pendingActivation = sessionId; activatingSessionId = sessionId
         handleLedger(ledger.written(requestId, now: Date()))
@@ -1914,53 +2836,243 @@ final class HostConnection: ObservableObject {
             ?? (cwd.split(separator: "/").last.map(String.init) ?? L10n.tr("新会话"))
         launching = LaunchState(requestId: requestId, placeholder: placeholder,
                                 target: target.compactMapValues { $0 as? String }, title: title, cwd: cwd,
-                                agentKind: target["agentKind"] as? String, resumed: resumed, sessionId: resumed)
+                                agentKind: target["agentKind"] as? String, resumed: resumed, sessionId: resumed, spawnModeOverride: spawnMode,
+                                codexLaunchMode: codexLaunchMode)
         if let resumed, let session = sessionIndex[resumed], openCachedSession(session) { return }
         toolContent.close(); turnFileChanges.clear(); dismissPreview()
         selectedOfflineSession = nil; selectedRuntimeId = placeholder; messages = []; cachedHistoryOptions = []
         activationRevision += 1
     }
 
+    private func markConfiguredLaunchUnconfirmed(_ id: String?, reason: String? = nil) {
+        guard let id, var value = launch(id), value.configured else { return }
+        value.unconfirmed = true
+        if let reason { value.failure = reason }
+        updateLaunch(value)
+        if activationRequestId == id || (activationRequestId == nil && launching?.requestId == id && pendingActivation == value.sessionId) { clearActivation() }
+    }
+
+    private func retireConfiguredLaunch(_ id: String, firstId: String?) {
+        let placeholder = "launch:" + id
+        // Remove local sends for this placeholder only. No native cancellation or resubmission.
+        var messages = Set(pendingSends.items.filter { $0.sessionId == placeholder || $0.runtimeId == placeholder }.map(\.messageId))
+        if let firstId { messages.insert(firstId) }
+        for op in ledger.operations {
+            if case .send(_, let sessionId, let messageId) = op.payload, sessionId == placeholder || op.prerequisites.contains(id) {
+                messages.insert(messageId); ledger.remove(op.opId)
+            }
+        }
+        for messageId in messages {
+            pendingSends.remove(messageId); removeWaitingCopy(messageId)
+        }
+        ledger.remove(id)
+        let session = launchSessions.removeValue(forKey: placeholder)
+        if activationRequestId == id || (activationRequestId == nil && launching?.requestId == id && session.map({ pendingActivation == $0 }) == true) {
+            clearActivation()
+        }
+        backgroundLaunches[id] = nil
+        if launching?.requestId == id { launching = nil; launchComposerFocused = false }
+        if selectedRuntimeId == placeholder { selectedRuntimeId = nil }
+        publishMessages()
+        scheduleLedgerClock()
+    }
+
+    /// A confirmed local write survives leaving the page. The return value only grants
+    /// navigation if that page still owns the selection when the write completes.
+    func endConfiguredLaunch(_ id: String, mayReturnToDraft: () -> Bool = { true }) async -> Bool {
+        let journal = launchJournal, host = selectedHostId, generation = connectionGeneration
+        guard let launch = launching, launch.requestId == id, launch.placeholder == selectedRuntimeId,
+              launch.canEndConfiguredLaunch, !launch.endingWait, let saved = journal.snapshot(id), let write = journal.abandon(id) else { return false }
+        launching?.endingWait = true
+        let persisted = await write.value
+        guard selectedHostId == host, launchJournal === journal, journal.snapshot(id) != nil else { return false }
+        guard persisted else {
+            let error = L10n.tr("无法保存启动恢复记录，请重试")
+            if var current = self.launch(id) { current.endingWait = false; current.failure = error; updateLaunch(current) }
+            return false
+        }
+        let navigate = !Task.isCancelled && generation == connectionGeneration && launching?.requestId == id &&
+            launching?.following == true && selectedRuntimeId == launch.placeholder && mayReturnToDraft()
+        retireConfiguredLaunch(id, firstId: saved["firstMessageId"] as? String)
+        if navigate { draftReturnLaunchId = id }
+        return navigate
+    }
+
     /// 启动失败后在聊天页原位重试：同一目标、新的请求（L6）。
     func retryLaunch() {
         guard let launch = launching, launch.failure != nil || launch.unconfirmed else { return }
-        if readLaunchJournal()?["rejected"] as? Bool == true {
-            launching?.failure = L10n.tr("启动配置已失效，请返回新建卡片刷新"); return
+        if launch.configured {
+            if launchJournal.acceptsResult(for: launch.requestId) { recoverConfiguredLaunch(launch.requestId) }
+            return
         }
-        if launch.requestId == configuredLaunchId { recoverConfiguredLaunch(); return }
-        let kind = isKimiCode(kind: launch.agentKind, id: launch.resumed) ? kimiCodeKind : launch.agentKind
-        guard kind != kimiCodeKind || kimiCodeSupported && launch.resumed != nil else { return }
+        let kind = resolvedKimiCodeKind(kind: launch.agentKind, id: launch.resumed) ?? launch.agentKind
+        guard supportsKimiCode(kind: kind, id: launch.resumed, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported),
+              ![kimiCodeKind, kimiCodeDesktopKind].contains(kind) || launch.resumed != nil else { return }
         var target: [String: Any] = launch.target
         if let kind { target["agentKind"] = kind }
         launching = nil
-        activateTarget(target, sessionId: launch.resumed ?? "new", spawnMode: kimiSpawnMode(kind), displayTitle: launch.title)
+        activateTarget(target, sessionId: launch.resumed ?? "new", spawnMode: [kimiCodeKind, kimiCodeDesktopKind].contains(kind ?? "") ? "headless" : launch.spawnModeOverride,
+                       displayTitle: launch.title, codexLaunchMode: launch.codexLaunchMode)
+    }
+
+    func reviewPreviousLaunch() {
+        guard let id = previousLaunchToReview, launchJournal.acceptsResult(for: id), let saved = launchJournal.snapshot(id) else { return }
+        restoreConfiguredLaunch(saved, id: id, show: true)
+        recoverConfiguredLaunch(id)
     }
 
     /// 用户离开了启动页：启动继续，成功后不把用户拉回，会话照常出现在首页。
     func stopFollowingLaunch() {
-        guard launching?.following == true else { return }
-        if launching?.requestId == configuredLaunchId, var saved = readLaunchJournal() { saved["following"] = false; _ = writeLaunchJournal(saved) }
+        allowAutomaticLaunchSelection = false
+        guard let launch = launching, launch.following else { return }
+        if launchJournal.acceptsResult(for: launch.requestId), var saved = launchJournal.snapshot(launch.requestId) {
+            saved["following"] = false; _ = writeLaunchJournal(saved)
+        }
         launching?.following = false
-        if launching?.failure != nil || launching?.unconfirmed == true { launching = nil }
     }
 
-    /// 启动成功：草稿迁到真实会话（V17），用户仍在启动页时切过去。
-    private func launchLanded(_ runtime: RuntimeSummary) {
-        guard let launch = launching else { return }
+    /// Handoff, including cleanup and recovered input, belongs to this request alone.
+    private func launchLanded(_ launch: LaunchState, runtime: RuntimeSummary) {
+        let foreground = launching?.requestId == launch.requestId
+        let following = foreground && launch.following && isLaunchPage
         let placeholderRuntime = RuntimeSummary(runtimeId: launch.placeholder, name: launch.title, cwd: launch.cwd, status: "starting",
                                                 sessionId: launch.resumed ?? launch.placeholder, agentKind: launch.agentKind)
-        let cachedRuntime = launch.resumed.flatMap { id in selectedOfflineSession?.sessionId == id ? selectedRuntime : nil }
+        let cachedRuntime = foreground ? launch.resumed.flatMap { id in selectedOfflineSession?.sessionId == id ? selectedRuntime : nil } : nil
         for source in [placeholderRuntime, cachedRuntime].compactMap({ $0 }) {
+            if localSessionKey(host: selectedHost, runtime: source) == localSessionKey(host: selectedHost, runtime: runtime) { continue }
             let text = draft(for: source)
-            if !text.isEmpty, draft(for: runtime).isEmpty { saveDraft(text, for: runtime) }
-            saveDraft("", for: source)
+            if !text.isEmpty, draft(for: runtime).isEmpty { saveDraft(text, for: runtime); saveDraft("", for: source) }
         }
-        let following = launch.following
-        if following && launchComposerFocused { composerFocusHandoff = runtime.runtimeId }
-        launchComposerFocused = false
-        launching = nil
+        if foreground {
+            if activationRequestId == launch.requestId || (activationRequestId == nil && pendingActivation == runtime.sessionId) { clearActivation() }
+            if following && launchComposerFocused { composerFocusHandoff = runtime.runtimeId }
+            launchComposerFocused = false; launching = nil
+        } else { backgroundLaunches[launch.requestId] = nil }
+        if launch.configured, let saved = launchJournal.snapshot(launch.requestId), saved["sessionId"] as? String == runtime.sessionId {
+            var recovery = ConfiguredFirstMessage(saved, runtime: runtime,
+                now: pendingSends.item(saved["firstMessageId"] as? String)?.createdAt ?? Date())
+            if let message = recovery, isMaterialized(message.messageId, on: runtime.runtimeId) { recovery = nil }
+            launchJournal.handoff(launch.requestId, firstMessage: recovery)
+        }
         if following { selectedOfflineSession = nil; selectedRuntimeId = runtime.runtimeId; activationRevision += 1 }
         else if selectedRuntimeId == launch.placeholder { selectedRuntimeId = nil }
+    }
+
+    /// `runtime.online` omits `agentKind`; Codex launch-mode matching completes once the committed
+    /// `identity` domain confirms the Runtime's kind and catalog route.
+    private func reconcileIdentityLaunch(runtimeId: String) {
+        let previousSelection = selectedRuntimeId
+        let landed = reconcileRuntimeLaunches(complete: false)
+        if !landed, launching == nil, let runtime = runtimes.first(where: { $0.runtimeId == runtimeId }),
+           pendingActivation == runtime.sessionId, pendingActivation != nil {
+            if let session = runtime.sessionId, let text = pendingBranchDrafts.removeValue(forKey: offlineSessionKey(host: selectedHost, sessionId: session)) {
+                saveDraft(text, for: runtime)
+            }
+            clearActivation(); selectedRuntimeId = runtime.runtimeId; activationRevision += 1
+        }
+        if landed || selectedRuntimeId != previousSelection {
+            publishMessages()
+            if let runtime = selectedRuntime, runtime.runtimeId != previousSelection {
+                syncSession(runtime)
+            }
+        }
+    }
+
+    /// A full readiness inventory and an online event can supply the last piece of
+    /// any launch. Bind each exact route before the ledger releases dependent sends.
+    @discardableResult
+    private func reconcileRuntimeLaunches(complete: Bool) -> Bool {
+        let ready = trackedLaunches.compactMap { launch -> (LaunchState, RuntimeSummary)? in
+            guard let sessionId = launch.sessionId, let runtime = launchRuntime(launch, sessionId: sessionId) else { return nil }
+            return (launch, runtime)
+        }
+        for (launch, runtime) in ready { bindLaunchPendingSends(launch, to: runtime) }
+        ledgerAuthority(OperationKinds.runtimesDomain, read: nil, complete: complete)
+        for (launch, runtime) in ready where self.launch(launch.requestId) != nil {
+            if let session = runtime.sessionId, let text = pendingBranchDrafts.removeValue(forKey: offlineSessionKey(host: selectedHost, sessionId: session)) {
+                saveDraft(text, for: runtime)
+            }
+            launchLanded(launch, runtime: runtime)
+        }
+        return !ready.isEmpty
+    }
+
+    /// A launch acknowledgement alone does not own a Runtime. Bind only after the exact Runtime
+    /// is present, and do so before runtime-list evidence can release dependent sends.
+    private func launchRuntime(_ launch: LaunchState, sessionId: String) -> RuntimeSummary? {
+        guard !launch.configured || launchJournal.acceptsResult(for: launch.requestId) else { return nil }
+        let catalogId = launch.resumed?.hasPrefix("codex-history:") == true ? launch.resumed : nil
+        let candidates = runtimes.filter {
+            runtimeMatchesLaunch($0, sessionId: sessionId, codexCatalogId: catalogId,
+                                 launchMode: launch.codexLaunchMode,
+                                 agentKind: launch.codexLaunchMode?.agentKind ?? launch.agentKind)
+        }
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
+    private func bindLaunchPendingSends(_ launch: LaunchState, to runtime: RuntimeSummary) {
+        guard let sessionId = launch.sessionId, sessionId == runtime.sessionId,
+              launchRuntime(launch, sessionId: sessionId)?.runtimeId == runtime.runtimeId else { return }
+        launchSessions[launch.placeholder] = sessionId
+        if let resumed = launch.resumed { launchSessions[resumed] = sessionId }
+
+        // A resumed catalog item can have been addressed as either the launch placeholder or the
+        // cached directory row. Both source pairs are exact; raw thread IDs are never used alone.
+        let sessionIds = Set([launch.resumed ?? launch.placeholder, sessionId])
+        var sourcePairs = sessionIds.map { (launch.placeholder, $0) }
+        if let resumed = launch.resumed { sourcePairs.append(contentsOf: sessionIds.map { ("cached:" + resumed, $0) }) }
+        for send in pendingSends.items {
+            guard let sourceRuntimeId = send.runtimeId,
+                  sourcePairs.contains(where: { $0.0 == sourceRuntimeId && $0.1 == send.sessionId }) else { continue }
+            let targetGroup = OperationKinds.sendGroup(runtime.directorySessionId ?? sessionId)
+            if let operation = ledger.operation(send.commandId),
+               case .send(let operationRuntimeId, let operationSessionId, let operationMessageId) = operation.payload,
+               operationRuntimeId == sourceRuntimeId, operationSessionId == send.sessionId,
+               operationMessageId == send.messageId {
+                _ = ledger.rebindWaiting(send.commandId,
+                    expectedPayload: operation.payload, expectedGroup: operation.group,
+                    payload: .send(runtimeId: runtime.runtimeId, sessionId: sessionId, messageId: send.messageId),
+                    group: targetGroup)
+            }
+            if pendingSends.rebind(messageId: send.messageId, fromRuntimeId: sourceRuntimeId, fromSessionId: send.sessionId,
+                                   toRuntimeId: runtime.runtimeId, toSessionId: sessionId) {
+                moveWaitingCopy(send.messageId, to: runtime)
+            }
+        }
+    }
+
+    /// `session.activated` establishes the wire Session but not yet its Runtime owner. Rebind only
+    /// that half now; the exact Runtime and canonical ordering group are bound before list evidence.
+    private func bindLaunchSession(_ launch: LaunchState, sessionId: String) {
+        launchSessions[launch.placeholder] = sessionId
+        if let resumed = launch.resumed { launchSessions[resumed] = sessionId }
+        let sourceIds = Set([launch.resumed ?? launch.placeholder, sessionId])
+        var sourcePairs = sourceIds.map { (launch.placeholder, $0) }
+        if let resumed = launch.resumed { sourcePairs.append(contentsOf: sourceIds.map { ("cached:" + resumed, $0) }) }
+        for send in pendingSends.items {
+            guard let runtimeId = send.runtimeId,
+                  sourcePairs.contains(where: { $0.0 == runtimeId && $0.1 == send.sessionId }) else { continue }
+            if let operation = ledger.operation(send.commandId),
+               case .send(let operationRuntimeId, let operationSessionId, let messageId) = operation.payload,
+               operationRuntimeId == runtimeId, operationSessionId == send.sessionId, messageId == send.messageId {
+                _ = ledger.rebindWaiting(send.commandId, expectedPayload: operation.payload, expectedGroup: operation.group,
+                    payload: .send(runtimeId: runtimeId, sessionId: sessionId, messageId: send.messageId), group: operation.group)
+            }
+            _ = pendingSends.rebind(messageId: send.messageId, fromRuntimeId: runtimeId, fromSessionId: send.sessionId,
+                                    toRuntimeId: runtimeId, toSessionId: sessionId)
+        }
+    }
+
+    private func moveWaitingCopy(_ messageId: String, to runtime: RuntimeSummary) {
+        guard var copies = preferences?.dictionary(forKey: Self.waitingCopiesKey) as? [String: [String: String]] else { return }
+        var text: String?
+        for key in Array(copies.keys) {
+            if text == nil { text = copies[key]?.removeValue(forKey: messageId) }
+            else { copies[key]?.removeValue(forKey: messageId) }
+            if copies[key]?.isEmpty == true { copies[key] = nil }
+        }
+        if let text { copies[localSessionKey(host: selectedHost, runtime: runtime), default: [:]][messageId] = text }
+        preferences?.set(copies, forKey: Self.waitingCopiesKey)
     }
 
     private func clearActivation() {
@@ -1970,8 +3082,10 @@ final class HostConnection: ObservableObject {
 
     /// ADR-0049 §6.4 `archive`：卡片立即移到目标列表；回执、断线、期限与核对全部交给账本。
     func archive(_ session: SessionSummary, archived: Bool) {
-        guard connection == .secured, let kind = session.agentKind,
-              !isKimiCode(kind: kind, id: session.sessionId) || kimiCodeSupported else { return }
+        guard session.agentKind != "agy", !session.sessionId.hasPrefix("agy:") else { return }
+        guard !session.sessionId.hasPrefix("codex-history:") || unifiedCodexHistory else { return }
+        if session.agentKind == "openclaw", !openClawNegotiated { return }
+        guard connection == .secured, let kind = session.agentKind, supportsKimiCode(kind: kind, id: session.sessionId, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return }
         let requestId = UUID().uuidString
         let creation = ledger.create(opId: requestId, kind: OperationKinds.archive,
                                      target: OperationKinds.archiveTarget(agentKind: kind, sessionId: session.sessionId),
@@ -1989,7 +3103,7 @@ final class HostConnection: ObservableObject {
 
     /// 目录叠加未结算的归档操作：卡片立即出现在目标列表（ADR-0049 §6.4）。
     var visibleSessions: [SessionSummary] {
-        let visible = kimiCodeSupported ? sessions : sessions.filter { !isKimiCode(kind: $0.agentKind, id: $0.sessionId) }
+        let visible = sessions.filter { supportsKimiCode(kind: $0.agentKind, id: $0.sessionId, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) }
         let overrides = OperationKinds.archiveOverrides(ledger)
         guard !overrides.isEmpty else { return visible }
         return visible.map { session in
@@ -2001,28 +3115,48 @@ final class HostConnection: ObservableObject {
     /// 正在归档 / 恢复、尚未结算的会话：冲突入口在结算前禁用（L9）。
     func isArchiving(_ sessionId: String) -> Bool { OperationKinds.archiveOverrides(ledger)[sessionId] != nil }
 
+    func openDownloadBrowser() {
+        browseDownloadDirectory(selectedHostId.flatMap { downloadBrowserPaths.path(hostId: $0) })
+    }
+
+    func browseDownloadDirectory(_ path: String?, rememberPath: Bool = true) {
+        browseDirectory(path, forDownload: true, rememberPath: rememberPath)
+    }
+
     func browseDirectory(_ path: String? = nil) {
+        browseDirectory(path, forDownload: false, rememberPath: false)
+    }
+
+    var workDirectoryBrowse: DirectoryBrowse? { browse?.forDownload == false ? browse : nil }
+
+    private func browseDirectory(_ path: String?, forDownload: Bool, rememberPath: Bool) {
+        browseTimeout?.cancel()
         guard connection == .secured else {
-            browse = DirectoryBrowse(requestId: "", path: path, loading: false, error: L10n.tr("未连接到电脑，连接恢复后可重试。"))
+            browse = DirectoryBrowse(requestId: "", path: path, loading: false, error: L10n.tr("未连接到电脑，连接恢复后可重试。"), forDownload: forDownload, rememberPath: rememberPath)
             return
         }
-        browseTimeout?.cancel()
         let requestId = UUID().uuidString
-        browse = DirectoryBrowse(requestId: requestId, path: path)
+        browse = DirectoryBrowse(requestId: requestId, path: path, forDownload: forDownload, rememberPath: rememberPath)
         var request: [String: Any] = ["type": "session.browse", "protocolVersion": orbisProtocolVersion, "requestId": requestId]
         if let path { request["path"] = path }
         guard transport.send(request) else { browse?.loading = false; browse?.error = L10n.tr("目录读取请求未送达。"); return }
         browseTimeout = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
-            guard let self, self.browse?.requestId == requestId else { return }
+            guard let self, self.browse?.requestId == requestId, self.browse?.loading == true else { return }
             self.browse?.loading = false; self.browse?.error = L10n.tr("目录读取超时，请重试。")
         }
     }
 
     func dismissBrowse() { browseTimeout?.cancel(); browseTimeout = nil; browse = nil }
+    func dismissDownloadBrowser() { if browse?.forDownload == true { dismissBrowse() } }
+    func dismissWorkDirectoryBrowser() { if browse?.forDownload == false { dismissBrowse() } }
 
     @discardableResult
     func executeSlash(_ name: String, args: String = "", composerDraft: String? = nil) -> Bool {
+        if name == "quit", args.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let runtime = selectedRuntime {
+            return closeRuntimes([runtime.runtimeId], cardOnly: false).contains(runtime.runtimeId)
+        }
+        guard name != SlashCommand.closeCapability, name != SlashCommand.viewCloseCapability else { return false }
         guard canSend, let runtime = selectedRuntime,
               let command = commands[runtime.runtimeId]?.first(where: { $0.name == name }),
               command.argument?.required != true || !args.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
@@ -2054,11 +3188,12 @@ final class HostConnection: ObservableObject {
                           command: ["type": "slash.execute", "name": name, "args": args, "messageId": id]) else {
             inlineFeedback(L10n.tr("命令未送达，请连接后重试。")); return false
         }
-        objectErrors[runtime.runtimeId] = nil
+        if objectError(runtime.runtimeId, includeCardOnly: false) != nil { objectErrors[runtime.runtimeId] = nil }
         composerErrors[runtime.runtimeId] = nil
+        transfers.clearUploadError(for: runtime)
         if pendingSendHostId != selectedHostId { pendingSends.removeAll(); pendingSendHostId = selectedHostId }
         let anchor = runtime.runtimeId == selectedRuntimeId ? messages.last(where: { pendingSends.item($0.messageId) == nil })?.messageId : nil
-        var send = PendingSend(messageId: id, commandId: commandId, sessionId: sessionId, text: text, attachments: [],
+        var send = PendingSend(messageId: id, commandId: commandId, sessionId: sessionId, runtimeId: runtime.runtimeId, text: text, attachments: [],
                                delivery: nil, createdAt: Date(), anchorMessageId: anchor)
         send.slashName = name; send.slashArgs = args
         pendingSends.add(send)
@@ -2129,27 +3264,70 @@ final class HostConnection: ObservableObject {
 
     /// Close a home-list selection without changing the active conversation or its draft.
     func canCloseRuntime(_ id: String) -> Bool {
-        runtimeIndex[id]?.allowsRemoteClose(commands[id] ?? []) == true
+        runtimeIndex[id]?.allowsRemoteClose(commands[id] ?? [], negotiated: runtimeCloseNegotiated) == true
     }
 
-    func closeRuntimes(_ runtimeIds: Set<String>) -> Set<String> {
+    func closeImpact(_ id: String) -> RuntimeCloseImpact? {
+        guard let runtime = runtimeIndex[id] else { return nil }
+        let waiting = interactions[id]?.isEmpty == false
+        let hostQueued = queuedMessages[id]?.filter { ["accepted", "not_cancelable", "unconfirmed"].contains($0.state) }.map(\.queueId) ?? []
+        let localQueued = pendingSends.items.filter { item in
+            guard item.sessionId == runtime.sessionId, item.runtimeId == nil || item.runtimeId == id, !item.submissionConfirmed else { return false }
+            if case .failed = item.state { return false }
+            return true
+        }.map(\.messageId)
+        let queued = Set(hostQueued + localQueued).count
+        return RuntimeCloseImpact(runtime, negotiated: runtimeCloseNegotiated, waiting: waiting, queued: queued,
+            retrying: agentState.snapshots[id]?.domains["execution"]?.value["retry"]["phase"].string == "running")
+    }
+
+    private func closeTarget(_ runtime: RuntimeSummary) -> RuntimeClosePlan.Target? {
+        guard let session = runtime.sessionId, !session.isEmpty,
+              let command = runtime.remoteCloseCommand(commands[runtime.runtimeId] ?? [], negotiated: runtimeCloseNegotiated) else { return nil }
+        return .init(runtimeId: runtime.runtimeId, sessionId: session, agentKind: runtime.agentKind, closeGeneration: command.closeGeneration)
+    }
+
+    func closePlan(_ ids: Set<String>) -> RuntimeClosePlan {
+        RuntimeClosePlan(connectionGeneration: connectionGeneration, connection: ledger.connection, modelEpoch: authenticatedModelEpoch, negotiated: runtimeCloseNegotiated,
+            entries: runtimes.compactMap { runtime in
+                guard ids.contains(runtime.runtimeId), canCloseRuntime(runtime.runtimeId),
+                      let target = closeTarget(runtime), let impact = closeImpact(runtime.runtimeId) else { return nil }
+                return .init(target: target, title: displayName(runtime), impact: impact)
+            })
+    }
+
+    func closeRuntimes(_ runtimeIds: Set<String>, plan: RuntimeClosePlan? = nil, confirmed: Bool = false, cardOnly: Bool = true) -> Set<String> {
         guard connection == .secured else {
-            for id in runtimeIds { inlineFeedback(L10n.tr("关闭会话未发送：请先连接电脑。"), runtimeId: id) }; return []
+            for id in runtimeIds { inlineFeedback(L10n.tr("关闭会话未发送：请先连接电脑。"), runtimeId: id, cardOnly: cardOnly) }; return []
         }
         var submitted: Set<String> = []
         for runtime in runtimes where runtimeIds.contains(runtime.runtimeId) {
-            if let reason = runtime.remoteCloseBlockReason(commands[runtime.runtimeId] ?? []) {
+            let id = runtime.runtimeId
+            if let reason = runtime.remoteCloseBlockReason(commands[id] ?? [], negotiated: runtimeCloseNegotiated) {
                 agentState.subscribe(runtime: runtime, force: true)
-                inlineFeedback(reason.message, runtimeId: runtime.runtimeId)
+                inlineFeedback(reason.message, runtimeId: id, cardOnly: cardOnly)
                 continue
             }
-            if submitQuit(runtime.runtimeId) { submitted.insert(runtime.runtimeId) }
+            guard let target = closeTarget(runtime) else { continue }
+            let entry = plan?.entries.first(where: { $0.target == target })
+            if let plan {
+                guard plan.connectionGeneration == connectionGeneration, plan.connection == ledger.connection, plan.modelEpoch == authenticatedModelEpoch,
+                      plan.negotiated == runtimeCloseNegotiated, entry != nil else {
+                    inlineFeedback(L10n.tr("会话已变化，请重新确认关闭。"), runtimeId: id, cardOnly: cardOnly); continue
+                }
+            }
+            let consent = confirmed && entry?.impact.needsConfirmation == true
+            if closeImpact(id)?.needsConfirmation == true, !consent {
+                inlineFeedback(L10n.tr("会话活动已变化，请重新确认关闭。"), runtimeId: id, cardOnly: cardOnly); continue
+            }
+            if submitQuit(target, confirmed: consent) { submitted.insert(id) }
         }
         return submitted
     }
 
     /// ADR-0049 §7.5 `quit`：先记入账本、再写入通道，卡片随账本叠加立即隐藏。
-    private func submitQuit(_ runtimeId: String) -> Bool {
+    private func submitQuit(_ target: RuntimeClosePlan.Target, confirmed: Bool) -> Bool {
+        let runtimeId = target.runtimeId
         let commandId = UUID().uuidString
         let creation = ledger.create(opId: commandId, kind: OperationKinds.quit, target: OperationKinds.quitTarget(runtimeId),
                                      policy: OperationKinds.quitPolicy, basis: ledgerBasis(OperationKinds.runtimesDomain),
@@ -2158,11 +3336,16 @@ final class HostConnection: ObservableObject {
         case .created: break
         case .conflict: return true // 同一会话的关闭尚未结算，卡片已隐藏（L9）。
         case .duplicate, .full:
-            inlineFeedback(L10n.tr("关闭会话未发送：待确认的操作过多，请稍后重试。"), runtimeId: runtimeId); return false
+            inlineFeedback(L10n.tr("关闭会话未发送：待确认的操作过多，请稍后重试。"), runtimeId: runtimeId, cardOnly: true); return false
         }
-        guard sendCommand(runtimeId: runtimeId, commandId: commandId, command: ["type": "slash.execute", "name": "quit", "args": ""]) else {
+        var command: [String: Any] = ["type": "slash.execute", "name": "quit", "args": ""]
+        if runtimeCloseNegotiated {
+            command = ["type": "session.close", "sessionId": target.sessionId, "confirmed": confirmed]
+            command["closeGeneration"] = target.closeGeneration
+        }
+        guard sendCommand(runtimeId: runtimeId, commandId: commandId, command: command) else {
             ledger.remove(commandId)
-            inlineFeedback(L10n.tr("关闭会话未发送：请连接电脑后重试。"), runtimeId: runtimeId); return false
+            inlineFeedback(L10n.tr("关闭会话未发送：请连接电脑后重试。"), runtimeId: runtimeId, cardOnly: true); return false
         }
         handleLedger(ledger.written(commandId, now: Date()))
         return true
@@ -2181,6 +3364,7 @@ final class HostConnection: ObservableObject {
 
     /// 连接断开：已写入的操作统一转结果不明，旧连接上的核对读取作废（L4）。
     private func ledgerCloseConnection() {
+        runtimeCloseNegotiated = false
         guard ledgerConnectionOpen else { return }
         ledgerConnectionOpen = false; ledgerReads = [:]; ledgerFresh = []
         handleLedger(ledger.connectionLost())
@@ -2209,13 +3393,13 @@ final class HostConnection: ObservableObject {
     private func ledgerEvidence(_ domain: String) -> (AppLedger.Operation) -> AppLedger.Evidence {
         if domain == OperationKinds.runtimesDomain {
             let ids = Set(runtimes.map(\.runtimeId))
-            let sessions = Set(runtimes.compactMap(\.sessionId))
-            let launch = launching
+            let launches = Dictionary(uniqueKeysWithValues: trackedLaunches.map { ($0.requestId, $0) })
             return { op in
                 // `launch`：Host 给出的 Session 的 Runtime 已上线即落地。
                 if case .launch(let requestId, _) = op.payload {
-                    guard launch?.requestId == requestId, let session = launch?.sessionId else { return .none }
-                    return sessions.contains(session) ? .landed : .none
+                    guard let launch = launches[requestId], let session = launch.sessionId,
+                          self.launchRuntime(launch, sessionId: session) != nil else { return .none }
+                    return .landed
                 }
                 return OperationKinds.evidence(op, runtimeIds: ids)
             }
@@ -2303,23 +3487,25 @@ final class HostConnection: ObservableObject {
                     pendingSends.failWaiting(messageId, reason: reason); publishMessages()
                 }
                 configSettled(op)
-                if case .launch(let requestId, _) = op.payload, launching?.requestId == requestId, case .rejected(let rejection) = op.phase {
-                    // 启动失败：在聊天页原位显示原因及“重试”“返回”，草稿保留，不自动退回原页面。
-                    launching?.failure = rejection.reason.isEmpty ? L10n.tr("启动失败") : FeedbackText.reason(rejection.reason)
-                    activationRequestId = nil; pendingActivation = nil; activatingSessionId = nil
-                    if launching?.following == false { launching = nil }
+                if case .launch(let id, _) = op.payload, var current = launch(id), case .rejected(let rejection) = op.phase {
+                    current.failure = rejection.reason.isEmpty ? L10n.tr("启动失败") : FeedbackText.reason(rejection.reason)
+                    updateLaunch(current)
+                    if activationRequestId == id { clearActivation() }
                 }
                 // 批量归档同时被拒绝时写明数量（ADR-0049 §6.4）。
                 if let text = OperationKinds.message(for: op) { if case .archive(let sessionId, _, _) = op.payload { sessionOperationErrors[sessionId] = text }
                     else if case .quit(let runtimeId) = op.payload { inlineFeedback(text, runtimeId: runtimeId) }
                     else if case .queueCancel(let runtimeId, let queueId) = op.payload { queueErrors[runtimeId + "\u{0}" + queueId] = text; if queuedMessages[runtimeId]?.contains(where: { $0.queueId == queueId }) != true { inlineFeedback(text, runtimeId: runtimeId) } }
-                    else if case .respond(let runtimeId, _, _) = op.payload { interactionErrors[runtimeId] = text } }
+                    else if case .respond(let runtimeId, let requestId, _) = op.payload { setInteractionResponseError(text, runtimeId: runtimeId, requestId: requestId) } }
                 if OperationKinds.removesOnRejection(op) { ledger.remove(op.opId) }
             case .verify: verify = true
             case .landed(let op): showInteractionOutcome(op); configSettled(op)
             case .ready: readySends = true
             case .unconfirmed(let op):
-                if case .launch(let requestId, _) = op.payload, launching?.requestId == requestId { launching?.unconfirmed = true }
+                if case .launch(let id, _) = op.payload, var current = launch(id) {
+                    if current.configured { markConfiguredLaunchUnconfirmed(id) }
+                    else { current.unconfirmed = true; updateLaunch(current) }
+                }
             case .unknown, .expired: break
             }
         }
@@ -2464,8 +3650,9 @@ final class HostConnection: ObservableObject {
     func sendMessage(_ text: String, delivery: String? = nil, attachmentIds: Set<String> = []) -> Bool {
         guard canSend, let runtime = selectedRuntime, delivery == nil || ["followUp", "steer"].contains(delivery!) else { return false }
         if isKimiCode(kind: agentKind(runtime), id: runtime.runtimeId) {
-            guard kimiCodeSupported, runtime.status != "running", delivery == nil, attachmentIds.isEmpty else { return false }
+            guard supportsKimiCode(kind: agentKind(runtime), id: runtime.runtimeId, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported), runtime.status != "running", delivery == nil, attachmentIds.isEmpty else { return false }
         }
+        if agentKind(runtime) == "openclaw", !openClawNegotiated || delivery != nil || !attachmentIds.isEmpty || runtime.status == "running" { return false }
         guard let body = validatedMessageBody(text, attachmentCount: attachmentIds.count) else { return false }
         let attachments = transfers.currentTasks.filter { attachmentIds.contains($0.id) && $0.runtimeId == runtime.runtimeId && $0.sessionId == runtime.sessionId && $0.direction == "upload" }
         guard attachments.count == attachmentIds.count, attachments.allSatisfy({ !["failed", "cancelled"].contains($0.status) }) else { return false }
@@ -2474,7 +3661,7 @@ final class HostConnection: ObservableObject {
         var configs = OperationKinds.activeConfigOps(ledger, runtimeId: runtime.runtimeId)
         // 启动中发送的消息等“会话启动”（ADR-0049 §6.8）。
         if isLaunchPage, let launch = launching, let op = ledger.operation(launch.requestId) { configs.append(op) }
-        if !uploaded || !configs.isEmpty || runtime.sessionId.map({ ledger.blocks(group: OperationKinds.sendGroup($0)) }) == true {
+        if !uploaded || !configs.isEmpty || runtime.sessionId.map({ ledger.blocks(group: OperationKinds.sendGroup(runtime.directorySessionId ?? $0)) }) == true {
             return sendWhenReady(body, delivery: delivery, uploads: attachments, runtime: runtime, configs: configs)
         }
         return sendUserMessage(body, delivery: delivery, attachments: attachments.compactMap(\.remotePath), runtime: runtime)
@@ -2491,11 +3678,12 @@ final class HostConnection: ObservableObject {
         guard sendCommand(runtimeId: runtime.runtimeId, commandId: commandId, command: command) else {
             inlineFeedback(L10n.tr("消息未送达，请连接后重试。"), runtimeId: runtime.runtimeId); return false
         }
-        objectErrors[runtime.runtimeId] = nil
+        if objectError(runtime.runtimeId, includeCardOnly: false) != nil { objectErrors[runtime.runtimeId] = nil }
         composerErrors[runtime.runtimeId] = nil
+        transfers.clearUploadError(for: runtime)
         if pendingSendHostId != selectedHostId { pendingSends.removeAll(); pendingSendHostId = selectedHostId }
         let anchor = runtime.runtimeId == selectedRuntimeId ? messages.last(where: { pendingSends.item($0.messageId) == nil })?.messageId : nil
-        pendingSends.add(PendingSend(messageId: id, commandId: commandId, sessionId: sessionId, text: body, attachments: attachments,
+        pendingSends.add(PendingSend(messageId: id, commandId: commandId, sessionId: sessionId, runtimeId: runtime.runtimeId, text: body, attachments: attachments,
                                      delivery: delivery, createdAt: Date(), anchorMessageId: anchor))
         publishMessages()
         return true
@@ -2510,16 +3698,17 @@ final class HostConnection: ObservableObject {
                                configs: [AppLedger.Operation] = [], id: String = UUID().uuidString, commandId: String = UUID().uuidString) -> Bool {
         guard let sessionId = runtime.sessionId else { return false }
         let pending = uploads.filter { $0.status != "completed" || $0.remotePath == nil }
-        let creation = ledger.create(opId: commandId, kind: OperationKinds.send, target: "message:" + id, group: OperationKinds.sendGroup(sessionId),
+        let creation = ledger.create(opId: commandId, kind: OperationKinds.send, target: "message:" + id, group: OperationKinds.sendGroup(runtime.directorySessionId ?? sessionId),
                                      conflicts: false, policy: OperationKinds.sendPolicy, basis: [:],
                                      prerequisites: Set(pending.map { OperationKinds.uploadPrerequisite($0.id) } + configs.map(\.opId)),
                                      payload: .send(runtimeId: runtime.runtimeId, sessionId: sessionId, messageId: id), written: false, now: Date())
         guard creation == .created else { composerFeedback(L10n.tr("待发送的消息过多，请稍后重试。")); return false }
-        objectErrors[runtime.runtimeId] = nil
+        if objectError(runtime.runtimeId, includeCardOnly: false) != nil { objectErrors[runtime.runtimeId] = nil }
         composerErrors[runtime.runtimeId] = nil
+        transfers.clearUploadError(for: runtime)
         if pendingSendHostId != selectedHostId { pendingSends.removeAll(); pendingSendHostId = selectedHostId }
         let anchor = runtime.runtimeId == selectedRuntimeId ? messages.last(where: { pendingSends.item($0.messageId) == nil })?.messageId : nil
-        var send = PendingSend(messageId: id, commandId: commandId, sessionId: sessionId, text: body, attachments: [],
+        var send = PendingSend(messageId: id, commandId: commandId, sessionId: sessionId, runtimeId: runtime.runtimeId, text: body, attachments: [],
                                delivery: delivery, createdAt: Date(), anchorMessageId: anchor)
         let config: String? = configs.first.flatMap { if case .config(_, let setting, _, _) = $0.payload { return OperationKinds.configTitle(setting) }; return nil }
         let launch = configs.contains { if case .launch = $0.payload { return true }; return false }
@@ -2527,7 +3716,7 @@ final class HostConnection: ObservableObject {
                               : launch ? L10n.tr("等待会话启动") : config.map { L10n.tr("等待{0}切换", $0) } ?? L10n.tr("等待前一条发送"))
         send.uploadIds = uploads.map(\.id)
         pendingSends.add(send)
-        if readLaunchJournal()?["firstMessageId"] as? String != id { saveWaitingCopy(id, text: body, runtime: runtime) }
+        if launchJournal.launchId(forFirstMessage: id) == nil { saveWaitingCopy(id, text: body, runtime: runtime) }
         publishMessages()
         flushReadySends()
         return true
@@ -2543,8 +3732,9 @@ final class HostConnection: ObservableObject {
             for op in ledger.ready() {
                 guard case .send(_, let provisional, let messageId) = op.payload else { continue }
                 let sessionId = launchSessions[provisional] ?? provisional
-                guard let runtimeId = runtimes.first(where: { $0.sessionId == sessionId })?.runtimeId,
-                      let send = pendingSends.item(messageId) else { continue }
+                guard let send = pendingSends.item(messageId), send.sessionId == sessionId,
+                      let runtimeId = send.runtimeId,
+                      runtimes.contains(where: { $0.runtimeId == runtimeId && $0.sessionId == sessionId }) else { continue }
                 let paths = send.uploadIds.compactMap { id in transfers.tasks.first { $0.id == id && $0.status == "completed" }?.remotePath }
                 guard paths.count == send.uploadIds.count else { continue }
                 var command: [String: Any] = ["type": "user_message", "text": send.text, "messageId": messageId]
@@ -2602,7 +3792,8 @@ final class HostConnection: ObservableObject {
     /// 失败行重新发送：用新的 messageId，空闲直发不会被各后端当成同一条消息去重。
     @discardableResult
     func resendPendingSend(_ messageId: String) -> Bool {
-        guard canSend, let runtime = selectedRuntime, let send = pendingSends.item(messageId), send.sessionId == runtime.sessionId,
+        guard canSend, let runtime = selectedRuntime, let send = pendingSends.item(messageId), send.runtimeId == runtime.runtimeId,
+              send.sessionId == runtime.sessionId,
               case .failed = send.state else { return false }
         // Slash 产生的消息：再次执行同一命令，新的身份（L6）。
         if let name = send.slashName {
@@ -2619,13 +3810,14 @@ final class HostConnection: ObservableObject {
             let restarted = transfers.tasks.filter { send.uploadIds.contains($0.id) }
             return sendWhenReady(send.text, delivery: send.delivery, uploads: restarted, runtime: runtime)
         }
-        // 按当前状态选择投递方式：忙时直发会被拒绝，Claude 也不支持插入。
+        // Match runtime capabilities on resend: Claude supports steer only when steerSupported == true.
         let delivery: String? = runtime.status == "idle" ? nil
-            : send.delivery == "steer" && agentKind(runtime) != "claude" ? "steer" : "followUp"
+            : send.delivery == "steer" && (agentKind(runtime) != "claude" || runtime.steerSupported == true) ? "steer" : "followUp"
+        // Keep the old row until the replacement send has been admitted.
+        guard sendUserMessage(send.text, delivery: delivery, attachments: send.attachments, runtime: runtime) else { return false }
         pendingSends.remove(messageId)
-        guard sendUserMessage(send.text, delivery: delivery, attachments: send.attachments, runtime: runtime) else {
-            pendingSends.add(send); publishMessages(); return false
-        }
+        clearConfiguredFirstMessage(messageId)
+        publishMessages()
         return true
     }
 
@@ -2634,7 +3826,7 @@ final class HostConnection: ObservableObject {
         guard let send = pendingSends.item(messageId) else { return nil }
         switch send.state { case .failed, .unconfirmed: break; default: return nil }
         pendingSends.remove(messageId); removeWaitingCopy(messageId)
-        if readLaunchJournal()?["firstMessageId"] as? String == messageId { clearLaunchJournal() }
+        clearConfiguredFirstMessage(messageId, restoring: true)
         publishMessages()
         // 附件没传成：正文和附件都回到输入框（ADR-0049 §6.1）。
         if !send.uploadIds.isEmpty, send.attachments.isEmpty { transfers.reattach(Set(send.uploadIds)); return send.text }
@@ -2645,8 +3837,16 @@ final class HostConnection: ObservableObject {
         guard let send = pendingSends.item(messageId) else { return }
         switch send.state { case .failed, .unconfirmed: break; default: return }
         pendingSends.remove(messageId); removeWaitingCopy(messageId)
-        if readLaunchJournal()?["firstMessageId"] as? String == messageId { clearLaunchJournal() }
+        clearConfiguredFirstMessage(messageId)
         publishMessages()
+    }
+
+    private func clearConfiguredFirstMessage(_ messageId: String, restoring: Bool = false) {
+        let journal = launchJournal
+        journal.forgetFirstMessages([messageId])
+        guard !restoring, let id = journal.launchId(forFirstMessage: messageId), var saved = journal.snapshot(id) else { return }
+        for key in ["firstMessage", "firstMessageId", "firstCommandId"] { saved.removeValue(forKey: key) }
+        _ = writeLaunchJournal(saved)
     }
 
     /// 队列面板：Host 队列项，加上带 `delivery` 且仍在提交中的本地行。
@@ -2658,31 +3858,54 @@ final class HostConnection: ObservableObject {
         let host = (queuedMessages[runtimeId] ?? []).filter {
             !pendingSends.hidesQueueItem($0.queueId) && !cancelling.contains($0.queueId) && $0.state != "cancelled"
         }
-        let local = pendingSends.queueRows(sessionId: sessionId).filter { send in !host.contains { $0.queueId == send.messageId } }
+        let local = pendingSends.queueRows(sessionId: sessionId, runtimeId: runtimeId).filter { send in !host.contains { $0.queueId == send.messageId } }
             .map { QueuedMessage(queueId: $0.messageId, text: $0.text, delivery: $0.delivery ?? "followUp", state: "submitting", error: nil) }
         return (host + local).map { row in QueuedMessage(queueId: row.queueId, text: row.text, delivery: row.delivery, state: row.state, error: queueErrors[runtimeId + "\u{0}" + row.queueId] ?? row.error) }
     }
 
-    private func reconcilePendingSends() {
-        if let saved = readLaunchJournal(), let sessionId = saved["sessionId"] as? String, launching == nil {
-            let text = saved["firstMessage"] as? String ?? ""
-            let messageId = saved["firstMessageId"] as? String ?? ""
-            let rows = runtimes.filter { $0.sessionId == sessionId }.flatMap { conversations[$0.runtimeId] ?? [] }
-            if text.isEmpty || rows.contains(where: { $0.materializesClientMessage(messageId) }) { clearLaunchJournal() }
+    private func isMaterialized(_ messageId: String, on runtimeId: String) -> Bool {
+        conversations[runtimeId]?.contains { $0.materializesClientMessage(messageId) } == true ||
+            messageAliases[runtimeId]?[messageId].map { displayMessageIds[runtimeId]?[$0] != nil } == true
+    }
+
+    private func reconcileConfiguredFirstMessages() {
+        let journal = launchJournal
+        guard !journal.firstMessages.isEmpty else { return }
+        var materialized: Set<String> = []
+        for message in journal.firstMessages {
+            let candidates = runtimes.filter(message.matches)
+            guard candidates.count == 1, let runtime = candidates.first else { continue }
+            if isMaterialized(message.messageId, on: runtime.runtimeId) {
+                materialized.insert(message.messageId)
+                pendingSends.remove(message.messageId)
+            } else if let send = pendingSends.item(message.messageId) {
+                if send.sessionId == message.sessionId && send.runtimeId == message.runtimeId && send.runtimeId != runtime.runtimeId {
+                    pendingSends.rebind(messageId: message.messageId, fromRuntimeId: message.runtimeId, fromSessionId: message.sessionId,
+                                        toRuntimeId: runtime.runtimeId, toSessionId: message.sessionId)
+                }
+            } else {
+                pendingSendHostId = selectedHostId
+                pendingSends.add(message.pending(on: runtime))
+            }
         }
+        journal.forgetFirstMessages(materialized)
+    }
+
+    private func reconcilePendingSends() {
+        reconcileConfiguredFirstMessages()
         guard !pendingSends.isEmpty else { return }
         let connected = connection == .secured
+        let journal = launchJournal
+        let retainedFirstMessages = Set(journal.firstMessages.map(\.messageId) + journal.pending.compactMap { $0["firstMessageId"] as? String })
         var recheck = false
-        for sessionId in pendingSends.sessionIds {
-            let runtime = runtimes.first { $0.sessionId == sessionId }
-            let runtimeId = runtime?.runtimeId
-            let conversation = runtimeId.flatMap { conversations[$0] } ?? []
-            let aliases = runtimeId.flatMap { messageAliases[$0] } ?? [:]
-            let display = runtimeId.flatMap { displayMessageIds[$0] } ?? [:]
-            let needsSync = pendingSends.reconcile(sessionId: sessionId, status: runtime?.status,
-                queue: runtimeId.flatMap { queuedMessages[$0] } ?? [], revision: sessionRevisions[sessionId] ?? 0,
-                connected: connected) { id in
-                    conversation.contains { $0.materializesClientMessage(id) } || aliases[id].map { display[$0] != nil } == true
+        for scope in pendingSends.scopes {
+            let sessionId = scope.sessionId
+            let runtimeId = scope.runtimeId
+            let runtime = runtimeId.flatMap { id in runtimes.first { $0.runtimeId == id && $0.sessionId == sessionId } }
+            let needsSync = pendingSends.reconcile(runtimeId: runtimeId, sessionId: sessionId, status: runtime?.status,
+                queue: runtimeId.flatMap { queuedMessages[$0] } ?? [], revision: runtime.map { sessionRevisions[$0.directorySessionId ?? sessionId] ?? 0 } ?? 0,
+                connected: connected, retainUntilMaterialized: { retainedFirstMessages.contains($0) }) { id in
+                    runtime != nil && runtimeId.map { isMaterialized(id, on: $0) } == true
                 }
             if needsSync, let runtimeId { syncDemands.insert(runtimeId) }
             recheck = recheck || pendingSends.items.contains { $0.sessionId == sessionId && $0.state == .accepted && !$0.sawBusy }
@@ -2697,8 +3920,8 @@ final class HostConnection: ObservableObject {
     }
 
     private func markAuthoritative(_ runtimeId: String) {
-        guard let sessionId = runtimes.first(where: { $0.runtimeId == runtimeId })?.sessionId else { return }
-        sessionRevisions[sessionId, default: 0] += 1
+        guard let runtime = runtimes.first(where: { $0.runtimeId == runtimeId }), let sessionId = runtime.sessionId else { return }
+        sessionRevisions[runtime.directorySessionId ?? sessionId, default: 0] += 1
     }
 
     /// ADR-0049 §6.3 `queueCancel`：队列项立即退场；回执、断线、期限与核对全部交给账本。
@@ -2778,7 +4001,7 @@ final class HostConnection: ObservableObject {
     private var loadedSessionCacheKey: String?
     private func queueSessionCatalog(_ incoming: [SessionSummary], completeKinds: Set<String> = [],
                                      identity: RuntimeSummary? = nil, loadKey: String? = nil,
-                                     replacing: Bool = false) -> Task<Void, Never> {
+                                     replacing: Bool = false, previewTitles: [String: String] = [:]) -> Task<Void, Never> {
         let prior = sessionCatalogTask, id = UUID(), generation = connectionGeneration
         sessionCatalogTaskID = id
         let task = Task { [weak self] in
@@ -2789,10 +4012,13 @@ final class HostConnection: ObservableObject {
             var rows = incoming
             if let loadKey { rows = await self.localStores.loadCatalog(key: loadKey, preferences: self.preferences) }
             guard !Task.isCancelled, generation == self.connectionGeneration else { return }
-            let retained = Set(self.runtimes.compactMap(\.sessionId)).union(self.graphs.keys).union(self.cachedSessionIds)
+            let retained = Set(self.runtimes.flatMap { [$0.sessionId, $0.codexCatalogId].compactMap { $0 } })
+                .union(self.graphs.keys).union(self.cachedSessionIds)
             let prepared = await self.sessionCatalogWorker.merge(current: self.sessions, incoming: rows,
                 completeKinds: completeKinds, retained: retained, cacheLoaded: self.cachedIndexLoaded,
-                identity: identity, replacing: replacing || loadKey != nil)
+                identity: identity, replacing: replacing || loadKey != nil,
+                unifiedCodex: self.unifiedCodexHistory, keepOtherCodexView: loadKey == nil,
+                fromLocalCache: loadKey != nil, previewTitles: previewTitles)
             guard !Task.isCancelled, generation == self.connectionGeneration else { return }
             if let loadKey { self.loadedSessionCacheKey = loadKey }
             if prepared.changed {
@@ -2818,6 +4044,13 @@ final class HostConnection: ObservableObject {
     }
 
     func currentProvider(for kind: String) -> String? {
+        if kind == "codex", unifiedCodexHistory {
+            if let rows = hostState.domains["catalog"]?.value["currentProviders"].array,
+               let match = rows.first(where: { $0["agentKind"].string == kind }) { return match["provider"].string }
+            let providers = Set([hostState.currentProviders["codex"], hostState.currentProviders["codexDesktop"],
+                                 currentProviders["codex"], currentProviders["codexDesktop"]].compactMap { $0 })
+            return providers.count == 1 ? providers.first : nil
+        }
         if hostState.domains["providers"]?.availability == "ready" { return hostState.currentProviders[kind] }
         return currentProviders[kind]
     }
@@ -2857,7 +4090,7 @@ final class HostConnection: ObservableObject {
         // A verification reply keeps its read ownership after completion. A
         // duplicate cannot reinterpret its echoed commandId as a write receipt.
         if requestId?.hasPrefix(OperationKinds.verifyRequestPrefix) == true { return true }
-        var owned = false
+        var owned = hostState.rejectQuotaRequest(requestId, detail: detail)
         // SC99: command and request identities can refer to different owners.
         // Consume each once, without making a reader rejection a write receipt.
         let ledgerOwnsCommand = commandId.flatMap { ledger.operation($0) } != nil
@@ -2890,14 +4123,33 @@ final class HostConnection: ObservableObject {
         }
         if let requestId, requestId == sessionConfigurationRequest {
             configurationTimeout?.cancel()
-            sessionConfigurationRequest = nil; sessionConfigurationError = FeedbackText.reason(detail ?? L10n.tr("配置未确认")); owned = true
+            sessionConfigurationRequest = nil
+            if openClawConfigurationCwd != nil {
+                sessionConfigurationError = FeedbackText.openClawConfigurationRejection(detail, code: message["code"] as? String)
+            } else {
+                sessionConfigurationError = FeedbackText.reason(detail ?? L10n.tr("配置未确认"))
+            }
+            owned = true
         }
         if let requestId, requestId == activationRequestId { clearActivation(); owned = true }
         if let requestId, requestId == sessionListRequest {
             sessionListRequest = nil; owned = true
         }
         if let requestId, requestId == browse?.requestId {
-            browseTimeout?.cancel(); browse?.loading = false; browse?.error = FeedbackText.reason(detail ?? L10n.tr("目录不可读"))
+            if browse?.loading == true {
+                browseTimeout?.cancel(); browse?.loading = false; browse?.error = FeedbackText.reason(detail ?? L10n.tr("目录不可读"))
+            }
+            owned = true
+        }
+        if let requestId, requestId.hasPrefix("host-resources:") {
+            resourcesLoading = false
+            owned = true
+        }
+        if let requestId, requestId == resourceActionRequestId {
+            resourceActionRequestId = nil
+            resourceActionBusy = false
+            resourcesLoading = false
+            resourceError = FeedbackText.reason(detail ?? L10n.tr("操作未完成，请稍后重试"))
             owned = true
         }
         return owned
@@ -2914,6 +4166,8 @@ final class HostConnection: ObservableObject {
             connectionFeedback(.version)
             return
         }
+        if consumeExternalImport(message, type: type) || consumeExternalLaunch(message, type: type) { return }
+        if channel == "ctl", transfers.browserPreview.consume(message) { return }
         if type == "protocol.error", connectionFatalProtocolCodes.contains(message["code"] as? String ?? "") {
             recordConnectionEvent("protocol.error.fatal: " + String(describing: message))
             connectionFeedback(FeedbackText.protocolCondition(message["code"] as? String) ?? .version)
@@ -2923,7 +4177,7 @@ final class HostConnection: ObservableObject {
         if type == "protocol.error" {
             recordConnectionEvent("protocol.error: " + (message["code"] as? String ?? "") + " " + (message["message"] as? String ?? ""))
         }
-        transfers.consume(message)
+        transfers.consume(message, allowPreviewChunk: channel == "bulk")
         if FileTransfers.ownedReplyTypes.contains(type) { return }
         recordConnectionEvent("\(channel ?? "—") · \(type)")
         if let requestId = message["requestId"] as? String,
@@ -2985,33 +4239,73 @@ final class HostConnection: ObservableObject {
             guard lastOverflowRecovery.map({ now.timeIntervalSince($0) >= 3 }) ?? true else { return }
             lastOverflowRecovery = now
             if let selectedRuntime { syncSession(selectedRuntime, force: true) }
+        case "agent.enablement.snapshot", "agent.enablement.result":
+            if channel != nil { receiveAgentEnablement(message) }
+        case "agent.enablement.review":
+            if channel != nil { rejectAgentDial(message) }
+        case "agent.extensions.snapshot", "agent.extensions.result":
+            if channel != nil { receiveAgentExtensions(message) }
         case "device.ready":
             guard channel != nil, let values = message["runtimes"] as? [[String: Any]] else { return }
-            let features = deviceAgentFeatures(message)
-            // A Host that can show DeepSeek Desktop first sends the view released Apps parse (no `dshDesktop` key).
-            // Declare the feature and wait for the full view, so a selected Desktop session is never dropped.
-            if !features.isEmpty, message["dshDesktop"] == nil,
-               message["_orbisFilteredFallback"] == nil,
-               transport.send(["type": "device.features", "protocolVersion": orbisProtocolVersion, "features": features]) {
-                let id = UUID()
-                filteredReady = (id, message, channel)
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    guard let self, let pending = self.filteredReady, pending.id == id else { return }
-                    self.filteredReady = nil
-                    var fallback = pending.message; fallback["_orbisFilteredFallback"] = true
-                    await self.receive(fallback, channel: pending.channel)
+            // OpenClaw's echo is independent of Gateway readiness. The old Host
+            // continues to signal Desktop acceptance with the presence of its status key.
+            let features = Set(message["hostFeatures"] as? [String] ?? [])
+            if channel == "ctl", let host = selectedHost, message["deviceId"] as? String == host.relay.deviceId {
+                transfers.browserPreview.authenticated(host: host.hostId, supportsWeb: features.contains(ChatFilePreview.webFeature),
+                    supportsNative: features.contains(ChatFilePreview.nativeFeature))
+            }
+            let supportsRender = features.contains(messageRenderFeature)
+            let admittedOpenClaw = features.contains("agent.openclaw") && (message["deviceFeatures"] as? [String])?.contains("agent.openclaw") == true
+            let admittedCodex = readyAdmitsCodexHistory(message)
+            let admittedClose = readyAdmitsRuntimeClose(message)
+            let filtered = features.contains("device.features") && (message["dshDesktop"] == nil || features.contains("agent.openclaw") && !admittedOpenClaw ||
+               features.contains(Self.agentEnablementFeature) && !readyAdmitsAgentEnablement(message) ||
+               features.contains(agentDialReviewFeature) && !readyAdmitsAgentDialReview(message) ||
+               features.contains(agentExtensionsFeature) && !readyAdmitsAgentExtensions(message) ||
+               features.contains(agyFeature) && !readyAdmitsAgy(message) ||
+               features.contains("agent.kimiCode") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCode") ||
+               features.contains("agent.kimiCodeDesktop") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCodeDesktop") ||
+               features.contains(codexUnifiedHistoryFeature) && !admittedCodex || features.contains(runtimeCloseFeature) && !admittedClose ||
+               features.contains(runtimeViewCloseFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) ||
+               features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature))
+            if filtered, message["_orbisFilteredFallback"] == nil {
+                if filteredReady != nil { return }
+                let requested = deviceAgentFeatures(message)
+                if transport.send(["type": "device.features", "protocolVersion": orbisProtocolVersion, "features": requested]) {
+                    let id = UUID()
+                    filteredReady = (id, message, channel)
+                    Task { [weak self] in
+                        do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                        guard let self, let pending = self.filteredReady, pending.id == id else { return }
+                        var fallback = pending.message; fallback["_orbisFilteredFallback"] = true
+                        await self.receive(fallback, channel: pending.channel)
+                    }
+                    return
                 }
-                return
             }
             filteredReady = nil
+            let management = readyAdmitsAgentEnablement(message)
+            if management {
+                if !agentEnablementAvailable { agentEnablementAvailable = true }
+                agentDialScoped = readyAdmitsAgentDialReview(message)
+                if !agentDialSynchronized && agentDialNotice?.status != "readFailed" { refreshAgentEnablement() }
+            } else if agentEnablementAvailable || agentDialCached != nil { resetAgentEnablement(keepDialCache: false) }
+            if readyAdmitsAgentExtensions(message) {
+                if !agentExtensionsAvailable { agentExtensionsAvailable = true }
+                if agentExtensionsSnapshot == nil && agentExtensionsRequestId == nil { refreshAgentExtensions() }
+            } else if agentExtensionsAvailable || agentExtensionsSnapshot != nil { resetAgentExtensions() }
             let previousDisplayVersion = expectedMessageDisplayVersion
             // The Host advertises the rich projection on its ready message; older Hosts keep the
             // released display version, and the filtered (non-`dshDesktop`) view never carries it.
-            let supportsRender = ((message["hostFeatures"] as? [String]) ?? []).contains(messageRenderFeature)
             expectedMessageDisplayVersion = !supportsRender ? legacyDisplayProjectionVersion :
                 (message["dshDesktop"] == nil ? nil : messageDisplayProjectionVersion)
             let displayVersionChanged = previousDisplayVersion != expectedMessageDisplayVersion
+            let admittedAgy = readyAdmitsAgy(message)
+            let projectionChanged = agyNegotiated != admittedAgy || openClawNegotiated != admittedOpenClaw || unifiedCodexHistory != admittedCodex
+            openClawNegotiated = admittedOpenClaw
+            agyNegotiated = admittedAgy
+            unifiedCodexHistory = admittedCodex
+            if projectionChanged { openClawBackendAdvice = nil; hostState.invalidateBackendProjection() }
             let catalogWasConnected = hostState.connected
             historyWindowSupported = false
             historyInterest = HistoryWindowInterest()
@@ -3024,33 +4318,50 @@ final class HostConnection: ObservableObject {
                 recordConnectionEvent("catalog.decode_failed"); hostState.refresh(["catalog"]); return
             }
             hostState.setConnection(selectedHost, connected: true)
-            if catalogWasConnected { hostState.negotiateCatalogReadFormat() }
+            if catalogWasConnected {
+                hostState.negotiateCatalogReadFormat()
+                if projectionChanged { hostState.refresh(force: true) }
+            }
             agentState.setConnection(selectedHost, connected: true)
             notifications.setConnection(selectedHost, connected: true)
             guard hostState.beginEpoch(message["modelEpoch"] as? String), agentState.beginEpoch(message["modelEpoch"] as? String) else { return }
             let modelEpoch = message["modelEpoch"] as? String
+            runtimeCloseNegotiated = admittedClose
             let hostRestarted = modelEpoch != nil && authenticatedModelEpoch != nil && modelEpoch != authenticatedModelEpoch
             if let modelEpoch { authenticatedModelEpoch = modelEpoch }
+            importReady = (message["hostFeatures"] as? [String])?.contains("external-import.target-v1") == true
+            supportsHostResources = readyAdmitsHostResources(message)
             homeDirectoryReceived = true
+            // Older empty directories cannot retire an APNs alert that arrived
+            // during the handshake; the next ready/inventory can reconcile it.
+            notificationDirectoryConfirmedAt = filtered ? nil : notificationConnectionStartedAt
+            notificationOfflineRuntimes = []
             let selectedLeafChanged = next.first(where: { $0.runtimeId == selectedRuntimeId }).map { next in
                 runtimes.first(where: { $0.runtimeId == next.runtimeId })?.sessionLeafId != next.sessionLeafId
             } ?? false
-            if hostRestarted { setHistoryConnection(false); clearSyncs(); sourcePositions = [:]; appliedBaselines = [:] }
-            for runtime in next where runtimes.first(where: { $0.runtimeId == runtime.runtimeId })?.sessionId != runtime.sessionId {
-                invalidateConversation(runtime.runtimeId)
+            if hostRestarted {
+                openClawBackendAdvice = nil
+                setHistoryConnection(false); clearSyncs(); sourcePositions = [:]; appliedBaselines = [:]
+            }
+            for runtime in next {
+                let previous = runtimes.first { $0.runtimeId == runtime.runtimeId }
+                if previous?.sessionId != runtime.sessionId || previous?.codexCatalogId != runtime.codexCatalogId {
+                    invalidateConversation(runtime.runtimeId)
+                }
             }
             runtimes = next.map(reprojectRuntime)
             // 新连接的首个 device.ready 是因果晚于旧连接上所有操作的完整在线列表（L2、L5）。
             ledgerOpenConnection()
-            ledgerAuthority(OperationKinds.runtimesDomain, read: nil, complete: true)
-            flushReadySends()
+            reconcileRuntimeLaunches(complete: true)
             conversations = conversations.filter { id, _ in next.contains { $0.runtimeId == id } }
             runtimeEventSequences = [:]
             if selectedRuntime == nil { selectedRuntimeId = restoredRuntimeId() ?? runtimes.first?.runtimeId }
             if let selectedRuntime { saveLastSession(selectedRuntime) }
             setHistoryConnection(true)
             connection = .secured
+            for condition in FeedbackCondition.allCases { feedback.resolve(condition) }
             if sessionLaunchErrorAwaitsConnection { sessionLaunchError = nil }
+            if browse?.error == L10n.tr("未连接到电脑，连接恢复后可重试。") { browse = nil }
             hostState.setConnection(selectedHost, connected: true)
             agentState.setConnection(selectedHost, connected: true)
             notifications.setConnection(selectedHost, connected: true)
@@ -3059,7 +4370,10 @@ final class HostConnection: ObservableObject {
             launchableAgents = message["launchableAgents"] as? [String]
             sessionConfigurationSupported = message["sessionConfiguration"] as? Int == 1
             kimiCodeSupported = hasNegotiatedKimiCode(message)
+            kimiCodeDesktopSupported = hasNegotiatedKimiCodeDesktop(message)
+            defaultSessionSpawnMode = features.contains("session.spawn.auto") ? "auto" : "tui"
             recoverConfiguredLaunch()
+            flushReadySends()
             codexDesktop = (message["codexDesktop"] as? [String: Any]).flatMap(jsonDecode).flatMap { $0.valid ? $0 : nil }
             notifications.ready(epoch: message["notificationEpoch"] as? String, runtimes: runtimes)
             let noticeEpoch = notifications.hostEpoch
@@ -3073,24 +4387,26 @@ final class HostConnection: ObservableObject {
             refreshSessions()
         case "runtime.online":
             if let object = message["runtime"] as? [String: Any], let incoming: RuntimeSummary = jsonDecode(object) {
+                notificationOfflineRuntimes.remove(incoming.runtimeId)
                 let runtime = reprojectRuntime(incoming)
                 if let index = runtimes.firstIndex(where: { $0.runtimeId == runtime.runtimeId }) {
                     if runtimes[index].sessionId != runtime.sessionId { invalidateConversation(runtime.runtimeId) }
                     runtimes[index] = runtime
                 } else { runtimes.append(runtime) }
-                ledgerAuthority(OperationKinds.runtimesDomain, read: nil, complete: false)
-                if pendingActivation == runtime.sessionId {
+                let landed = reconcileRuntimeLaunches(complete: false)
+                if !landed && launching == nil && pendingActivation == runtime.sessionId && pendingActivation != nil {
                     if let session = runtime.sessionId, let text = pendingBranchDrafts.removeValue(forKey: offlineSessionKey(host: selectedHost, sessionId: session)) { saveDraft(text, for: runtime) }
-                    clearActivation()
-                    if launching != nil { launchLanded(runtime) } else { selectedRuntimeId = runtime.runtimeId; activationRevision += 1 }
-                } else if selectedRuntimeId == nil { selectedRuntimeId = runtime.runtimeId }
+                    clearActivation(); selectedRuntimeId = runtime.runtimeId; activationRevision += 1
+                } else if !landed && selectedRuntimeId == nil { selectedRuntimeId = runtime.runtimeId }
                 publishMessages()
                 agentState.subscribe(runtime: runtime); notifications.online(runtime)
                 if runtime.runtimeId == selectedRuntimeId { syncSession(runtime) }
             }
         case "runtime.offline":
             if let id = message["runtimeId"] as? String {
-                pendingSends.runtimeLost(sessionId: runtimes.first { $0.runtimeId == id }?.sessionId)
+                // Adapter loss is not proof that an outstanding request ended.
+                if runtimeIndex[id] != nil { notificationOfflineRuntimes.insert(id) }
+                pendingSends.runtimeLost(runtimeId: id, sessionId: runtimes.first { $0.runtimeId == id }?.sessionId)
                 runtimes.removeAll { $0.runtimeId == id }
                 ledgerAuthority(OperationKinds.runtimesDomain, read: nil, complete: false)
                 notifications.offline(runtimeId: id)
@@ -3133,63 +4449,94 @@ final class HostConnection: ObservableObject {
             workingBranches[id]?.commit = message["commit"] as? String
             workingBranches[id]?.loaded = true
         case "session.browse.result":
-            guard message["requestId"] as? String == browse?.requestId else { return }
+            guard var current = browse, current.loading, message["requestId"] as? String == current.requestId,
+                  let path = message["path"] as? String, let rows = message["entries"] as? [[String: Any]] else { return }
+            let entries: [BrowseEntry] = rows.compactMap(jsonDecode)
+            guard entries.count == rows.count else { return }
             browseTimeout?.cancel()
-            browse?.path = message["path"] as? String
-            browse?.parent = message["parent"] as? String
-            browse?.entries = (message["entries"] as? [[String: Any]] ?? []).compactMap(jsonDecode)
-            browse?.loading = false
+            // FILE-BROWSER-02: only the connection that accepts this download listing can save it.
+            if current.forDownload && current.rememberPath, let hostId = selectedHostId { downloadBrowserPaths.remember(path, hostId: hostId) }
+            current.path = path
+            current.parent = message["parent"] as? String
+            current.entries = entries
+            current.loading = false
+            browse = current
         case "session.configuration.result":
-            guard message["requestId"] as? String == sessionConfigurationRequest,
+            guard let request = sessionConfigurationRequest, message["requestId"] as? String == request,
                   let snapshot: SessionConfigurationSnapshot = jsonDecode(message) else { return }
+            if let cwd = openClawConfigurationCwd, snapshot.agentKind != "openclaw" || snapshot.cwd != cwd { return }
+            configurationTimeout?.cancel(); openClawConfigurationCwd = nil
             sessionConfiguration = snapshot; proposedSessionConfiguration = nil; sessionConfigurationRequest = nil; sessionConfigurationError = nil
         case "session.launch.result":
-            guard let id = message["launchId"] as? String, id == configuredLaunchId, launching?.requestId == id,
-                  readLaunchJournal()?["agentKind"] as? String != kimiCodeKind || kimiCodeSupported else { return }
-            if message["phase"] as? String == "ready" {
-                var activated = message; activated["type"] = "session.activated"; activated["requestId"] = id
-                guard var saved = readLaunchJournal() else { return }
-                saved["sessionId"] = message["sessionId"]
+            let journal = launchJournal
+            guard let id = message["launchId"] as? String, journal.acceptsResult(for: id), let record = journal.snapshot(id),
+                  supportsKimiCode(kind: record["agentKind"] as? String, id: record["sessionId"] as? String, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return }
+            if launch(id) == nil { restoreConfiguredLaunch(record, id: id, show: false) }
+            switch message["phase"] as? String {
+            case "ready":
+                guard let sessionId = message["sessionId"] as? String, !sessionId.isEmpty,
+                      record["sessionId"] == nil || record["sessionId"] as? String == sessionId else { return }
+                var saved = record; saved["sessionId"] = sessionId
                 let generation = connectionGeneration
                 guard let persisted = writeLaunchJournal(saved), await persisted.value,
-                      !Task.isCancelled, generation == connectionGeneration, configuredLaunchId == id else { return }
-                // Reuse the existing exact-ID handoff only after the recovery identity is durable.
-                await receive(activated, channel: channel)
-
-            } else if message["phase"] as? String == "absent", let saved = readLaunchJournal() {
-                let payload = saved.filter { !["firstMessage", "firstMessageId", "firstCommandId", "sessionId", "following"].contains($0.key) }
+                      !Task.isCancelled, generation == connectionGeneration, journal.acceptsResult(for: id),
+                      var acknowledged = launch(id) else { return }
+                acknowledged.sessionId = sessionId
+                acknowledged.unconfirmed = false; acknowledged.failure = nil
+                updateLaunch(acknowledged)
+                bindLaunchSession(acknowledged, sessionId: sessionId)
+                handleLedger(ledger.written(id, now: Date()))
+                handleLedger(ledger.receipt(id, connection: ledger.connection, .succeeded, now: Date()))
+                reconcileRuntimeLaunches(complete: false)
+                publishMessages()
+                if let runtime = selectedRuntime, runtime.sessionId == sessionId, runtime.runtimeId != acknowledged.placeholder { syncSession(runtime) }
+            case "absent":
+                guard record["sessionId"] == nil else { markConfiguredLaunchUnconfirmed(id); return }
+                let wireKeys: Set<String> = ["type", "protocolVersion", "requestId", "launchId", "agentKind", "cwd", "binding", "revision", "values", "spawnMode", "codexLaunchMode"]
                 let generation = connectionGeneration
-                guard let persisted = writeLaunchJournal(saved), await persisted.value,
-                      !Task.isCancelled, generation == connectionGeneration, configuredLaunchId == id else { return }
-                if saved["agentKind"] as? String != kimiCodeKind || kimiCodeSupported { _ = transport.send(payload) }
-            } else if message["phase"] as? String == "failed" {
+                guard let persisted = writeLaunchJournal(record), await persisted.value,
+                      !Task.isCancelled, generation == connectionGeneration, journal.acceptsResult(for: id),
+                      journal.snapshot(id)?["sessionId"] == nil else { return }
+                if supportsKimiCode(kind: record["agentKind"] as? String, id: record["sessionId"] as? String, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) { _ = transport.send(record.filter { wireKeys.contains($0.key) }) }
+            case "failed":
                 let error = message["error"] as? String ?? L10n.tr("配置未确认")
-                if var saved = readLaunchJournal() { saved["rejected"] = true; saved["error"] = error; _ = writeLaunchJournal(saved) }
+                guard let write = journal.reject(id, error: error) else { return }
+                let persisted = await write.value
+                guard launchJournal === journal, journal.snapshot(id) != nil else { return }
+                guard persisted else { markConfiguredLaunchUnconfirmed(id, reason: L10n.tr("无法保存启动恢复记录，请重试")); return }
+                if var rejected = launch(id) {
+                    rejected.rejected = true; rejected.unconfirmed = false; rejected.failure = error
+                    updateLaunch(rejected)
+                }
+                handleLedger(ledger.written(id, now: Date()))
                 handleLedger(ledger.receipt(id, connection: ledger.connection, .failed(AppLedger.Rejection("configuration_rejected", error)), now: Date()))
-                if (readLaunchJournal()?["firstMessage"] as? String ?? "").isEmpty { clearLaunchJournal() }
-            } else if message["phase"] as? String == "unknown" {
-                launching?.unconfirmed = true; launching?.failure = message["error"] as? String
+                if activationRequestId == id { clearActivation() }
+            case "unknown": markConfiguredLaunchUnconfirmed(id, reason: message["error"] as? String)
+            default: break
             }
         case "session.activated":
-            if let requestId = message["requestId"] as? String, requestId == activationRequestId || requestId == launching?.requestId,
-               let sessionId = message["sessionId"] as? String {
-                pendingActivation = sessionId; activatingSessionId = sessionId
-                // 同一 requestId 的 session.activated：Host 已给出 Session，等它的 Runtime 上线（ADR-0049 §7.5）。
-                if let launch = launching, launch.requestId == requestId {
-                    launching?.sessionId = sessionId
-                    launchSessions[launch.placeholder] = sessionId
-                    pendingSends.rebind(sessionId: launch.placeholder, to: sessionId)
-                }
-                handleLedger(ledger.receipt(requestId, connection: ledger.connection, .succeeded, now: Date()))
-                if let runtime = runtimes.first(where: { $0.sessionId == sessionId }) {
-                    clearActivation()
-                    // Runtime 先于回复上线（真实 Host 的顺序）：先让账本按 `launching` 的 Session 判定启动落地，
-                    // 放行等它的消息，再切到真实会话；顺序反过来时 `launching` 已清空，启动永远不落地。
-                    ledgerAuthority(OperationKinds.runtimesDomain, read: nil, complete: false)
-                    if launching != nil { launchLanded(runtime) } else { selectRuntime(runtime.runtimeId); activationRevision += 1 }
+            if let id = message["requestId"] as? String, let sessionId = message["sessionId"] as? String {
+                if var acknowledged = launch(id) {
+                    guard !acknowledged.configured else { return }
+                    if let expected = acknowledged.resumed, expected.hasPrefix("codex-history:"), message["codexCatalogId"] as? String != expected { return }
+                    if launching?.requestId == id { pendingActivation = sessionId; activatingSessionId = sessionId }
+                    acknowledged.sessionId = sessionId
+                    updateLaunch(acknowledged)
+                    bindLaunchSession(acknowledged, sessionId: sessionId)
+                    handleLedger(ledger.receipt(id, connection: ledger.connection, .succeeded, now: Date()))
+                    reconcileRuntimeLaunches(complete: false)
+                    publishMessages()
+                    if let runtime = selectedRuntime, runtime.sessionId == sessionId, runtime.runtimeId != acknowledged.placeholder { syncSession(runtime) }
+                } else if id == activationRequestId, launchJournal.snapshot(id) == nil {
+                    pendingActivation = sessionId; activatingSessionId = sessionId
+                    if let runtime = runtimes.first(where: {
+                        runtimeMatchesLaunch($0, sessionId: sessionId, codexCatalogId: message["codexCatalogId"] as? String,
+                                             launchMode: nil, agentKind: message["agentKind"] as? String)
+                    }) {
+                        clearActivation(); selectRuntime(runtime.runtimeId); activationRevision += 1
+                    }
                 }
             }
-            refreshSessions()
         case "session.archive.changed":
             // 同一 requestId 的变更通知即这次归档的成功回执（ADR-0049 §7.5）。
             if let requestId = message["requestId"] as? String, ledger.operation(requestId) != nil {
@@ -3197,6 +4544,14 @@ final class HostConnection: ObservableObject {
             }
             refreshSessions()
         case "protocol.error":
+            if let id = message["requestId"] as? String, id.hasPrefix("agent-enablement:") {
+                if channel != nil { rejectAgentDial(message) }
+                return
+            }
+            if let id = message["requestId"] as? String, id.hasPrefix("agent-extensions:") {
+                if channel != nil { rejectAgentExtensions(message) }
+                return
+            }
             if let result = menuOptions.consume(message) {
                 menuOptionsTimeout?.cancel()
                 menuErrors[result.runtimeId + "\u{0}" + result.name] = L10n.tr("命令选项读取失败，请重新打开菜单")
@@ -3210,11 +4565,29 @@ final class HostConnection: ObservableObject {
                handledSyncRejections.contains(commandId) { return }
             if rejectCorrelatedProtocolOperation(message) { return }
             recordConnectionEvent("protocol.error.unowned: " + String(describing: message))
+        case "host.resources.snapshot":
+            guard channel != nil else { return }
+            resourcesLoading = false
+            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostResourceSnapshot(snapDict) {
+                resourceSnapshot = parsed
+                resourceError = nil
+            }
+        case "host.resources.result":
+            guard channel != nil else { return }
+            if message["requestId"] as? String == resourceActionRequestId { resourceActionRequestId = nil }
+            resourceActionBusy = false
+            resourcesLoading = false
+            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostResourceSnapshot(snapDict) {
+                resourceSnapshot = parsed
+            }
+            let ok = message["ok"] as? Bool ?? true
+            resourceError = ok ? nil : ((message["error"] as? String) ?? L10n.tr("操作未完成，请稍后重试"))
         default:
             // A known reader may decline a late, disconnected or out-of-scope
             // reply. Its missing owner does not make the wire type unknown.
             if ["session.catalog.capabilities", "session.history.capabilities", "session.history.interest.result", "session.catalog.page", "agent.menu.options.page",
-                "agent.state.snapshot", "agent.state.range.page", "provider.subscription.result", "provider.result", "provider.changed", "diagnostics.page"].contains(type) {
+                "agent.state.snapshot", "agent.state.range.page", "provider.subscription.result", "provider.result", "provider.changed", "diagnostics.page",
+                "host.resources.snapshot", "host.resources.result"].contains(type) {
                 recordConnectionEvent("reply.unowned: " + type)
             } else {
                 recordConnectionEvent("unknown_message: " + type); connectionFeedback(.version)
@@ -3290,20 +4663,21 @@ final class HostConnection: ObservableObject {
         if type == "command.result", let commandId = event["commandId"] as? String, event["status"] as? String != "pending" {
             if runtimeActions[commandId]?.runtimeId == runtimeId { finishAction(commandId, succeeded: event["ok"] as? Bool == true, message: event["error"] as? String, result: event["result"] as? [String: Any]) }
         }
-        if type == "interaction.requested", let raw = event["request"] as? [String: Any], let request: InteractionRequest = jsonDecode(raw), request.runtimeId == runtimeId {
+        if type == "interaction.requested", let raw = event["request"] as? [String: Any], let request = decodeInteraction(raw), request.runtimeId == runtimeId {
             var current = interactions[runtimeId] ?? []
             current.removeAll { $0.requestId == request.requestId }; current.append(request)
-            interactions[runtimeId] = current
+            replaceInteractions(runtimeId, with: current)
             ledgerAuthority(OperationKinds.interactionsDomain(runtimeId), read: nil, complete: false); return
         }
         if type == "interaction.snapshot" {
-            let requests: [InteractionRequest] = (event["requests"] as? [[String: Any]] ?? []).compactMap(jsonDecode)
-            interactions[runtimeId] = requests.filter { $0.runtimeId == runtimeId }
+            let requests = (event["requests"] as? [[String: Any]] ?? []).compactMap(decodeInteraction)
+            replaceInteractions(runtimeId, with: requests.filter { $0.runtimeId == runtimeId })
             ledgerAuthority(OperationKinds.interactionsDomain(runtimeId), read: nil, complete: true)
             return
         }
         if type == "interaction.resolved" || type == "interaction.cancelled", let requestId = event["requestId"] as? String {
             interactions[runtimeId]?.removeAll { $0.requestId == requestId }
+            setInteractionResponseError(nil, runtimeId: runtimeId, requestId: requestId)
             ledgerAuthority(OperationKinds.interactionsDomain(runtimeId), read: nil, complete: false)
             return
         }
@@ -3329,11 +4703,15 @@ final class HostConnection: ObservableObject {
             let next = reprojectRuntime(mergeRuntime(previous, metadata: fields))
             runtimes[index] = next
             if fields["model"] != nil || fields["thinkingLevel"] != nil { ledgerAuthority(OperationKinds.modelDomain(runtimeId), read: nil, complete: true) }
-            if previous.sessionId != next.sessionId {
+            if previous.sessionId != next.sessionId || previous.codexCatalogId != next.codexCatalogId {
                 invalidateConversation(runtimeId)
+                let previousSelection = selectedRuntimeId
+                let landed = reconcileRuntimeLaunches(complete: false)
                 notifications.online(next)
                 agentState.subscribe(runtime: next)
-                if runtimeId == selectedRuntimeId { syncSession(next) }
+                if runtimeId == selectedRuntimeId || (landed && selectedRuntimeId != previousSelection) {
+                    if let runtime = selectedRuntime { syncSession(runtime) }
+                }
                 publishMessages()
             } else if previous.sessionLeafId != next.sessionLeafId, runtimeId == selectedRuntimeId {
                 syncSession(next, force: true)
@@ -3480,7 +4858,7 @@ final class HostConnection: ObservableObject {
                 rejectSnapshot(syncId, runtimeId: runtimeId, message: L10n.tr("会话已应用状态发生变化，请重试。"))
                 return
             }
-            if let host = selectedHost, let page = try? await historyWorker.page(host: host, sessionId: pending.sessionId, limit: 30), generation == historyGeneration {
+            if let host = selectedHost, let page = try? await historyWorker.page(host: host, sessionId: pending.sessionId, cacheId: runtime.codexCatalogId, limit: 30), generation == historyGeneration {
                 finishSync(syncId, readPhase: nil)
                 completeRemoteRead(syncId, runtime: runtime, page: page, sourceConfirmed: true)
                 acknowledge(runtimeId: runtimeId, syncId: syncId, result: "applied")
@@ -3551,7 +4929,8 @@ final class HostConnection: ObservableObject {
                 parent = row["entryId"] as? String
             }
             guard let host = selectedHost, let boundary = pending.boundary,
-                  let persistedBoundary = try? await historyWorker.entry(host: host, sessionId: pending.sessionId, entryId: boundary),
+                  let persistedBoundary = try? await historyWorker.entry(host: host, sessionId: pending.sessionId,
+                    cacheId: runtime.codexCatalogId, entryId: boundary),
                   generation == historyGeneration, recoverRead(syncId, runtime: runtime) else {
                 rejectSnapshot(syncId, runtimeId: runtimeId, message: L10n.tr("历史请求边界已经失效，请重试。")); return
             }
@@ -3565,7 +4944,7 @@ final class HostConnection: ObservableObject {
                 return
             }
             guard generation == historyGeneration, let host = selectedHost,
-                  let page = try? await historyWorker.page(host: host, sessionId: pending.sessionId,
+                  let page = try? await historyWorker.page(host: host, sessionId: pending.sessionId, cacheId: runtime.codexCatalogId,
                     leafId: pending.leaf, beforeEntryId: pending.boundary, limit: max(1, entries.count)),
                   generation == historyGeneration else { return }
             guard page.displayComplete, [.complete, .olderAvailable].contains(page.status) else {
@@ -3595,7 +4974,7 @@ final class HostConnection: ObservableObject {
                 rejectSnapshot(syncId, runtimeId: runtimeId, message: L10n.tr("补齐历史无法保存，请重试。")); return
             }
             guard generation == historyGeneration, let host = selectedHost,
-                  let page = try? await historyWorker.page(host: host, sessionId: pending.sessionId, leafId: target, limit: 1),
+                  let page = try? await historyWorker.page(host: host, sessionId: pending.sessionId, cacheId: runtime.codexCatalogId, leafId: target, limit: 1),
                   generation == historyGeneration else { return }
             finishSync(syncId, readPhase: nil)
             acknowledge(runtimeId: runtimeId, syncId: syncId, result: "applied")
@@ -3682,20 +5061,25 @@ final class HostConnection: ObservableObject {
         let lease = historyWriteLeases[runtime.runtimeId] ?? SessionHistoryWriteLease()
         historyWriteLeases[runtime.runtimeId] = lease
         do {
-            let committed = try await historyWorker.ingest(host: host, sessionId: sessionId, event: data, wrapped: rawEnvelope != nil,
+            let committed = try await historyWorker.ingest(host: host, sessionId: sessionId, cacheId: runtime.codexCatalogId, event: data, wrapped: rawEnvelope != nil,
                 activate: activate, generation: generation, lease: lease, expectedEpoch: activate ? nil : sourcePositions[runtime.runtimeId]?.epoch, limit: 256)
             let incomingIds = ((event["display"] as? [String: Any])?["entries"] as? [[String: Any]] ?? []).compactMap { $0["entryId"] as? String }
             let displayedIds = Array(displayMessageIds[runtime.runtimeId]?.keys ?? Dictionary<String, String>().keys)
-            let excluded = try await historyWorker.excludedDisplayEntries(host: host, sessionId: sessionId, entryIds: displayedIds + incomingIds)
+            let excluded = try await historyWorker.excludedDisplayEntries(host: host, sessionId: runtime.codexCatalogId ?? sessionId, entryIds: displayedIds + incomingIds)
             guard generation == historyGeneration, branchGeneration == branchGenerations[runtime.runtimeId] ?? 0,
-                  historyConnected, runtimes.contains(where: { $0.runtimeId == runtime.runtimeId && $0.sessionId == sessionId }) else { return nil }
-            excludedDisplayEntries[sessionId] = excluded
+                  historyConnected, runtimes.contains(where: { $0.runtimeId == runtime.runtimeId && $0.sessionId == sessionId && $0.codexCatalogId == runtime.codexCatalogId }) else { return nil }
+            let storageId = runtime.directorySessionId ?? sessionId
+            excludedDisplayEntries[storageId] = excluded
             let hiddenMessages = Set(excluded.compactMap { displayMessageIds[runtime.runtimeId]?[$0] })
             conversations[runtime.runtimeId]?.removeAll { hiddenMessages.contains($0.messageId) }
-            graphs[sessionId] = committed.graph
-            cachedSessionIds.insert(sessionId)
-            if committed.epochChanged { timingsBySession[sessionId] = [:] }
-            for timing in committed.turnTimings { timingsBySession[sessionId, default: [:]][timing.turnId] = timing }
+            graphs[storageId] = committed.graph
+            cachedSessionIds.insert(storageId)
+            if committed.epochChanged { timingsBySession[storageId] = [:] }
+            for timing in committed.turnTimings { timingsBySession[storageId, default: [:]][timing.turnId] = timing }
+            rememberReplyNotificationCompletions(committed.turnTimings.compactMap { timing in
+                guard timing.durationMs != nil else { return nil }
+                return ReplyNotificationCleanup.Turn(runtime: runtime.runtimeId, session: sessionId, id: timing.turnId, startedAt: timing.startedAt)
+            })
             return committed
         } catch { return nil }
     }
@@ -3720,8 +5104,9 @@ final class HostConnection: ObservableObject {
               checkpoint["inventoryComplete"] as? Bool == true, let head = checkpoint["head"] as? [String: Any],
               (event["live"] as? [String: Any])?["complete"] as? Bool == true,
               head["leafId"] as? String == (event["cursor"] as? [String: Any])?["leafId"] as? String,
-              let sessionId = runtimes.first(where: { $0.runtimeId == runtimeId })?.sessionId,
-              (head["leafId"] as? String).map({ graphs[sessionId]?.entries[$0] != nil }) ?? true else { return nil }
+              let runtime = runtimes.first(where: { $0.runtimeId == runtimeId }),
+              let sessionId = runtime.sessionId,
+              (head["leafId"] as? String).map({ graphs[runtime.directorySessionId ?? sessionId]?.entries[$0] != nil }) ?? true else { return nil }
         return SessionAppliedBaseline(epoch: epoch, seq: seq, leaf: head["leafId"] as? String)
     }
 
@@ -3770,13 +5155,14 @@ final class HostConnection: ObservableObject {
     private func applyProjection(_ event: [String: Any], runtimeId: String) async -> Bool {
         let generation = historyGeneration, contentWorker = sharedSessionContent
         let branch = branchGenerations[runtimeId] ?? 0
-        guard let session = runtimes.first(where: { $0.runtimeId == runtimeId })?.sessionId else { return false }
+        guard let runtime = runtimes.first(where: { $0.runtimeId == runtimeId }), let session = runtime.sessionId else { return false }
+        let storageId = runtime.directorySessionId ?? session
         // Local history hydration can finish while a source projection is being prepared. Rebase
         // on that newer immutable input; never publish an array captured before the cache page.
         while !Task.isCancelled {
             let revision = projectionInputRevision
-            let input = SessionChatProjectionInput(event: event, graph: graphs[session],
-                excludedEntries: excludedDisplayEntries[session] ?? [], messages: conversations[runtimeId] ?? [],
+            let input = SessionChatProjectionInput(event: event, graph: graphs[storageId],
+                excludedEntries: excludedDisplayEntries[storageId] ?? [], messages: conversations[runtimeId] ?? [],
                 displayIds: displayMessageIds[runtimeId] ?? [:], aliases: messageAliases[runtimeId] ?? [:],
                 liveIds: liveMessageIds[runtimeId] ?? [], unfinishedIds: unfinishedLiveMessageIds[runtimeId] ?? [],
                 orders: liveOrders[runtimeId] ?? [:])
@@ -3801,11 +5187,19 @@ final class HostConnection: ObservableObject {
             await contentWorker.remember(event, runtime: runtimeId)
             guard !Task.isCancelled, generation == historyGeneration,
                   branch == branchGenerations[runtimeId] ?? 0 else { return false }
+            let turn = ((event["live"] as? [String: Any])?["turn"] as? [String: Any])
+            if let turnId = turn?["turnId"] as? String, !turnId.isEmpty, turnId.utf16.count <= 256,
+               let startedAt = integer(turn?["startedAt"]), turn?["outcome"] as? String == "completed",
+               (event["source"] as? [String: Any])?["ready"] as? Bool == true,
+               (event["live"] as? [String: Any])?["complete"] as? Bool == true {
+                rememberReplyNotificationCompletions([.init(runtime: runtimeId, session: session, id: turnId, startedAt: startedAt)])
+            }
             if replyCompletions.consume(event, sessionId: session) {
+                notificationCleanupChanged.send()
                 #if canImport(UIKit) && canImport(UserNotifications)
                 if preferences != nil, !(historyWindowVisible && selectedRuntimeId == runtimeId),
                    let hostId = selectedHostId, let pairing = pairings.first(where: { $0.hostId == hostId }),
-                   let turnId = ((event["live"] as? [String: Any])?["turn"] as? [String: Any])?["turnId"] as? String,
+                   let turnId = turn?["turnId"] as? String,
                    let epoch = (event["source"] as? [String: Any])?["epoch"] as? String,
                    let runtime = runtimes.first(where: { $0.runtimeId == runtimeId }) {
                     ReplyCompletionNotifications.shared.post(hostId: hostId, pairingKey: PushNotificationIdentity.pairingKey(pairing),
@@ -3879,14 +5273,14 @@ final class HostConnection: ObservableObject {
     private func publishMessages() {
         reconcilePendingSends()
         guard let runtimeId = selectedRuntimeId else { messages = []; streamingMessageIds = []; updateSyncing(); return }
-        let visibleTimings = selectedRuntime?.sessionId.flatMap { timingsBySession[$0] } ?? [:]
+        let visibleTimings = selectedRuntime?.directorySessionId.flatMap { timingsBySession[$0] } ?? [:]
         if visibleTimings != turnTimings { turnTimings = visibleTimings }
         // 清单尚未追上本次投影时沿用上一次已确认的工具，避免卡片闪烁或用旧清单造出重复卡片。
         if let reference = liveToolReferences[runtimeId], toolInventories.covers(reference, runtime: runtimeId) {
             liveTools[runtimeId] = toolInventories.visible[runtimeId] ?? []
         }
         let identity = currentTranscriptIdentity
-        let pending = pendingSends.chatRows(sessionId: selectedRuntime?.sessionId)
+        let pending = pendingSends.chatRows(sessionId: selectedRuntime?.sessionId, runtimeId: selectedRuntime?.runtimeId)
         committingTranscript = true
         if renderedTranscriptIdentity != identity {
             let cached = cachedPublications[identity]
@@ -3942,6 +5336,7 @@ final class HostConnection: ObservableObject {
     }
 
     private func invalidateConversation(_ runtimeId: String) {
+        if selectedRuntimeId == runtimeId { transfers.browserPreview.close() }
         configFailures.removeValue(forKey: runtimeId)
         for setting in OperationKinds.configSettings { configSelections.removeValue(forKey: OperationKinds.configTarget(runtimeId: runtimeId, setting: setting)) }
         if runtimeId == selectedRuntimeId { turnFileChanges.clear() }
@@ -3960,7 +5355,8 @@ final class HostConnection: ObservableObject {
             if let read = syncReads.removeValue(forKey: id) { sessionReads.finish(read, phase: .superseded) }
             acknowledge(runtimeId: runtimeId, syncId: id, result: "rejected")
         }
-        interactions[runtimeId] = nil; commands[runtimeId] = nil; workingBranches[runtimeId] = nil
+        interactions[runtimeId] = nil; interactionErrors[runtimeId] = nil; interactionOutcomes[runtimeId] = nil
+        commands[runtimeId] = nil; workingBranches[runtimeId] = nil
         if entryPreview?.runtimeId == runtimeId { dismissPreview() }
         let actions = runtimeActions.filter { $0.value.runtimeId == runtimeId }.map(\.key)
         for id in actions { runtimeActions[id] = nil; composerActionDrafts[id] = nil; pendingActionIds.remove(id); actionTimeouts.removeValue(forKey: id)?.cancel() }
@@ -4054,6 +5450,17 @@ final class HostConnection: ObservableObject {
     }
 
     private func integer(_ value: Any?) -> Int64? { sessionInteger(value) }
+
+    private func decodeInteraction(_ value: [String: Any]) -> InteractionRequest? {
+        guard let kind = value["kind"] as? String, !kind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              kind.utf8.count <= 128 else { return nil }
+        let supported = InteractionRequest.supportsKind(kind)
+        let fields = supported ? value : value.filter { InteractionRequest.readOnlyFields.contains($0.key) }
+        guard let request: InteractionRequest = jsonDecode(fields), request.hasDisplayIdentity,
+              !supported || request.validForModel else { return nil }
+        return request
+    }
+
     private func jsonDecode<T: Decodable>(_ value: [String: Any]) -> T? {
         guard let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
         return try? JSONDecoder().decode(T.self, from: data)
@@ -4062,7 +5469,9 @@ final class HostConnection: ObservableObject {
     /// Directory announcements are transport metadata, not a replacement for committed model
     /// domains. A duplicate ready/online/metadata must not erase facts while the existing
     /// subscription is still active. Session replacement and Host epochs clear these baselines.
-    private func reprojectRuntime(_ runtime: RuntimeSummary) -> RuntimeSummary {
+    private func reprojectRuntime(_ incoming: RuntimeSummary) -> RuntimeSummary {
+        var runtime = incoming
+        if runtime.agentKind == nil, runtime.runtimeId.hasPrefix("openclaw:") { runtime.agentKind = "openclaw" }
         guard let snapshot = agentState.snapshots[runtime.runtimeId], snapshot.sessionId == runtime.sessionId,
               let projection = AgentProjection.make(runtime: runtime, hostId: selectedHostId, domains: snapshot.domains,
                 commands: commands[runtime.runtimeId] ?? [], interactions: interactions[runtime.runtimeId] ?? [],
@@ -4074,5 +5483,33 @@ final class HostConnection: ObservableObject {
         guard let data = try? JSONEncoder().encode(current), var merged = try? E2ECrypto.jsonObject(data) else { return current }
         for (key, value) in metadata { merged[key] = value }
         return jsonDecode(merged) ?? current
+    }
+
+    func refreshHostResources() {
+        guard connection == .secured, supportsHostResources else { return }
+        resourcesLoading = true
+        let requestId = "host-resources:" + UUID().uuidString
+        let payload = buildHostResourcesReadMessage(protocolVersion: orbisProtocolVersion, requestId: requestId)
+        if !transport.send(payload) {
+            resourcesLoading = false
+        }
+    }
+
+    func performHostResourceAction(_ action: [String: Any]) {
+        guard connection == .secured, supportsHostResources else { return }
+        resourceActionBusy = true
+        resourceError = nil
+        let requestId = "host-resources-action:" + UUID().uuidString
+        resourceActionRequestId = requestId
+        let payload = buildHostResourcesActionMessage(protocolVersion: orbisProtocolVersion, requestId: requestId, action: action)
+        if !transport.send(payload) {
+            resourceActionRequestId = nil
+            resourceActionBusy = false
+            resourceError = L10n.tr("操作未完成，请稍后重试")
+        }
+    }
+
+    func clearResourceError() {
+        resourceError = nil
     }
 }

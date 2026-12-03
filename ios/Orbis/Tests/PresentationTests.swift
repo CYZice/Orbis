@@ -51,21 +51,9 @@ struct PresentationTests {
         withExtendedLifetime(observer) {}
     }
 
-    // S29 / SC49: the saved automatic policy stays separate from the active adapter.
-    @Test func automaticRelaySelectionDoesNotMisreportTheActiveProtocol() {
-        #expect(relayTransportModeDescription(.auto) == "自动模式使用 WS")
-        #expect(connectionProtocolText(.ws, path: "relay", connected: true) == "WS")
-        #expect(connectionProtocolText(.quic, path: "relay", connected: true) == "QUIC")
-    }
-
-    // S28 / SC48: hide stale/disconnected values and report LAN's own WS instead of a standby QUIC Relay.
-    @Test func connectionProtocolFollowsTheActivePathAndActualAdapter() {
-        #expect(connectionProtocolText(.ws, path: "relay", connected: true) == "WS")
-        #expect(connectionProtocolText(.quic, path: "relay", connected: true) == "QUIC")
-        #expect(connectionProtocolText(.quic, path: "lan", connected: true) == "WS")
-        #expect(connectionProtocolText(nil, path: "lan", connected: true) == "WS")
-        #expect(connectionProtocolText(.quic, path: "relay", connected: false) == "暂不可用")
-        #expect(connectionProtocolText(nil, path: "relay", connected: true) == "暂不可用")
+    @Test func connectionProtocolReportsWebSocketWhenConnected() {
+        #expect(connectionProtocolText(connected: true) == "WS")
+        #expect(connectionProtocolText(connected: false) == "暂不可用")
     }
 
     @Test func connectionLatencyRequiresAConnectedValidSampleAndRoundsMilliseconds() {
@@ -89,16 +77,87 @@ struct PresentationTests {
         #expect(matchesSessionProvider(unknown, filter: "unknown", current: "native-a"))
         #expect(matchesSessionProvider(unknown, filter: "all", current: nil))
     }
-    private func session(_ id: String, cwd: String = "/project", kind: String = "codex", name: String? = nil, archived: Bool = false) -> SessionSummary {
-        SessionSummary(sessionId: id, name: name, cwd: cwd, firstMessage: "第一句。第二句", createdAt: 0, modifiedAt: 1, messageCount: 1, agentKind: kind, archived: archived)
+    private func session(_ id: String, cwd: String = "/project", kind: String = "codex", name: String? = nil,
+                         firstMessage: String? = "第一句。第二句", archived: Bool = false) -> SessionSummary {
+        SessionSummary(sessionId: id, name: name, cwd: cwd, firstMessage: firstMessage, createdAt: 0, modifiedAt: 1, messageCount: 1, agentKind: kind, archived: archived)
     }
     @Test func titlePrecedenceMatchesAndroidAndUsesOnlyUserContent() {
         let runtime = RuntimeSummary(runtimeId: "runtime", name: "Agent", cwd: "/repo", status: "idle", sessionId: "session", sessionName: "电脑标题")
         #expect(sessionTitle(runtime: runtime, session: session("session", name: "目录标题")) == "电脑标题")
         #expect(sessionTitle(runtime: nil, session: session("session", name: "目录标题")) == "目录标题")
         #expect(sessionTitle(runtime: nil, session: session("session")) == "第一句。")
+        let unnamed = RuntimeSummary(runtimeId: "runtime", name: "Codex", cwd: "/repo", status: "idle", sessionId: "session")
+        #expect(sessionTitle(runtime: unnamed, session: session("session", firstMessage: nil), messages: [
+            ChatMessage(messageId: "assistant", role: "assistant", content: [ChatContent(type: "text", text: "助手开场", toolName: nil, artifact: nil)], timestamp: 0, isError: nil),
+            ChatMessage(messageId: "user", role: "user", content: [ChatContent(type: "text", text: "首条用户请求！后续", toolName: nil, artifact: nil)], timestamp: 1, isError: nil),
+        ]) == "首条用户请求！")
+        let clearedRuntime = RuntimeSummary(runtimeId: "runtime", name: "Codex", cwd: "/repo", status: "idle", sessionId: "session", sessionName: "")
+        #expect(sessionTitle(runtime: clearedRuntime, session: session("session", name: "旧目录标题", firstMessage: nil), messages: [
+            ChatMessage(messageId: "user", role: "user", content: [ChatContent(type: "text", text: "清除后的消息兜底", toolName: nil, artifact: nil)], timestamp: 1, isError: nil),
+        ]) == "清除后的消息兜底")
         let assistant = ChatMessage(messageId: "a", role: "assistant", content: [ChatContent(type: "text", text: "不要用助手开场命名", toolName: nil, artifact: nil)], timestamp: 0, isError: nil)
         #expect(sessionTitle(runtime: runtimeWithoutTitle, session: nil, messages: [assistant]) == "session")
+    }
+    /// ADR-0098 TITLE-03 / TITLE-06: single-field local cache across all agents, unified Codex directory routing, and explicit clear persistence.
+    @Test func localTitleCacheAcrossAgentsUnifiedCodexAndExplicitClear() async throws {
+        let worker = SessionCatalogPreparationWorker()
+        // Remote payload with injected cachedDisplayName must be stripped and rebuilt from authoritative metadata.
+        var remote = session("s", kind: "codex", name: "Codex 原生标题", firstMessage: "首条消息。")
+        remote.cachedDisplayName = "远程伪造缓存"
+        let initial = await worker.merge(current: [], incoming: [remote], completeKinds: ["codex"], retained: [], cacheLoaded: true)
+        let saved = try #require(initial.index["s"])
+        #expect(saved.cachedDisplayName == "Codex 原生标题")
+
+        // Sparse update preserves native name and cached title; later user messages never override cached title.
+        let sparseIncoming = session("s", kind: "codex", name: nil, firstMessage: nil)
+        let sparse = await worker.merge(current: initial.sessions, incoming: [sparseIncoming], completeKinds: ["codex"], retained: [], cacheLoaded: true)
+        let sparseRow = try #require(sparse.index["s"])
+        #expect(sparseRow.name == "Codex 原生标题")
+        #expect(sparseRow.cachedDisplayName == "Codex 原生标题")
+        let laterUser = ChatMessage(messageId: "u", role: "user", content: [ChatContent(type: "text", text: "后续消息不得覆盖缓存", toolName: nil, artifact: nil)], timestamp: 2, isError: nil)
+        #expect(sessionTitle(runtime: nil, session: sparseRow, messages: [laterUser]) == "Codex 原生标题")
+
+        // Legacy persisted row without cachedDisplayName hydrates on cold load without reading transcripts.
+        let legacyRow = session("legacy", kind: "claude", name: nil, firstMessage: "旧版缓存首句。第二句")
+        let hydrated = await worker.merge(current: [], incoming: [legacyRow], completeKinds: [], retained: [], cacheLoaded: true, replacing: true, fromLocalCache: true)
+        #expect(hydrated.index["legacy"]?.cachedDisplayName == "旧版缓存首句。")
+        #expect(sessionTitle(runtime: nil, session: hydrated.index["legacy"], messages: [laterUser]) == "旧版缓存首句。")
+
+        // Unified Codex HomeCardWorker routes preview capture and cached lookup via directorySessionId.
+        let catalogId = "codex-history:" + String(repeating: "b", count: 64)
+        let codexRow = session(catalogId, kind: "codex", name: nil, firstMessage: nil)
+        let codexRuntime = RuntimeSummary(runtimeId: "codex:thread-1", name: "Codex", cwd: "/project", status: "idle",
+                                          sessionId: "thread-1", agentKind: "codex", codexCatalogId: catalogId)
+        let firstQuestion = ChatMessage(messageId: "q1", role: "user",
+                                        content: [ChatContent(type: "text", text: "统一目录首句提问。后续", toolName: nil, artifact: nil)],
+                                        timestamp: 1, isError: nil)
+        let homeWorker = HomeCardWorker()
+        let firstHome = await homeWorker.resolve(runtimes: [codexRuntime], sessions: [catalogId: codexRow],
+                                                 messages: [codexRuntime.runtimeId: [firstQuestion]], pending: [:])
+        #expect(firstHome.cards.first?.title == "统一目录首句提问。")
+        #expect(firstHome.capturedPreviews == [catalogId: "统一目录首句提问。"])
+        let codexCached = await worker.merge(current: [codexRow], incoming: [], completeKinds: [], retained: [], cacheLoaded: true, previewTitles: firstHome.capturedPreviews)
+        let codexCachedRow = try #require(codexCached.index[catalogId])
+        #expect(codexCachedRow.cachedDisplayName == "统一目录首句提问。")
+        let secondHome = await homeWorker.resolve(runtimes: [codexRuntime], sessions: [catalogId: codexCachedRow],
+                                                  messages: [codexRuntime.runtimeId: [laterUser]], pending: [:])
+        #expect(secondHome.cards.first?.title == "统一目录首句提问。")
+        #expect(secondHome.capturedPreviews.isEmpty)
+
+        // Explicit clear without firstMessage clears both native and stale cached title, never resurrects offline, and accepts later history preview.
+        let noPreview = session("clear-s", kind: "codex", name: "旧原生名", firstMessage: nil)
+        let seeded = await worker.merge(current: [], incoming: [noPreview], completeKinds: ["codex"], retained: [], cacheLoaded: true)
+        let clearedRuntime = RuntimeSummary(runtimeId: "r-clear", name: "Codex", cwd: "/project", status: "idle",
+                                            sessionId: "clear-s", sessionName: "", agentKind: "codex")
+        let cleared = await worker.merge(current: seeded.sessions, incoming: [], completeKinds: [], retained: [], cacheLoaded: true, identity: clearedRuntime)
+        let clearedRow = try #require(cleared.index["clear-s"])
+        #expect(clearedRow.name == "")
+        #expect(clearedRow.cachedDisplayName == nil)
+        #expect(sessionTitle(runtime: nil, session: clearedRow) == "clear-s")
+        let previewApplied = await worker.merge(current: cleared.sessions, incoming: [], completeKinds: [], retained: [], cacheLoaded: true, previewTitles: ["clear-s": "清除后读到的首句。"])
+        let previewRow = try #require(previewApplied.index["clear-s"])
+        #expect(previewRow.cachedDisplayName == "清除后读到的首句。")
+        #expect(sessionTitle(runtime: nil, session: previewRow, messages: [laterUser]) == "清除后读到的首句。")
     }
     @Test func liveToolsAreMaterializedIntoTheAssistantTurnByOrder() {
         func tool(_ id: String, order: Int64) -> ToolSummary {
@@ -210,6 +269,36 @@ struct PresentationTests {
         #expect(key != localSessionKey(host: host("a", device: "new"), runtime: runtime))
         runtime.sessionId = "next"
         #expect(key != localSessionKey(host: host("a"), runtime: runtime))
+
+        let catalogId = "codex-history:" + String(repeating: "a", count: 64)
+        let terminal = RuntimeSummary(runtimeId: "codex:thread", name: "Codex", cwd: "/repo", status: "idle",
+            sessionId: "thread", agentKind: "codex", codexCatalogId: catalogId)
+        let desktop = RuntimeSummary(runtimeId: "codex-desktop:thread", name: "Codex", cwd: "/repo", status: "idle",
+            sessionId: "codex-desktop:thread", agentKind: "codexDesktop", codexCatalogId: catalogId)
+        #expect(localSessionKey(host: host("a"), runtime: terminal) == localSessionKey(host: host("a"), runtime: desktop))
+        var otherStore = desktop
+        otherStore.codexCatalogId = "codex-history:" + String(repeating: "b", count: 64)
+        #expect(localSessionKey(host: host("a"), runtime: terminal) != localSessionKey(host: host("a"), runtime: otherStore))
+    }
+
+    @Test func launchRuntimeResolutionUsesCatalogAndSelectedModeWhenNativeIdsCollide() {
+        let selectedCatalog = "codex-history:" + String(repeating: "a", count: 64)
+        let otherCatalog = "codex-history:" + String(repeating: "b", count: 64)
+        let terminal = RuntimeSummary(runtimeId: "codex:same-thread", name: "Codex", cwd: "/repo", status: "idle",
+            sessionId: "same-thread", agentKind: "codex", codexCatalogId: selectedCatalog)
+        let desktop = RuntimeSummary(runtimeId: "codex-desktop:same-thread", name: "Codex", cwd: "/repo", status: "idle",
+            sessionId: "same-thread", agentKind: "codexDesktop", codexCatalogId: otherCatalog)
+        #expect(runtimeMatchesLaunch(terminal, sessionId: "same-thread", codexCatalogId: selectedCatalog,
+            launchMode: .desktop, agentKind: "codexDesktop" ) == false)
+        #expect(runtimeMatchesLaunch(desktop, sessionId: "same-thread", codexCatalogId: selectedCatalog,
+            launchMode: .desktop, agentKind: "codexDesktop" ) == false)
+
+        let selectedDesktop = RuntimeSummary(runtimeId: "codex-desktop:selected", name: "Codex", cwd: "/repo", status: "idle",
+            sessionId: "same-thread", agentKind: "codexDesktop", codexCatalogId: selectedCatalog)
+        #expect(runtimeMatchesLaunch(selectedDesktop, sessionId: "same-thread", codexCatalogId: selectedCatalog,
+            launchMode: .desktop, agentKind: "codexDesktop"))
+        #expect(!runtimeMatchesLaunch(selectedDesktop, sessionId: "same-thread", codexCatalogId: selectedCatalog,
+            launchMode: .terminal, agentKind: "codex"))
     }
 
     @Test func fencedCodeStaysVerbatimEvenWhileStreaming() {
@@ -240,6 +329,11 @@ struct PresentationTests {
         #expect(runtimeStatusTitle("unknown") == "状态待核对")
         #expect(queueStateTitle("accepted") == "已排队")
         #expect(queueStateTitle("not_cancelable") == "无法撤回")
+        let features = deviceAgentFeatures([
+            "hostFeatures": ["device.features", "state.compact-bootstrap.v1", "claude.send-now.v1"]
+        ])
+        #expect(features.contains("state.compact-bootstrap.v1"))
+        #expect(features.contains("claude.send-now.v1"))
     }
 
     @Test @MainActor func ordinaryInteractionDraftsRestoreWhileSecretsStayInMemory() throws {
@@ -249,12 +343,14 @@ struct PresentationTests {
         let request = InteractionRequest(runtimeId: "r", requestId: "q", extensionId: "e", kind: "questionnaire", title: "问题", description: nil, expiresAt: 9_999_999_999_999, options: nil, placeholder: nil, initialValue: nil, minLength: nil, maxLength: nil, minSelections: nil, maxSelections: nil, secret: true, confirmLabel: nil, cancelLabel: nil, argumentSummary: nil, externalUrl: nil,
             questions: [.init(id: "public", header: nil, question: "普通回答", options: [], multiSelect: false, allowOther: true, allowNotes: true, secret: false), .init(id: "private", header: nil, question: "保密回答", options: [], multiSelect: false, allowOther: true, allowNotes: true, secret: true)])
         let cache = InteractionDraftCache(preferences: preferences)
-        let draft = InteractionDraftValue(input: "secret-input", choices: ["one"], answers: ["public": ["normal"], "private": ["secret-choice"]], other: ["public": "普通文本", "private": "secret-other"], notes: ["private": "secret-note"])
+        let legacyDraft = Data(#"{"input":"","choices":[],"answers":{},"other":{},"notes":{}}"#.utf8)
+        #expect(try JSONDecoder().decode(InteractionDraftValue.self, from: legacyDraft).questionPage == nil)
+        let draft = InteractionDraftValue(input: "secret-input", choices: ["one"], answers: ["public": ["normal"], "private": ["secret-choice"]], other: ["public": "普通文本", "private": "secret-other"], notes: ["private": "secret-note"], questionPage: 1)
         cache.save(draft, for: "host/session/request", request: request)
         #expect(cache.value(for: "host/session/request", request: request) == draft)
         let restored = InteractionDraftCache(preferences: preferences).value(for: "host/session/request", request: request)
         #expect(restored.input.isEmpty); #expect(restored.answers["public"] == ["normal"])
-        #expect(restored.other["public"] == "普通文本"); #expect(restored.answers["private"] == nil)
+        #expect(restored.other["public"] == "普通文本"); #expect(restored.questionPage == 1); #expect(restored.answers["private"] == nil)
         #expect(restored.other["private"] == nil); #expect(restored.notes["private"] == nil)
         let bytes = try #require(preferences.data(forKey: "orbis.interactionDrafts.v1"))
         #expect(!String(decoding: bytes, as: UTF8.self).contains("secret"))

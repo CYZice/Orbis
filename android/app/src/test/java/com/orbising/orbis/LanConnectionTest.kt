@@ -1,7 +1,9 @@
 package com.orbising.orbis
 
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -62,8 +64,24 @@ class LanConnectionTest {
             lanHost.send("""{"type":"path-control-processed"}""")
             assertEquals("""{"type":"path-control-processed"}""", messages.poll(3, TimeUnit.SECONDS))
             assertEquals("lan", client.activePath)
+            // IMPORT-06: same protocol number is not admission; a capability is tied to this authenticated path.
+            val importQuery = buildJsonObject { put("type", "external-import.result.read"); put("protocolVersion", PROTOCOL_VERSION) }
+            assertNull(client.externalImportChannel())
+            assertFalse(client.sendExternalImport(importQuery, Any()))
+            lanHost.send("""{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"phone","runtimes":[],"hostFeatures":["external-import.target-v1"]}""")
+            lanHost.send("""{"type":"import-ready-barrier"}""")
+            assertEquals("""{"type":"import-ready-barrier"}""", messages.poll(3, TimeUnit.SECONDS))
+            val importChannel = checkNotNull(client.externalImportChannel())
+            assertTrue(client.sendExternalImport(importQuery, importChannel))
+            assertTrue(lanHost.received.poll(3, TimeUnit.SECONDS)!!.second.toString(Charsets.UTF_8).contains("external-import.result.read"))
             assertTrue(client.sendDeviceMessage(buildJsonObject { put("type", "session.list"); put("requestId", "lan-command") }))
             assertTrue(lanHost.received.poll(3, TimeUnit.SECONDS)!!.second.toString(Charsets.UTF_8).contains("lan-command"))
+
+            // Non-questionnaire cancellation is the strict, value-less cancel variant too.
+            val pending = PendingInteraction("input", "test", "input", "Enter a value", null, emptyList(), null)
+            assertEquals("cancel-input", client.respond("runtime", pending, "cancel", commandId = "cancel-input"))
+            val cancelled = Json.parseToJsonElement(lanHost.received.poll(3, TimeUnit.SECONDS)!!.second.toString(Charsets.UTF_8)).jsonObject
+            assertEquals(buildJsonObject { put("kind", "cancel") }, cancelled["command"]?.jsonObject?.get("response"))
             val chunk = ByteArray(20_000) { it.toByte() }
             assertTrue(client.sendUploadChunk("host", "upload", 0, chunk))
             val upload = lanHost.received.poll(3, TimeUnit.SECONDS)!!
@@ -90,6 +108,8 @@ class LanConnectionTest {
             assertTrue(lanDown.await(3, TimeUnit.SECONDS))
             resumedRelay.send("""{"type":"device.path","protocolVersion":$PROTOCOL_VERSION,"path":"relay"}""")
             assertTrue(relaySelected.await(3, TimeUnit.SECONDS))
+            assertNull(client.externalImportChannel())
+            assertFalse(client.sendExternalImport(importQuery, importChannel))
             assertTrue(client.sendDeviceMessage(buildJsonObject { put("type", "relay-fallback") }))
             assertTrue(resumedRelay.received.poll(3, TimeUnit.SECONDS)!!.second.toString(Charsets.UTF_8).contains("relay-fallback"))
             assertTrue(resumedLan.ready.await(7, TimeUnit.SECONDS))

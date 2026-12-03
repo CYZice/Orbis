@@ -5,6 +5,8 @@ import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import android.util.Log
+import android.os.SystemClock
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
@@ -12,6 +14,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -43,6 +47,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.JsonObjectBuilder
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -85,19 +90,29 @@ internal class HostStores(private val application: Application) {
     val downloads by lazy { ArtifactDownloadStore(application).also { store -> legacyHostId?.let(store::adoptHostId) } }
     val uploads by lazy { ArtifactUploadStore(application).also { store -> legacyHostId?.let(store::adoptHostId) } }
     val lastSession = LastSessionStore(application)
+    val downloadBrowserPaths by lazy { DownloadBrowserPathStore(application) }
     val notifier = InteractionNotifier(application)
     private val launchJournals = mutableMapOf<String, ConfiguredLaunchJournal>()
+    private val launchPreferencesLock = Any() // IO workers only
 
     // Re-pairing replaces HostConnection while a previous disk write may still be running.
     // Keep one ordered journal per Host for the hub's lifetime, as with the other shared stores.
     fun configuredLaunchJournal(hostId: String, scope: CoroutineScope): ConfiguredLaunchJournal = synchronized(launchJournals) {
         launchJournals.getOrPut(hostId) {
             val preferences by lazy { application.getSharedPreferences("orbis_configured_launch", android.content.Context.MODE_PRIVATE) }
-            ConfiguredLaunchJournal(scope, read = { preferences.getString(hostId, null)?.let { raw ->
-                runCatching { E2eJson.json.parseToJsonElement(raw).jsonObject }.getOrNull()
-            } }, persist = { record -> preferences.edit().apply {
-                if (record == null) remove(hostId) else putString(hostId, record.toString())
-            }.commit() })
+            val key = "v2:$hostId"
+            ConfiguredLaunchJournal(scope, read = {
+                synchronized(launchPreferencesLock) { preferences.getString(key, null) ?: preferences.getString(hostId, null) }?.let { raw ->
+                    runCatching { E2eJson.json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                }
+            }, persist = { record -> synchronized(launchPreferencesLock) {
+                val previous = preferences.getString(key, null)
+                val legacy = preferences.getString(hostId, null)
+                val saved = preferences.edit().putString(key, record?.toString()).remove(hostId).commit()
+                // A failed commit may still change SharedPreferences' memory.
+                if (!saved) preferences.edit().putString(key, previous).putString(hostId, legacy).commit()
+                saved
+            } })
         }
     }
 }
@@ -138,144 +153,399 @@ internal class HostConnection(
 
     val hostId: String get() = pairing.hostId
     private val relay = RelayClient()
+    val browserPreview = ChatFilePreview(scope, hostId, relay::sendFilePreviewControl, ::filePreviewPressure)
+
+    fun openFilePreview(runtimeId: String, sessionId: String?, key: ChatFilePreview.Key) {
+        val state = mutableState.value
+        if (state.selectedRuntimeId == runtimeId && state.runtimes[runtimeId]?.sessionId == sessionId &&
+            state.runtimes[runtimeId] != null && state.selectedOfflineSessionId == null) browserPreview.open(key)
+    }
+
+    private fun filePreviewPressure(): Boolean = mutableState.value.let { state ->
+        state.sessionSyncCommands.isNotEmpty() || state.sessionSyncRequests.isNotEmpty() ||
+            state.pendingSends.isNotEmpty() || state.runtimes.values.any { it.status == "running" }
+    }
     private val configuredLaunchJournal = stores.configuredLaunchJournal(hostId, scope)
-    private val configuredLaunchId: String? get() = configuredLaunchJournal.launchId
 
     fun loadSessionConfiguration(kind: String, cwd: String) {
         val current = mutableState.value
-        if (!current.sessionConfigurationSupported || cwd.isBlank() || kind == KIMI_CODE_KIND && !current.kimiCodeSupported) return
+        if (!current.supportsSessionConfiguration(kind) || cwd.isBlank()) return
         val request = UUID.randomUUID().toString()
-        configurationTimeout(request)
         updateState { it.copy(sessionConfiguration = SessionConfigurationState(kind, cwd, requestId = request)) }
-        if (!relay.sendDeviceMessage(buildJsonObject {
+        if (relay.sendDeviceMessage(buildJsonObject {
             put("type", "session.configuration.read"); put("protocolVersion", PROTOCOL_VERSION); put("requestId", request)
             put("agentKind", kind); put("cwd", cwd)
-        })) updateState { it.copy(sessionConfiguration = it.sessionConfiguration.copy(requestId = null, error = L10n.tr("配置未发送，请检查连接"))) }
+        })) configurationTimeout(request)
+        else updateState { it.failConfigurationTransport(request, timedOut = false, legacyError = L10n.tr("配置未发送，请检查连接")) }
     }
 
     fun saveSessionConfiguration(values: SessionConfigurationValues) {
         val config = mutableState.value.sessionConfiguration
         val snapshot = config.snapshot ?: return
+        if (snapshot.agentKind == "openclaw" || !mutableState.value.supportsSessionConfiguration(snapshot.agentKind)) return
         val request = UUID.randomUUID().toString()
-        configurationTimeout(request)
         updateState { it.copy(sessionConfiguration = config.copy(requestId = request, proposed = values, error = null, launchError = null, waitingForLaunchJournal = false)) }
-        if (!relay.sendDeviceMessage(buildJsonObject {
+        if (relay.sendDeviceMessage(buildJsonObject {
             put("type", "session.configuration.save"); put("protocolVersion", PROTOCOL_VERSION); put("requestId", request)
             put("agentKind", snapshot.agentKind); put("cwd", snapshot.cwd); put("binding", snapshot.binding); put("revision", snapshot.revision)
             put("values", values.payload())
-        })) updateState { it.copy(sessionConfiguration = it.sessionConfiguration.copy(requestId = null, error = L10n.tr("配置未确认，请检查连接"))) }
+        })) configurationTimeout(request)
+        else updateState { it.failConfigurationTransport(request, timedOut = false, legacyError = L10n.tr("配置未确认，请检查连接")) }
     }
 
     private fun configurationTimeout(request: String) {
         scope.launch {
             delay(20_000)
-            updateState { current -> if (current.sessionConfiguration.requestId != request) current else current.copy(
-                sessionConfiguration = current.sessionConfiguration.copy(requestId = null, error = L10n.tr("配置未确认，请刷新核对"))) }
+            updateState { it.failConfigurationTransport(request, timedOut = true, legacyError = L10n.tr("配置未确认，请刷新核对")) }
         }
     }
 
-    private fun recoverConfiguredLaunch(show: Boolean = false) { scope.launch(Dispatchers.IO) { recoverConfiguredLaunchInBackground(show) } }
+    private fun recoverConfiguredLaunch(targetId: String? = null) {
+        scope.launch(Dispatchers.IO) { recoverConfiguredLaunchInBackground(targetId) }
+    }
 
     private fun configuredLaunchAvailable(saved: JsonObject): Boolean =
-        saved["agentKind"]?.jsonPrimitive?.contentOrNull != KIMI_CODE_KIND || mutableState.value.kimiCodeSupported
+        mutableState.value.supportsKimiCode(saved["agentKind"]?.jsonPrimitive?.contentOrNull, saved["sessionId"]?.jsonPrimitive?.contentOrNull)
 
-    private suspend fun recoverConfiguredLaunchInBackground(show: Boolean = false) {
+    private suspend fun recoverConfiguredLaunchInBackground(targetId: String?) {
+        val connectionGeneration = generation
         configuredLaunchJournal.awaitLoaded()
-        if (!mutableState.value.sessionConfigurationSupported || !mutableState.value.e2eReady) return
-        val id = configuredLaunchId ?: return
-        // Retry the same durable identity even if its first disk write failed. No native request
-        // is allowed to overtake the journal, including recovery after an immediate disconnect.
-        if (configuredLaunchJournal.update(id) { it }?.await() != true) {
-            configuredLaunchPersistenceFailed(id)
-            return
-        }
-        if (configuredLaunchId != id || !shouldConnect) return
-        val saved = configuredLaunchJournal.snapshot?.takeIf { it["launchId"]?.jsonPrimitive?.contentOrNull == id } ?: return
-        if (!configuredLaunchAvailable(saved)) return
-        val rejected = saved["rejected"]?.jsonPrimitive?.booleanOrNull == true
-        if (mutableState.value.launching == null && (saved["sessionId"]?.jsonPrimitive?.contentOrNull == null ||
-            mutableState.value.pendingSends[saved["firstMessageId"]?.jsonPrimitive?.contentOrNull] == null)) {
-            val fields = mapOf("type" to "new", "agentKind" to (saved["agentKind"]?.jsonPrimitive?.contentOrNull ?: return),
-                "cwd" to (saved["cwd"]?.jsonPrimitive?.contentOrNull ?: return))
+        val ids = configuredLaunchJournal.pending.mapNotNull { it["launchId"]?.jsonPrimitive?.contentOrNull }
+        for ((index, id) in ids.withIndex()) {
+            if (connectionGeneration != generation || !shouldConnect) return
+            if (targetId != null && targetId != id) continue
             updateState { current ->
-                val next = current.restoreConfiguredLaunch(id, fields, System.currentTimeMillis())
-                if (!show && saved["following"]?.jsonPrimitive?.booleanOrNull == false) next.copy(selectedRuntimeId = current.selectedRuntimeId,
-                    launching = next.launching?.copy(following = false)) else next
+                val saved = configuredLaunchJournal.snapshot(id) ?: return@updateState current
+                if (!canSendConfiguredLaunch(id, saved, connectionGeneration)) current
+                else current.restoreConfiguredLaunchRecord(id, saved, System.currentTimeMillis(), show = false,
+                    mayRestoreSelection = targetId == null && index == 0)
             }
-            val text = saved["firstMessage"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val messageId = saved["firstMessageId"]?.jsonPrimitive?.contentOrNull
-            if (text.isNotBlank() && messageId != null) updateState { current ->
-                if (current.pendingSends.containsKey(messageId)) current else current.copy(pendingSends = current.pendingSends + (messageId to PendingSend(
-                    messageId, saved["firstCommandId"]?.jsonPrimitive?.contentOrNull ?: messageId, "launch:$id", text, emptyList(), null,
-                    System.currentTimeMillis(), null, if (rejected) PendingSendState.Failed(saved["error"]?.jsonPrimitive?.contentOrNull ?: L10n.tr("配置未确认")) else PendingSendState.Unconfirmed)))
-            }
+            val saved = configuredLaunchJournal.snapshot(id) ?: continue
+            if (!canSendConfiguredLaunch(id, saved, connectionGeneration)) continue
+            val write = configuredLaunchJournal.updatePending(id) { it } ?: continue
+            if (!write.await()) { configuredLaunchPersistenceFailed(id); continue }
+            relay.sendReadyDeviceMessage(buildJsonObject {
+                put("type", "session.launch.read"); put("protocolVersion", PROTOCOL_VERSION); put("requestId", id); put("launchId", id)
+            }) { canSendConfiguredLaunch(id, saved, connectionGeneration) }
         }
-        if (show) updateState { current -> current.launching?.takeIf { it.requestId == id }?.let { launch ->
-            current.copy(selectedRuntimeId = launch.placeholder, launching = launch.copy(following = true))
-        } ?: current }
-        if (rejected) {
-            updateState { it.copy(launching = it.launching?.copy(failure = saved["error"]?.jsonPrimitive?.contentOrNull ?: L10n.tr("配置未确认"), unconfirmed = false)) }
-            return
-        }
-        relay.sendDeviceMessage(buildJsonObject { put("type", "session.launch.read"); put("protocolVersion", PROTOCOL_VERSION); put("requestId", id); put("launchId", id) })
     }
 
-    private fun createConfiguredSession(kind: String, cwd: String, spawnMode: String, firstMessage: String = ""): Boolean {
+    private fun detachConfiguredLaunchSelection(state: RemoteState) {
+        val previous = state.launching?.takeIf { it.following && it.configured } ?: return
+        configuredLaunchJournal.updatePending(previous.requestId) { JsonObject(it + ("following" to JsonPrimitive(false))) }
+    }
+
+    private fun createConfiguredSession(kind: String, cwd: String, spawnMode: String? = null, firstMessage: String = ""): FirstSessionSubmission? {
+        val connectionGeneration = generation
         val state = mutableState.value; val config = state.sessionConfiguration; val snapshot = config.snapshot
-        if (kind == KIMI_CODE_KIND && (!state.kimiCodeSupported || !state.sessionConfigurationSupported)) return false
-        val admission = config.admitConfiguredLaunch(kind, cwd, configuredLaunchJournal.isLoaded, configuredLaunchJournal.snapshot != null)
+        if (!state.allowsAgentSource(kind) || kind == AGY_KIND && !state.canLaunchAgy()) return null
+        if (!state.supportsKimiCode(kind) || kind in setOf(KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND) && !state.sessionConfigurationSupported) return null
+        val admission = config.admitConfiguredLaunch(kind, cwd, configuredLaunchJournal.isLoaded)
         if (!admission.allowed) {
-            if (admission.block == ConfiguredLaunchBlock.PREVIOUS_LAUNCH) recoverConfiguredLaunch(show = true)
             updateState { it.copy(sessionConfiguration = it.sessionConfiguration.copy(error = admission.configuration.error,
-                launchError = admission.configuration.launchError, waitingForLaunchJournal = admission.configuration.waitingForLaunchJournal)) }; return false
+                launchError = admission.configuration.launchError, waitingForLaunchJournal = admission.configuration.waitingForLaunchJournal)) }; return null
         }
-        val confirmed = snapshot ?: return false
+        val confirmed = snapshot ?: return null
         lastSessionRestorer.cancel()
         val id = UUID.randomUUID().toString()
         val firstId = UUID.randomUUID().toString()
         val firstCommand = UUID.randomUUID().toString()
-        val payload = buildJsonObject {
-            put("type", "session.launch"); put("protocolVersion", PROTOCOL_VERSION); put("requestId", id); put("launchId", id)
-            put("agentKind", kind); put("cwd", cwd); put("binding", confirmed.binding); put("revision", confirmed.revision)
-            put("values", config.values.payload()); put("spawnMode", kimiSpawnMode(kind, spawnMode))
-        }
+        val payload = state.configuredSessionLaunchRequest(id, confirmed, spawnMode)
         // Reserve in memory immediately, then persist off UI before writing to the transport.
         val journal = JsonObject(payload + mapOf("firstMessage" to JsonPrimitive(firstMessage), "firstMessageId" to JsonPrimitive(firstId), "firstCommandId" to JsonPrimitive(firstCommand)))
-        val persisted = configuredLaunchJournal.update(null) { journal } ?: return false
+        val persisted = configuredLaunchJournal.reserve(journal) ?: return null
         val target = mapOf("type" to "new", "agentKind" to kind, "cwd" to cwd)
         // Copy only the admission fields; the remaining configuration may have advanced since it was read.
-        updateState { it.copy(sessionActivateRequests = it.sessionActivateRequests + id,
-            sessionConfiguration = it.sessionConfiguration.copy(launchError = null, waitingForLaunchJournal = false)).createLaunch(id, target, cwd.substringAfterLast('/'), System.currentTimeMillis()).first }
+        updateState { current ->
+            detachConfiguredLaunchSelection(current)
+            current.copy(sessionActivateRequests = current.sessionActivateRequests + id,
+                sessionConfiguration = current.sessionConfiguration.copy(launchError = null, waitingForLaunchJournal = false))
+                .createLaunch(id, target, cwd.substringAfterLast('/'), System.currentTimeMillis(),
+                    codexLaunchMode = payload["codexLaunchMode"]?.jsonPrimitive?.contentOrNull, configured = true).first
+        }
         if (firstMessage.isNotBlank()) {
-            val launch = mutableState.value.launching ?: return false
+            val launch = mutableState.value.launch(id) ?: return null
             sendWhenReady(launch.placeholder, launch.placeholder, firstMessage, null, emptyList(), emptyList(),
                 listOfNotNull(mutableState.value.ledger.operation(id)), firstId, firstCommand)
         }
         scope.launch(Dispatchers.IO) {
             if (!persisted.await()) { configuredLaunchPersistenceFailed(id); return@launch }
-            if (configuredLaunchId != id || !shouldConnect || kind == KIMI_CODE_KIND && !mutableState.value.kimiCodeSupported) return@launch
-            if (relay.sendDeviceMessage(payload)) updateState { it.ledgerWritten(id, System.currentTimeMillis()) }
-            else updateState { current -> current.copy(launching = current.launching?.let {
-                if (it.requestId == id) it.copy(unconfirmed = true) else it
-            }) }
+            sendConfiguredLaunchRequest(id, payload, connectionGeneration)
         }
-        return true
+        return FirstSessionSubmission(firstCommand.takeIf { firstMessage.isNotBlank() })
+    }
+
+    private fun canSendConfiguredLaunch(id: String, payload: JsonObject, connectionGeneration: Int): Boolean =
+        connectionGeneration == generation && shouldConnect && mutableState.value.e2eReady &&
+            mutableState.value.sessionConfigurationSupported && configuredLaunchAvailable(payload) && configuredLaunchJournal.acceptsResult(id)
+
+    private fun sendConfiguredLaunchRequest(id: String, payload: JsonObject, connectionGeneration: Int) {
+        if (relay.sendReadyDeviceMessage(payload) { canSendConfiguredLaunch(id, payload, connectionGeneration) }) {
+            updateState { it.ledgerWritten(id, System.currentTimeMillis()) }
+        } else updateState { current ->
+            if (!configuredLaunchJournal.acceptsResult(id)) current
+            else current.markConfiguredLaunchUnconfirmed(id)
+        }
     }
 
     private fun configuredLaunchPersistenceFailed(id: String) {
-        updateState { current -> current.copy(launching = current.launching?.let {
-            if (it.requestId == id) it.copy(unconfirmed = true, failure = L10n.tr("无法保存启动恢复记录，请重试")) else it
-        }) }
+        updateState { current ->
+            if (!configuredLaunchJournal.acceptsResult(id)) current
+            else current.markConfiguredLaunchUnconfirmed(id, L10n.tr("无法保存启动恢复记录，请重试"))
+        }
     }
-    private val relayPreferences = application.getSharedPreferences("orbis_relay_transport", android.content.Context.MODE_PRIVATE)
-    private fun savedRelayMode(): RelayTransportMode = runCatching {
-        RelayTransportMode.valueOf(relayPreferences.getString(hostId, RelayTransportMode.AUTO.name)!!)
-    }.getOrDefault(RelayTransportMode.AUTO)
-    fun setRelayTransportMode(mode: RelayTransportMode) {
-        relayPreferences.edit().putString(hostId, mode.name).apply()
-        relay.setRelayTransportMode(mode)
-        updateState { it.copy(relayTransportMode = mode) }
+
+    private suspend fun receiveConfiguredLaunchResult(message: JsonObject, connectionGeneration: Int) {
+        val id = (message["launchId"] as? JsonPrimitive)?.contentOrNull ?: return
+        val saved = configuredLaunchJournal.snapshot(id) ?: return
+        if (!canSendConfiguredLaunch(id, saved, connectionGeneration)) return
+        when ((message["phase"] as? JsonPrimitive)?.contentOrNull) {
+            "ready" -> {
+                val session = (message["sessionId"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotEmpty() } ?: return
+                if (saved["sessionId"] != null && saved["sessionId"] != session) return
+                val write = configuredLaunchJournal.updatePending(id) { JsonObject(it + ("sessionId" to session)) } ?: return
+                if (!write.await()) { configuredLaunchPersistenceFailed(id); return }
+                updateState { current ->
+                    if (!canSendConfiguredLaunch(id, saved, connectionGeneration)) current
+                    else current.restoreConfiguredLaunchRecord(id, saved, System.currentTimeMillis(), show = false).withConfiguredLaunchResult(message)
+                }
+                val current = mutableState.value
+                device?.let { scheduleSessionGraphLoad(it, current.sessionSyncRequests.mapNotNull(current.runtimes::get)) }
+            }
+            "absent" -> {
+                // Rollback can lose a Host receipt, not the native session we already identified.
+                if (saved["sessionId"] != null) {
+                    updateState { if (configuredLaunchJournal.acceptsResult(id)) it.markConfiguredLaunchUnconfirmed(id) else it }
+                    return
+                }
+                val write = configuredLaunchJournal.updatePending(id) { it } ?: return
+                if (!write.await()) { configuredLaunchPersistenceFailed(id); return }
+                val wireKeys = setOf("type", "protocolVersion", "requestId", "launchId", "agentKind", "cwd", "binding", "revision", "values", "spawnMode", "codexLaunchMode")
+                val payload = JsonObject(saved.filterKeys(wireKeys::contains))
+                sendConfiguredLaunchRequest(id, payload, connectionGeneration)
+            }
+            "failed" -> {
+                val error = (message["error"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("启动失败")
+                val write = configuredLaunchJournal.reject(id, error) ?: return
+                if (!write.await()) { configuredLaunchPersistenceFailed(id); return }
+                updateState { current ->
+                    if (!isRejectedConfiguredLaunch(id)) current else current.withConfiguredLaunchResult(message)
+                }
+            }
+            "unknown" -> updateState { current ->
+                if (canSendConfiguredLaunch(id, saved, connectionGeneration)) current.withConfiguredLaunchResult(message) else current
+            }
+        }
     }
+    fun setAgentEnabled(kind: String, enabled: Boolean, confirmation: AgentDialReview? = null, expectedRevision: Long? = null) {
+        updateState { state ->
+            val revision = state.agentEnablementRevision
+            if (revision == null || !state.agentDialCanEdit()) state else state.copy(agentDial =
+                state.agentDial.enqueue(kind, enabled, state.agentEnablementRows, revision, confirmation, expectedRevision))
+        }
+        pumpAgentDial()
+    }
+
+    fun dismissAgentDialReview(review: AgentDialReview) {
+        updateState { state -> if (state.agentDial.review == review) state.copy(agentDial = state.agentDial.copy(review = null)) else state }
+        pumpAgentDial()
+    }
+
+    fun cancelQueuedAgentDial() = updateState { state ->
+        if (state.agentDial.queue.isEmpty() && state.agentDial.review == null) state
+        else state.copy(agentDial = state.agentDial.copy(queue = emptyList(), review = null))
+    }
+
+    fun refreshAgentEnablement() {
+        val id = "agent-enablement:${UUID.randomUUID()}"
+        val owner = generation
+        updateState { state ->
+            if (!state.e2eReady || !state.agentEnablementAvailable || state.agentDial.inFlight != null || state.agentDial.queue.isNotEmpty()) state
+            else state.copy(agentDial = state.agentDial.copy(synchronized = false, inFlight = AgentDialRequest(id, null, null)))
+        }
+        if (mutableState.value.agentDial.inFlight?.id == id) sendAgentDial(id, owner, recoverOnFailure = false)
+    }
+
+    private fun pumpAgentDial() {
+        val id = "agent-enablement:${UUID.randomUUID()}"
+        val owner = generation
+        updateState { state ->
+            val revision = state.agentEnablementRevision
+            if (revision == null || !state.agentDialCanEdit() || state.agentDial.queue.isEmpty()) state
+            else state.copy(agentDial = state.agentDial.beginWrite(id, state.agentEnablementRows, revision))
+        }
+        if (mutableState.value.agentDial.inFlight?.id == id) sendAgentDial(id, owner, recoverOnFailure = true)
+    }
+
+    private fun sendAgentDial(id: String, owner: Int, recoverOnFailure: Boolean) {
+        val request = mutableState.value.agentDial.inFlight?.takeIf { it.id == id } ?: return
+        val choice = request.choice
+        val payload = buildJsonObject {
+            put("type", if (choice == null) "agent.enablement.read" else "agent.enablement.write")
+            put("requestId", id); put("protocolVersion", PROTOCOL_VERSION)
+            if (choice != null) {
+                put("kind", choice.kind); put("enabled", choice.target); put("expectedRevision", request.revision!!)
+                choice.review?.let { if (it.token == null) put("confirmDisable", true) else put("review", it.token) }
+            }
+        }
+        fun fail() {
+            if (owner != generation || mutableState.value.agentDial.inFlight?.id != id) return
+            updateState { state -> if (state.agentDial.inFlight?.id != id) state else state.copy(agentDial = state.agentDial.copy(
+                synchronized = false, queue = emptyList(), inFlight = null, review = null,
+                notice = AgentDialNotice(choice?.kind, if (choice != null) "interrupted" else "readFailed", id))) }
+            if (recoverOnFailure) refreshAgentEnablement()
+        }
+        if (!relay.sendReadyDeviceMessage(payload) { owner == generation && mutableState.value.agentDial.inFlight?.id == id }) fail()
+        else scope.launch { delay(10_000); fail() }
+    }
+
+    private fun receiveAgentEnablement(message: JsonObject) {
+        val type = (message["type"] as? JsonPrimitive)?.contentOrNull
+        val id = (message["requestId"] as? JsonPrimitive)?.contentOrNull
+        val result = (message["status"] as? JsonPrimitive)?.contentOrNull
+        val incoming = parseAgentDialSnapshot(message["snapshot"] as? JsonObject)
+        if (incoming == null || (type == "agent.enablement.result" && result !in setOf("applied", "conflict", "unchanged"))) return
+        val timestamp = System.currentTimeMillis()
+        updateState { it.withAgentDialSnapshot(incoming, id, result, timestamp) }
+        pumpAgentDial()
+    }
+
+    private fun receiveAgentDialRejection(message: JsonObject) {
+        val id = (message["requestId"] as? JsonPrimitive)?.contentOrNull ?: return
+        val structured = if (message["type"]?.jsonPrimitive?.contentOrNull == "agent.enablement.review") parseAgentDialReview(message["review"] as? JsonObject) else null
+        val code = (message["code"] as? JsonPrimitive)?.contentOrNull
+        updateState { it.withAgentDialRejection(id, structured, code) }
+        pumpAgentDial()
+    }
+
+    fun refreshAgentExtensions() {
+        val id = "agent-extensions:${UUID.randomUUID()}"
+        val owner = generation
+        updateState { state ->
+            if (!state.e2eReady || !state.agentExtensions.available || state.agentExtensions.requestId != null) state
+            else state.copy(agentExtensions = state.agentExtensions.copy(requestId = id, notice = null))
+        }
+        if (mutableState.value.agentExtensions.requestId != id) return
+        val payload = buildJsonObject {
+            put("type", "agent.extensions.read")
+            put("requestId", id)
+            put("protocolVersion", PROTOCOL_VERSION)
+        }
+        sendAgentExtensionPayload(id, owner, payload)
+    }
+
+    fun toggleExtensionMcp(serverId: String, target: String, enabled: Boolean) {
+        val id = "agent-extensions:${UUID.randomUUID()}"
+        val owner = generation
+        var expectedRev: Long? = null
+        updateState { state ->
+            val rev = state.agentExtensions.snapshot?.revision
+            if (!state.e2eReady || !state.agentExtensions.available || state.agentExtensions.requestId != null || rev == null) state
+            else {
+                expectedRev = rev
+                state.copy(agentExtensions = state.agentExtensions.copy(requestId = id, notice = null))
+            }
+        }
+        val rev = expectedRev ?: return
+        if (mutableState.value.agentExtensions.requestId != id) return
+        val payload = buildJsonObject {
+            put("type", "agent.extensions.mcp.toggle")
+            put("requestId", id)
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("serverId", serverId)
+            put("target", target)
+            put("enabled", enabled)
+            put("expectedRevision", rev)
+        }
+        sendAgentExtensionPayload(id, owner, payload)
+    }
+
+    fun toggleExtensionSkill(skillId: String, target: String, enabled: Boolean) {
+        val id = "agent-extensions:${UUID.randomUUID()}"
+        val owner = generation
+        var expectedRev: Long? = null
+        updateState { state ->
+            val rev = state.agentExtensions.snapshot?.revision
+            if (!state.e2eReady || !state.agentExtensions.available || state.agentExtensions.requestId != null || rev == null) state
+            else {
+                expectedRev = rev
+                state.copy(agentExtensions = state.agentExtensions.copy(requestId = id, notice = null))
+            }
+        }
+        val rev = expectedRev ?: return
+        if (mutableState.value.agentExtensions.requestId != id) return
+        val payload = buildJsonObject {
+            put("type", "agent.extensions.skill.toggle")
+            put("requestId", id)
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("skillId", skillId)
+            put("target", target)
+            put("enabled", enabled)
+            put("expectedRevision", rev)
+        }
+        sendAgentExtensionPayload(id, owner, payload)
+    }
+
+    fun resyncAgentExtensions(target: String? = null) {
+        val id = "agent-extensions:${UUID.randomUUID()}"
+        val owner = generation
+        var expectedRev: Long? = null
+        updateState { state ->
+            val rev = state.agentExtensions.snapshot?.revision
+            if (!state.e2eReady || !state.agentExtensions.available || state.agentExtensions.requestId != null || rev == null) state
+            else {
+                expectedRev = rev
+                state.copy(agentExtensions = state.agentExtensions.copy(requestId = id, notice = null))
+            }
+        }
+        val rev = expectedRev ?: return
+        if (mutableState.value.agentExtensions.requestId != id) return
+        val payload = buildJsonObject {
+            put("type", "agent.extensions.resync")
+            put("requestId", id)
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("expectedRevision", rev)
+            if (!target.isNullOrBlank()) put("target", target)
+        }
+        sendAgentExtensionPayload(id, owner, payload)
+    }
+
+    private fun sendAgentExtensionPayload(id: String, owner: Int, payload: JsonObject) {
+        fun fail() {
+            if (owner != generation || mutableState.value.agentExtensions.requestId != id) return
+            updateState { state ->
+                if (state.agentExtensions.requestId != id) state
+                else state.copy(agentExtensions = state.agentExtensions.copy(
+                    requestId = null,
+                    notice = L10n.tr("扩展设置尚未确认，请重试"),
+                ))
+            }
+        }
+        if (!relay.sendReadyDeviceMessage(payload) { owner == generation && mutableState.value.agentExtensions.requestId == id }) fail()
+        else scope.launch { delay(10_000); fail() }
+    }
+
+    private fun receiveAgentExtensions(message: JsonObject) {
+        val type = (message["type"] as? JsonPrimitive)?.contentOrNull
+        val id = (message["requestId"] as? JsonPrimitive)?.contentOrNull
+        val status = (message["status"] as? JsonPrimitive)?.contentOrNull
+        val noticeMsg = (message["message"] as? JsonPrimitive)?.contentOrNull
+        val incoming = parseAgentExtensionsSnapshot(message["snapshot"] as? JsonObject) ?: return
+        if (type == "agent.extensions.result" && status !in setOf("applied", "conflict", "unchanged")) return
+        updateState { state ->
+            state.copy(agentExtensions = state.agentExtensions.withSnapshot(incoming, id, status, noticeMsg))
+        }
+    }
+
+    private fun receiveAgentExtensionsError(message: JsonObject) {
+        val id = (message["requestId"] as? JsonPrimitive)?.contentOrNull ?: return
+        val detail = (message["message"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("无法读取或保存扩展设置")
+        updateState { state ->
+            if (state.agentExtensions.requestId != id) state
+            else state.copy(agentExtensions = state.agentExtensions.copy(requestId = null, notice = detail))
+        }
+    }
+
     private val reducer = RelayReducer(publishHome = false)
     private val notifier = stores.notifier
     private val replyCompletionObserver = ReplyCompletionObserver()
@@ -303,7 +573,6 @@ internal class HostConnection(
             deviceId = initial.deviceId,
             hostId = initial.hostId,
             hostName = initial.hostName,
-            relayTransportMode = savedRelayMode(),
         ),
     )
     val state: StateFlow<RemoteState> = mutableState.asStateFlow()
@@ -334,7 +603,6 @@ internal class HostConnection(
     private var modelInterests = ModelInterests()
     @Volatile private var preferCompactState = true
     /** ADR-0076: filtered device.ready answered with `device.features`; applied only if no full view follows. */
-    @Volatile private var pendingFilteredReady: String? = null
     @Volatile private var expectedMessageDisplayVersion: Int? = null
     @Volatile private var preferDeltaState = true
     private val menuOptions = MenuOptionsLoader()
@@ -499,6 +767,7 @@ internal class HostConnection(
             val restored = loadHostCache {
                 val cached = RemoteState(hostId = pairing.hostId,
                     sessions = sessionCatalogStore.load(device, pairing.hostId).associateBy(SessionCatalogEntry::sessionId),
+                    lastDownloadBrowserPath = stores.downloadBrowserPaths.load(hostId),
                     downloads = artifactDownloadStore.load()
                         .filter { it.hostId == pairing.hostId || it.hostId == null && it.transferRuntimeId == pairing.hostId }
                         .associateBy(ArtifactDownload::taskId),
@@ -513,7 +782,8 @@ internal class HostConnection(
             // construction (the cache load above resumes on a later dispatch).
             launchJournalJob = scope.launch(Dispatchers.Default) { configuredLaunchJournal.changes.collect { updateState { it } } }
             updateState { current -> current.copy(sessions = restored.sessions + current.sessions,
-                downloads = restored.downloads + current.downloads, uploads = restored.uploads + current.uploads) }
+                downloads = restored.downloads + current.downloads, uploads = restored.uploads + current.uploads,
+                lastDownloadBrowserPath = restored.lastDownloadBrowserPath) }
             cacheReady = true
             scheduleSessionCatalogSave()
             // Warm only a few local previews. This is deliberately independent from the network
@@ -762,7 +1032,7 @@ internal class HostConnection(
             updateState { state ->
                 val merged = if (rows.isEmpty()) state.sessions else state.sessions + rows.associate { entry ->
                     val prior = state.sessions[entry.sessionId]
-                    entry.sessionId to entry.copy(hasHistoryCache = prior?.hasHistoryCache == true, cachedDisplayName = prior?.cachedDisplayName)
+                    entry.sessionId to mergeSessionCatalogEntry(prior, entry)
                 }
                 state.copy(catalogQuery = result, sessions = merged)
             }
@@ -844,6 +1114,30 @@ internal class HostConnection(
      *
      * 页由 Host 从窗口里最旧一条开始给；`cursor` 只在继续读更早的页时带上。
      */
+    fun refreshHostResources() {
+        val current = mutableState.value
+        if (!current.e2eReady || current.connection != RelayConnection.ONLINE || current.hostId.isNullOrBlank()) return
+        val req = buildHostResourcesReadPayload(PROTOCOL_VERSION, connectionRequestId())
+        updateState { it.copy(hostResourcesLoading = true) }
+        if (!relay.sendDeviceMessage(req)) {
+            updateState { it.copy(hostResourcesLoading = false) }
+        }
+    }
+
+    fun runHostResourceAction(action: JsonObject) {
+        val current = mutableState.value
+        if (!current.e2eReady || current.connection != RelayConnection.ONLINE || current.hostId.isNullOrBlank()) return
+        val req = buildHostResourcesActionPayload(PROTOCOL_VERSION, action, connectionRequestId())
+        updateState { it.copy(hostResourceActionBusy = true, hostResourceError = null) }
+        if (!relay.sendDeviceMessage(req)) {
+            updateState { it.copy(hostResourceActionBusy = false, hostResourceError = L10n.tr("操作未完成，请稍后重试")) }
+        }
+    }
+
+    fun clearHostResourceError() {
+        updateState { it.copy(hostResourceError = null) }
+    }
+
     fun refreshDiagnostics(cursor: String? = null) {
         val current = mutableState.value
         if (current.connection != RelayConnection.ONLINE || current.hostId.isNullOrBlank()) return
@@ -866,12 +1160,259 @@ internal class HostConnection(
     /** Reconcile provider summaries on demand while preserving the connection's other domains. */
     fun refreshProviderModel() = refreshHostModel(listOf("providers"), force = true)
 
+    private val importDelivery = ExternalImportDelivery()
+    private class ImportUpload(
+        val task: UploadTask, val channel: Any, val current: () -> Boolean,
+        val result: CompletableDeferred<String?> = CompletableDeferred(),
+    ) {
+        @Volatile var uploadId: String? = null
+        @Volatile var activity = SystemClock.elapsedRealtime()
+        val reading = AtomicBoolean(false)
+    }
+    private class ImportWait(
+        val attempt: ExternalImportAttempt, val target: ExternalImportTarget, val query: Boolean,
+        val reply: CompletableDeferred<ExternalImportReceipt> = CompletableDeferred(),
+    )
+    @Volatile private var importUpload: ImportUpload? = null
+    @Volatile private var importWait: ImportWait? = null
+
+    private class ImportLaunchWait(val launch: ExternalImportLaunch, val requestId: String, val query: Boolean,
+        val reply: CompletableDeferred<ImportLaunchResult> = CompletableDeferred())
+    @Volatile private var importLaunchWait: ImportLaunchWait? = null
+    private val importLaunchGate = Mutex()
+
+    internal fun canLaunchExternalImport(): Boolean = shouldConnect && mutableState.value.let {
+        it.sessionConfigurationSupported && it.canOperateSessions && it.homeDirectoryReceived
+    } && relay.externalImportChannel() != null
+
+    suspend fun launchImport(batch: ExternalImportBatch, inbox: ExternalImportStore, agent: String, cwd: String, instruction: String,
+                             phase: (ImportPhase) -> Unit = {}) = withContext(Dispatchers.IO) {
+        if (!importLaunchGate.tryLock()) reject(ImportProblem.BUSY)
+        try {
+            val channel = relay.externalImportChannel() ?: reject(ImportProblem.HOST_UPGRADE)
+            if (!canLaunchExternalImport()) reject(ImportProblem.HOST_UPGRADE)
+            val state = mutableState.value
+            val config = state.sessionConfiguration
+            val snapshot = config.snapshot ?: reject(ImportProblem.LAUNCH_CONFIGURATION)
+            if (!state.allowsAgentSource(agent) || config.requestId != null || config.error != null || snapshot.agentKind != agent || snapshot.cwd != cwd ||
+                agent !in (state.launchableAgents ?: state.supportedAgents).orEmpty()) reject(ImportProblem.LAUNCH_CONFIGURATION)
+            val launch = ExternalImportLaunch("import-launch:" + UUID.randomUUID(), hostId, externalImportPairingKey(pairing),
+                pairing.hostName ?: hostId, agent, cwd, instruction)
+            externalImportMessage(batch.text, instruction, L10n.tr("请查看附件。"), L10n.tr("导入的内容："))
+            inbox.reserveLaunch(batch.id, launch)
+            val current = mutableState.value
+            if (!matchesImportLaunch(launch) || relay.externalImportChannel() !== channel || current.agentModelEpoch != state.agentModelEpoch ||
+                !current.allowsAgentSource(agent) || current.sessionConfiguration != config) {
+                inbox.failLaunch(batch.id, launch.id)
+                reject(ImportProblem.LAUNCH_CONFIGURATION)
+            }
+            continueImportLaunch(batch, inbox, launch, requestImportLaunch(launch, channel, snapshot), phase)
+        } finally { importLaunchGate.unlock() }
+    }
+
+    suspend fun recoverImportLaunch(batch: ExternalImportBatch, inbox: ExternalImportStore, phase: (ImportPhase) -> Unit = {}) = withContext(Dispatchers.IO) {
+        if (!importLaunchGate.tryLock()) reject(ImportProblem.BUSY)
+        try {
+            val launch = batch.launch ?: reject(ImportProblem.TARGET_UNAVAILABLE)
+            if (launch.failed || batch.attempt != null || !matchesImportLaunch(launch)) reject(ImportProblem.TARGET_UNAVAILABLE)
+            val channel = relay.externalImportChannel() ?: reject(ImportProblem.HOST_UPGRADE)
+            continueImportLaunch(batch, inbox, launch, requestImportLaunch(launch, channel, null), phase)
+        } finally { importLaunchGate.unlock() }
+    }
+
+    private fun matchesImportLaunch(launch: ExternalImportLaunch) =
+        hostId == launch.hostId && externalImportPairingKey(pairing) == launch.pairingKey && canLaunchExternalImport()
+
+    private suspend fun continueImportLaunch(batch: ExternalImportBatch, inbox: ExternalImportStore, launch: ExternalImportLaunch,
+                                             result: ImportLaunchResult, phase: (ImportPhase) -> Unit) {
+        if (result == ImportLaunchResult.Failed) { inbox.failLaunch(batch.id, launch.id); return }
+        if (result !is ImportLaunchResult.Ready || !matchesImportLaunch(launch)) return
+        val bound = inbox.bindLaunch(batch.id, launch, result.sessionId)
+        val target = checkNotNull(bound.destination?.target)
+        repeat(50) {
+            if (!matchesImportLaunch(launch)) return
+            val runtime = importRuntime(target)
+            if (runtime != null && (runtime.agentKind ?: mutableState.value.sessions[target.sessionId]?.agentKind ?: "pi") == launch.agent) {
+                deliverImport(bound, inbox, launch.instruction, phase)
+                return
+            }
+            delay(100)
+        }
+        reject(ImportProblem.TARGET_UNAVAILABLE)
+    }
+
+    private suspend fun requestImportLaunch(launch: ExternalImportLaunch, channel: Any, config: SessionConfigurationSnapshot?): ImportLaunchResult {
+        val request = "import-launch:" + UUID.randomUUID()
+        val wait = ImportLaunchWait(launch, request, config == null)
+        importLaunchWait = wait
+        try {
+            if (!relay.sendExternalImport(buildJsonObject {
+                put("type", if (config == null) "session.launch.read" else "session.launch"); put("protocolVersion", PROTOCOL_VERSION)
+                put("requestId", request); put("launchId", launch.id)
+                if (config != null) {
+                    put("agentKind", launch.agent); put("cwd", launch.cwd); put("binding", config.binding)
+                    put("revision", config.revision); put("values", config.values.payload())
+                    put("spawnMode", mutableState.value.sessionSpawnMode(null))
+                }
+            }, channel)) return ImportLaunchResult.Unconfirmed
+            val start = SystemClock.elapsedRealtime()
+            val window = if (config == null) 20_000L else 90_000L
+            while (relay.externalImportChannel() === channel && SystemClock.elapsedRealtime() - start < window) {
+                withTimeoutOrNull(250) { wait.reply.await() }?.let { return it }
+            }
+            return ImportLaunchResult.Unconfirmed
+        } finally { importLaunchWait = null }
+    }
+
+    private fun importPairingReady(target: ExternalImportTarget): Boolean {
+        val state = mutableState.value
+        return shouldConnect && target.hostId == hostId && target.pairingKey == externalImportPairingKey(pairing) &&
+            state.canOperateSessions && state.homeDirectoryReceived
+    }
+
+    private fun importRuntime(target: ExternalImportTarget): RuntimeSummary? = if (importPairingReady(target)) {
+        mutableState.value.externalImportRuntimes().firstOrNull { it.sessionId == target.sessionId && it.cwd == target.cwd }
+    } else null
+
+    suspend fun deliverImport(batch: ExternalImportBatch, inbox: ExternalImportStore, instruction: String?,
+                              phase: (ImportPhase) -> Unit = {}) = withContext(Dispatchers.IO) {
+        val target = batch.destination?.target ?: reject(ImportProblem.TARGET_UNAVAILABLE)
+        val connection = generation
+        val epoch = mutableState.value.agentModelEpoch
+        val channel = relay.externalImportChannel()
+        fun paired() = generation == connection && importPairingReady(target)
+        fun capable() = paired() && channel != null && relay.externalImportChannel() === channel
+        fun current() = if (paired() && epoch == mutableState.value.agentModelEpoch) importRuntime(target) else null
+        if (instruction == null) {
+            importDelivery.check(batch, inbox, ::capable) { attempt, _ -> waitForExternalImport(attempt, target, channel!!, null) }
+        } else {
+            importDelivery.send(batch, inbox, instruction, ::current, ::capable,
+                upload = { source, id -> uploadExternalImport(source, target, id, channel!!) { capable() && current()?.runtimeId == id } },
+                request = { attempt, command -> waitForExternalImport(attempt, target, channel!!, command) }, phase = phase)
+        }
+    }
+
+    private suspend fun uploadExternalImport(source: ImportUploadSource, target: ExternalImportTarget, runtimeId: String,
+                                             channel: Any, current: () -> Boolean): String {
+        val hash = ArtifactUploadStore.inspectImport(source)
+        if (!current()) reject(ImportProblem.TARGET_UNAVAILABLE)
+        val task = UploadTask(taskId = "import:" + UUID.randomUUID(), runtimeId = runtimeId, hostId = hostId, sourceUri = "",
+            displayName = source.metadata.name, size = source.metadata.bytes, sha256 = hash, directory = uploadDirectoryFor(target.cwd, hash))
+        val transfer = ImportUpload(task, channel, current)
+        artifactUploadStore.registerImport(task, source.file)
+        importUpload = transfer
+        var verified = false
+        try {
+            if (!relay.sendExternalImport(buildJsonObject {
+                put("type", "file.upload.init"); put("protocolVersion", PROTOCOL_VERSION); put("requestId", task.taskId)
+                put("runtimeId", runtimeId); put("directory", task.directory); put("fileName", task.displayName)
+                put("sha256", task.sha256); put("size", task.size); put("importTarget", target.wire())
+            }, channel)) reject(ImportProblem.TARGET_UNAVAILABLE)
+            while (current() && SystemClock.elapsedRealtime() - transfer.activity < 30_000) {
+                withTimeoutOrNull(250) { transfer.result.await() ?: reject(ImportProblem.UPLOAD_FAILED) }?.let {
+                    verified = true
+                    return it
+                }
+            }
+            reject(ImportProblem.UPLOAD_FAILED)
+        } finally {
+            importUpload = null
+            if (!verified) transfer.uploadId?.let { relay.cancelExternalImport(it, channel) }
+            artifactUploadStore.releaseImport(task.taskId)
+        }
+    }
+
+    private suspend fun waitForExternalImport(attempt: ExternalImportAttempt, target: ExternalImportTarget,
+                                              channel: Any, command: JsonObject?): ExternalImportReceipt {
+        val wait = ImportWait(attempt, target, command == null)
+        importWait = wait
+        try {
+            if (!relay.sendExternalImport(attempt.wire(target, command), channel)) return ExternalImportReceipt.UNCONFIRMED
+            val elapsed = SystemClock.elapsedRealtime()
+            val timeout = if (wait.query) 10_000L else 65_000L
+            while (relay.externalImportChannel() === channel && SystemClock.elapsedRealtime() - elapsed < timeout) {
+                withTimeoutOrNull(250) { wait.reply.await() }?.let { return it }
+            }
+            return ExternalImportReceipt.UNCONFIRMED
+        } finally { importWait = null }
+    }
+
+    /** Consumes only scoped replies; legacy composer uploads keep their original handler. */
+    private fun consumeExternalImport(message: JsonObject): Boolean {
+        if (message.containsKey("protocolVersion") && supportedProtocolVersion(message["protocolVersion"]) == null) return false
+        val type = message.importString("type") ?: return false
+        if (type == "session.launch.result" || type == "protocol.error") {
+            val requestId = message.importString("requestId")
+            if (requestId?.startsWith("import-launch:") == true) {
+                importLaunchWait?.takeIf { it.requestId == requestId }?.let { wait ->
+                    wait.launch.result(message, wait.query)?.let(wait.reply::complete)
+                }
+                return true
+            }
+        }
+        val wait = importWait
+        if (wait != null) {
+            val (ours, receipt) = importReceiptFor(message, wait.attempt, wait.target, wait.query)
+            if (ours) { if (receipt != null) wait.reply.complete(receipt); return true }
+        } else if (type == "external-import.result") return true
+        if (!type.startsWith("file.upload.") && type != "protocol.error") return false
+        val upload = importUpload
+        val id = message.importString("uploadId")
+        val requestId = message.importString("requestId")
+        if (upload == null || (requestId != upload.task.taskId && (id == null || id != upload.uploadId))) {
+            if (requestId?.startsWith("import:") != true) return false
+            // The user may have left while the ready receipt was still in flight.
+            if (type == "file.upload.ready" && id != null) {
+                relay.externalImportChannel()?.let { relay.cancelExternalImport(id, it) }
+            }
+            return true
+        }
+        val task = upload.task
+        fun num(key: String) = (message[key] as? JsonPrimitive)?.longOrNull
+        if (!upload.current() || upload.result.isCompleted) {
+            if (type == "file.upload.ready" && id != null) relay.cancelExternalImport(id, upload.channel)
+            return true
+        }
+        when (type) {
+            "file.upload.ready" -> {
+                val size = num("receivedBytes")
+                if (requestId != task.taskId || upload.uploadId != null || id.isNullOrBlank() || id.length > 256 || size == null || size !in 0L..task.size) {
+                    upload.result.complete(null)
+                } else { upload.uploadId = id; upload.activity = SystemClock.elapsedRealtime() }
+            }
+            "file.upload.read" -> {
+                val offset = num("offset") ?: return true
+                val length = num("length") ?: return true
+                if (id == null || upload.uploadId != id || offset !in 0L..task.size || length !in 1..1_048_576L || length > task.size - offset ||
+                    !upload.reading.compareAndSet(false, true)) return true
+                upload.activity = SystemClock.elapsedRealtime()
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        if (importUpload !== upload || !upload.current()) return@launch
+                        val bytes = artifactUploadStore.read(task.taskId, offset, length.toInt())
+                        if (bytes.size.toLong() != length) upload.result.complete(null)
+                        else if (importUpload === upload && upload.current()) relay.sendUploadChunk(task.runtimeId, id, offset, bytes, upload.channel)
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { upload.result.complete(null) }
+                    finally { upload.reading.set(false) }
+                }
+            }
+            "file.upload.progress" -> if (id != null && id == upload.uploadId && num("receivedBytes")?.let { it in 0L..task.size } == true)
+                upload.activity = SystemClock.elapsedRealtime()
+            "file.upload.finished" -> if (id != null && id == upload.uploadId) upload.result.complete(task.verifiedImportPath(message))
+            "file.upload.failed", "protocol.error" -> upload.result.complete(null)
+        }
+        return true
+    }
+
     /** ADR-0049 §6.4 `archive`：卡片立即移到目标列表；回执、断线、期限与核对全部交给账本（替代原 30 秒超时）。 */
     fun setSessionArchived(sessionId: String, archived: Boolean) {
         val state = mutableState.value
+        if (sessionId.startsWith("$AGY_KIND:") || isCodexCatalogId(sessionId) && !state.unifiedCodexHistory) return
         val entry = state.sessions[sessionId] ?: return
         val agentKind = entry.agentKind ?: return
-        if (isKimiCode(agentKind, sessionId) && !state.kimiCodeSupported) return
+        if (!state.supportsKimiCode(agentKind, sessionId)) return
+        if (agentKind == "openclaw" && !state.openClawNegotiated) return
         if (state.connection != RelayConnection.ONLINE || state.hostId.isNullOrBlank()) {
             updateState { it.sessionFailure(sessionId, L10n.tr("尚未连接到电脑，连接建立后才能操作会话")) }
             return
@@ -899,11 +1440,20 @@ internal class HostConnection(
         updateState { it.ledgerWritten(requestId, System.currentTimeMillis()) }
     }
 
+    // An IO reply must either save before shutdown (and unpair cleanup), or not write at all.
+    private val downloadBrowserWriteLock = Any()
+
+    fun openDownloadBrowser() = browseDownloadDirectory(mutableState.value.lastDownloadBrowserPath?.takeIf(String::isNotEmpty))
+    fun browseDownloadDirectory(path: String?) = browseSessions(path, forDownload = true)
+
     /** 新建会话与下载共用的只读浏览。path 为空返回盘符 / 根。 */
-    fun browseSessions(path: String? = null) {
+    fun browseSessions(path: String? = null) = browseSessions(path, forDownload = false)
+
+    private fun browseSessions(path: String?, forDownload: Boolean) {
+        if (!shouldConnect) return
         val requestId = UUID.randomUUID().toString()
-        val current = mutableState.value.sessionBrowse
-        sendSessionPayload(
+        val current = mutableState.value.sessionBrowse?.takeIf { it.forDownload == forDownload }
+        val sent = sendSessionPayload(
             requestId = requestId,
             payload = buildJsonObject {
                 put("type", "session.browse")
@@ -919,11 +1469,13 @@ internal class HostConnection(
                         parent = current?.takeIf { state -> state.path == path }?.parent,
                         entries = current?.takeIf { state -> state.path == path }?.entries ?: emptyList(),
                         isLoading = true,
+                        forDownload = forDownload,
                     ),
                 )
             },
-            rollback = { it.copy(sessionBrowse = current) },
+            rollback = { if (it.sessionBrowse?.requestId == requestId) it.copy(sessionBrowse = current) else it },
         )
+        if (!sent) return
         scope.launch {
             delay(15_000)
             updateState { state ->
@@ -936,26 +1488,39 @@ internal class HostConnection(
     }
 
     /** 浏览器下钻到子目录（name 拼到当前 path 上，根层级的 name 本身就是完整路径）。 */
-    fun browseInto(name: String) {
+    fun browseInto(name: String, forDownload: Boolean = false) {
         val browse = mutableState.value.sessionBrowse ?: return
-        if (browse.isLoading || browse.entries.none { it.name == name && it.isDir }) return
-        browseSessions(remoteBrowsePath(browse.path, name))
+        if (browse.forDownload != forDownload || browse.isLoading || browse.error != null || browse.entries.none { it.name == name && it.isDir }) return
+        browseSessions(remoteBrowsePath(browse.path, name), forDownload)
     }
 
-    fun browseUp() {
+    fun browseUp(forDownload: Boolean = false) {
         val browse = mutableState.value.sessionBrowse ?: return
-        browseSessions(browse.parent?.takeIf(String::isNotBlank))
+        if (browse.forDownload != forDownload || browse.isLoading) return
+        browseSessions(browse.parent?.takeIf(String::isNotBlank), forDownload)
     }
 
-    fun dismissBrowse() {
-        updateState { it.copy(sessionBrowse = null) }
+    fun dismissBrowse(forDownload: Boolean = false) {
+        updateState { state ->
+            if (state.sessionBrowse?.forDownload == forDownload) state.copy(sessionBrowse = null) else state
+        }
     }
 
     /** L1：继续已有会话——cwd 与 agentKind 都来自会话记录，手机只需要 sessionId。 */
-    fun activateSession(sessionId: String) {
+    fun activateSession(sessionId: String, requestedMode: String? = null) {
         val state = mutableState.value
-        val kimi = isKimiCode(state.sessions[sessionId]?.agentKind, sessionId)
-        if (kimi && !state.kimiCodeSupported) return
+        val unified = isCodexCatalogId(sessionId)
+        if (unified && !state.unifiedCodexHistory) return
+        if (unified && requestedMode == null) {
+            state.runtimes.values.singleOrNull { it.codexCatalogId == sessionId }?.let { selectRuntime(it.runtimeId); return }
+        }
+        val modes = if (unified) state.codexResumeModes(sessionId) else emptyList()
+        val mode = requestedMode ?: modes.singleOrNull()
+        if (unified && mode !in modes) return
+        val kimiKind = kimiKind(state.sessions[sessionId]?.agentKind, sessionId)
+        val kimi = kimiKind != null
+        if (!state.supportsKimiCode(kimiKind, sessionId)) return
+        if ((sessionId.startsWith("openclaw:") && !state.openClawNegotiated) || (sessionId.startsWith("$AGY_KIND:") && !state.agyNegotiated)) return
         mutableState.value.codexProviderMismatch(sessionId)?.let { reason ->
             updateState { it.sessionFailure(sessionId, reason) }
             return
@@ -967,8 +1532,8 @@ internal class HostConnection(
         activateTarget(buildJsonObject {
             put("type", "resume")
             put("sessionId", sessionId)
-            (if (kimi) KIMI_CODE_KIND else state.sessions[sessionId]?.agentKind)?.let { put("agentKind", it) }
-        }, kimiSpawnMode(if (kimi) KIMI_CODE_KIND else null, "tui"))
+            (if (unified) "codex" else kimiKind ?: state.sessions[sessionId]?.agentKind)?.let { put("agentKind", it) }
+        }, if (unified) "auto" else if (kimi) "headless" else null, mode)
     }
 
     private fun validateNewSessionTarget(expectedHostId: String?): Boolean {
@@ -978,15 +1543,12 @@ internal class HostConnection(
     }
 
     /** L2：在指定目录新建会话（agentKind = pi | codex）。 */
-    /** [spawnMode] overrides the default `tui`; the UI-02 capture harness asks for `headless`. */
-    fun createSession(agentKind: String, cwd: String, expectedHostId: String?, spawnMode: String = "tui"): Boolean {
-        if (!mutableState.value.sessionConfigurationSupported && (!configuredLaunchJournal.isLoaded || configuredLaunchJournal.snapshot != null)) {
-            updateState { it.copy(sessionConfiguration = it.sessionConfiguration.copy(agentKind = agentKind, cwd = cwd,
-                launchError = L10n.tr("请先核对上一次启动及首句结果"), waitingForLaunchJournal = true)) }; return false
-        }
+    /** [spawnMode] overrides the Host-negotiated default; the UI-02 capture harness asks for `headless`. */
+    fun createSession(agentKind: String, cwd: String, expectedHostId: String?, spawnMode: String? = null): Boolean {
+        if (agentKind == "openclaw" && !mutableState.value.canLaunchOpenClaw() || agentKind == AGY_KIND && !mutableState.value.canLaunchAgy()) return false
         if (!validateNewSessionTarget(expectedHostId)) return false
-        if (agentKind == KIMI_CODE_KIND) return createConfiguredSession(agentKind, cwd, "headless")
-        if (mutableState.value.sessionConfigurationSupported && spawnMode != "headless") return createConfiguredSession(agentKind, cwd, spawnMode)
+        if (agentKind in setOf("openclaw", KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_KIND)) return createConfiguredSession(agentKind, cwd, "headless") != null
+        if (mutableState.value.supportsSessionConfiguration(agentKind) && spawnMode != "headless") return createConfiguredSession(agentKind, cwd, spawnMode) != null
         return activateTarget(buildJsonObject {
             put("type", "new")
             put("agentKind", agentKind)
@@ -994,7 +1556,10 @@ internal class HostConnection(
         }, spawnMode)
     }
 
-    private fun activateTarget(target: JsonObject, spawnMode: String = "tui"): Boolean {
+    private fun activateTarget(target: JsonObject, spawnMode: String? = null, codexLaunchMode: String? = null): Boolean {
+        val state = mutableState.value
+        val kind = codexLaunchMode?.let(::codexModeKind) ?: (target["agentKind"] as? JsonPrimitive)?.contentOrNull
+        if (kind != null && !state.allowsAgentSource(kind) || codexLaunchMode != null && !state.unifiedCodexHistory) return false
         lastSessionRestorer.cancel()
         val requestId = UUID.randomUUID().toString()
         // ADR-0049 §6.8：立即进入该会话的聊天页并显示“启动中”，草稿和消息先归属启动请求。
@@ -1004,25 +1569,17 @@ internal class HostConnection(
             ?: fields["cwd"]?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\')?.ifBlank { null } ?: L10n.tr("新会话")
         val sent = sendSessionPayload(
             requestId = requestId,
-            payload = buildJsonObject {
-                put("type", "session.activate")
-                put("protocolVersion", PROTOCOL_VERSION)
-                put("requestId", requestId)
-                put("target", target)
-                // 明确要「有头」。`auto` 会把判定交给电脑侧的启发式（Windows 上看
-                // SESSIONNAME），而从服务、计划任务或 IDE 内部启动的 Host 根本没有它，
-                // 结果是一律降级成无窗口——那样手机就永远要不到窗口了。电脑侧探不到
-                // 开窗入口时会报启动失败，不把明确的有头请求改成无头。
-                put("spawnMode", spawnMode)
-            },
-            register = { it.copy(
+            payload = state.sessionActivationRequest(requestId, target, spawnMode, codexLaunchMode),
+            register = {
+                detachConfiguredLaunchSelection(it)
+                it.copy(
                 sessionActivateRequests = it.sessionActivateRequests + requestId,
                 sessionActivateTargets = if (target["type"]?.jsonPrimitive?.contentOrNull == "resume") {
-                    target["sessionId"]?.jsonPrimitive?.contentOrNull?.let { id -> mapOf(requestId to id) } ?: emptyMap()
-                } else emptyMap(),
+                    target["sessionId"]?.jsonPrimitive?.contentOrNull?.let { id -> it.sessionActivateTargets + (requestId to id) } ?: it.sessionActivateTargets
+                } else it.sessionActivateTargets,
                 activatedSessionToOpen = null,
                 sessionConfiguration = if (fields["type"] == "new") it.sessionConfiguration.copy(launchError = null, waitingForLaunchJournal = false) else it.sessionConfiguration,
-            ).createLaunch(requestId, fields, title, System.currentTimeMillis()).first },
+            ).createLaunch(requestId, fields, title, System.currentTimeMillis(), spawnModeOverride = spawnMode, codexLaunchMode = codexLaunchMode).first },
             rollback = { it.copy(
                 sessionActivateRequests = it.sessionActivateRequests - requestId,
                 sessionActivateTargets = it.sessionActivateTargets - requestId,
@@ -1035,47 +1592,84 @@ internal class HostConnection(
         // V13 / ADR-0049 §6.8：恢复已有会话时，启动页先显示本地缓存的历史，会话上线后由真实会话接替。
         val pairedDevice = device
         if (sent && resumed != null && pairedDevice != null && mutableState.value.sessions[resumed]?.hasHistoryCache == true &&
-            mutableState.value.sessionGraphs[resumed] == null) {
+            mutableState.value.sessionGraphForSession(resumed) == null) {
             scope.launch(Dispatchers.IO) { loadCachedSessionGraph(pairedDevice, resumed) }
         }
         return sent
     }
 
-    fun canAbandonConfiguredLaunch(requestId: String): Boolean = mutableState.value.launching
-        ?.takeIf { it.requestId == requestId }?.canAbandonConfiguredLaunch(configuredLaunchId) == true
+    internal fun recoveredLaunchDraft(id: String): RecoveredLaunchDraft? = configuredLaunchJournal.snapshot(id)?.recoveredLaunchDraft()
 
-    /** Explicitly stop waiting after an uncertain launch; never infer that its native TUI is gone. */
-    fun abandonConfiguredLaunch(): String? {
-        val saved = configuredLaunchJournal.snapshot ?: return null
-        val id = saved["launchId"]?.jsonPrimitive?.contentOrNull ?: return null
-        val launch = mutableState.value.launching?.takeIf { it.requestId == id } ?: return null
-        if (!launch.canAbandonConfiguredLaunch(id)) return null
-        if (configuredLaunchJournal.update(id) { null } == null) return null
-        val firstId = saved["firstMessageId"]?.jsonPrimitive?.contentOrNull
-        updateState { it.abandonConfiguredLaunchState(id, firstId) }
-        firstId?.let { messageId -> scope.launch(Dispatchers.IO) { draftStore.removeWaiting(messageId) } }
-        return saved["firstMessage"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    fun reviewPreviousLaunch() {
+        var opened: String? = null
+        updateState { current ->
+            val id = configuredLaunchJournal.pending.firstNotNullOfOrNull { record ->
+                record["launchId"]?.jsonPrimitive?.contentOrNull?.takeIf { current.launch(it)?.following != true }
+            } ?: return@updateState current
+            val saved = configuredLaunchJournal.snapshot(id) ?: return@updateState current
+            if (!configuredLaunchJournal.acceptsResult(id)) return@updateState current
+            if (current.launching?.requestId != id) detachConfiguredLaunchSelection(current)
+            opened = id
+            current.restoreConfiguredLaunchRecord(id, saved, System.currentTimeMillis(), show = true)
+        }
+        opened?.let(::recoverConfiguredLaunch)
+    }
+
+    fun canAbandonConfiguredLaunch(requestId: String): Boolean = mutableState.value.launch(requestId)
+        ?.canAbandonConfiguredLaunch(configuredLaunchJournal.snapshot(requestId)?.get("launchId")?.jsonPrimitive?.contentOrNull) == true
+
+    fun isRejectedConfiguredLaunch(requestId: String): Boolean = configuredLaunchJournal.snapshot(requestId)?.isRejectedLaunch == true
+
+    /** Leave a failed launch, or explicitly stop waiting without closing a possible native session. */
+    suspend fun abandonConfiguredLaunch(id: String, mayReturnToDraft: () -> Boolean): Boolean {
+        val (write, firstId) = synchronized(stateWriterLock) {
+            val launch = mutableState.value.launchPage?.takeIf { it.requestId == id } ?: return false
+            val saved = configuredLaunchJournal.snapshot(id) ?: return false
+            if (launch.endingWait || !launch.canAbandonConfiguredLaunch(id)) return false
+            val write = configuredLaunchJournal.abandon(id) ?: return false
+            // The writer lock makes this fence and result reduction mutually exclusive.
+            mutableState.value = mutableState.value.copy(launching = launch.copy(endingWait = true))
+            write to saved["firstMessageId"]?.jsonPrimitive?.contentOrNull
+        }
+        // Leaving Compose must not cancel cleanup of a write already handed to the journal.
+        return withContext(NonCancellable) {
+            val persisted = write.await()
+            var navigate = false
+            updateState { current ->
+                if (persisted) {
+                    navigate = current.launchPage?.let { it.requestId == id && it.following } == true && shouldConnect
+                    current.retireConfiguredLaunchState(id, firstId)
+                } else current.launch(id)?.let {
+                    current.updateLaunch(it.copy(endingWait = false, failure = L10n.tr("无法保存启动恢复记录，请重试")))
+                } ?: current
+            }
+            if (persisted && firstId != null) scope.launch(Dispatchers.IO) { draftStore.removeWaiting(firstId) }
+            navigate
+        } && currentCoroutineContext().isActive && mutableState.value.selectedRuntimeId == null && mayReturnToDraft()
     }
 
     /** 启动失败或未确认后在聊天页原位重试：同一目标、新的请求（L6）。 */
     fun retryLaunch() {
         val launch = mutableState.value.launchPage ?: return
         if (launch.failure == null && !launch.unconfirmed) return
-        if (configuredLaunchJournal.snapshot?.get("rejected")?.jsonPrimitive?.booleanOrNull == true) {
-            updateState { it.copy(sessionConfiguration = it.sessionConfiguration.copy(error = L10n.tr("启动配置已失效，请返回新建卡片刷新"))) }; return
+        if (launch.configured) {
+            if (configuredLaunchJournal.acceptsResult(launch.requestId)) recoverConfiguredLaunch(launch.requestId)
+            return
         }
-        if (launch.requestId == configuredLaunchId) { recoverConfiguredLaunch(); return }
         updateState { it.copy(launching = null, sessionActivateRequests = it.sessionActivateRequests - launch.requestId) }
-        val kind = launch.target["agentKind"] ?: launch.target["sessionId"]?.takeIf { isKimiCode(null, it) }?.let { KIMI_CODE_KIND }
-        if (kind == KIMI_CODE_KIND && (!mutableState.value.kimiCodeSupported || launch.target["type"] == "new")) return
-        activateTarget(buildJsonObject { launch.target.forEach { (key, value) -> put(key, value) } }, kimiSpawnMode(kind, "tui"))
+        val kind = launch.target["agentKind"] ?: launch.target["sessionId"]?.let { kimiKind(null, it) }
+        if (!mutableState.value.supportsKimiCode(kind, launch.target["sessionId"]) && kind != null) return
+        if (kind in setOf(KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND) && launch.target["type"] == "new") return
+        activateTarget(buildJsonObject { launch.target.forEach { (key, value) -> put(key, value) } },
+            if (kind == KIMI_CODE_KIND || kind == KIMI_CODE_DESKTOP_KIND) "headless" else launch.spawnModeOverride, launch.codexLaunchMode)
     }
 
     fun loadAgentProviders(kind: String) {
         if (kind !in setOf("pi", "codex", "dsh", "claude") || mutableState.value.agentProviders.requestId != null ||
             mutableState.value.agentProviders.pendingRemovals.isNotEmpty()) return
-        updateState { it.copy(agentProviders = AgentProvidersState(kind = kind, hostId = it.hostId,
-            providers = it.agentProviders.providers.takeIf { _ -> it.agentProviders.kind == kind }.orEmpty(), loading = true)) }
+        updateState { it.copy(agentProviders = it.agentProviders.copy(kind = kind, hostId = it.hostId,
+            providers = it.agentProviders.providers.takeIf { _ -> it.agentProviders.kind == kind }.orEmpty(),
+            loading = true, error = null, notice = null)) }
         refreshProviderModel()
     }
 
@@ -1099,7 +1693,10 @@ internal class HostConnection(
             put("type", "provider.subscription"); put("protocolVersion", PROTOCOL_VERSION)
             put("requestId", request); put("kind", provider.kind); put("id", provider.id)
         })
-        if (!sent) updateState { it.failSubscriptionQuery(request, L10n.tr("配额查询未发送，请重新连接")) }
+        if (!sent) {
+            updateState { it.failSubscriptionQuery(request, L10n.tr("配额查询未发送，请重新连接")) }
+            return
+        }
         scope.launch {
             delay(45_000)
             updateState { state -> if (state.hostId == expectedHostId && state.agentProviders.quotaRequestId == request)
@@ -1130,6 +1727,29 @@ internal class HostConnection(
             return
         }
         requestAgentProviders(provider.kind, provider.id, false)
+    }
+
+    @Volatile private var voiceProviderGeneration = -1
+    private data class VoiceProviderPending(val generation: Int, val reply: kotlinx.coroutines.CompletableDeferred<JsonObject>)
+    private val voiceProviderPending = java.util.concurrent.ConcurrentHashMap<String, VoiceProviderPending>()
+
+    internal suspend fun requestVoiceProvider(action: String, provider: VoiceCleanupProvider?, model: String?, text: String?): JsonObject {
+        val current = mutableState.value
+        val requestGeneration = generation
+        check(current.e2eReady && current.connection == RelayConnection.ONLINE && voiceProviderGeneration == requestGeneration)
+        val requestId = UUID.randomUUID().toString()
+        val pending = VoiceProviderPending(requestGeneration, kotlinx.coroutines.CompletableDeferred())
+        voiceProviderPending[requestId] = pending
+        try {
+            check(generation == requestGeneration && relay.sendDeviceMessage(buildJsonObject {
+                put("type", "voice.cleanup.provider.request"); put("protocolVersion", PROTOCOL_VERSION)
+                put("requestId", requestId); put("action", action)
+                provider?.let { put("kind", it.kind); put("id", it.id) }
+                model?.let { put("model", it) }; text?.let { put("text", it) }
+            }))
+            val reply = kotlinx.coroutines.withTimeoutOrNull(17_000) { pending.reply.await() }
+            return requireNotNull(reply).also { check(generation == requestGeneration && it["error"] == null) }
+        } finally { voiceProviderPending.remove(requestId, pending) }
     }
 
     private fun requestAgentProviders(kind: String, id: String?, enabled: Boolean) {
@@ -1187,14 +1807,15 @@ internal class HostConnection(
      * which still has to serve the other Host connections.
      */
     fun shutdown() {
+        synchronized(downloadBrowserWriteLock) { shouldConnect = false }
+        browserPreview.resetConnection()
         closeToolDetail()
         closeChangeViewer()
-        shouldConnect = false
         startupJob?.cancel()
         launchJournalJob?.cancel()
         changeSummaryJob.cancel()
         homePresentationJob.cancel()
-        updateState { state -> state.sessionReads.values.filter { it.phase.active }.fold(state) { next, read ->
+        updateState { state -> state.sessionReads.values.filter { it.phase.active }.fold(state.copy(sessionBrowse = null)) { next, read ->
             next.finishHistoryRead(read.operationId, SessionReadPhase.CANCELLED)
         } }
         pairingAwaitingAccept = false
@@ -1231,6 +1852,7 @@ internal class HostConnection(
 
     /** Runtime is the interaction window; its current session follows its metadata. */
     fun selectRuntime(runtimeId: String?) {
+        if (mutableState.value.selectedRuntimeId != runtimeId) browserPreview.close()
         lastSessionRestorer.cancel()
         closeToolDetail()
         closeChangeViewer()
@@ -1239,19 +1861,10 @@ internal class HostConnection(
         var conversation: RuntimeConversation? = null
         var graph: SessionGraph? = null
         var needsSessionRefresh = false
-        // ADR-0049 §6.8：离开启动页不取消启动，成功后也不把用户拉回。
-        if (runtimeId == null && mutableState.value.launchPage != null) {
-            if (mutableState.value.launching?.requestId == configuredLaunchId) {
-                configuredLaunchId?.let { id -> configuredLaunchJournal.update(id) { saved ->
-                    saved?.let { JsonObject(it + ("following" to JsonPrimitive(false))) }
-                } }
-            }
-            updateState { it.stopFollowingLaunch() }
-        }
         updateState { latest ->
             val candidate = runtimeId?.let(latest.runtimes::get)
             val candidateConversation = runtimeId?.let(latest.conversations::get)
-            val candidateGraph = candidate?.sessionId?.let(latest.sessionGraphs::get)
+            val candidateGraph = candidate?.let { latest.sessionGraphForRuntime(it.runtimeId) }
             runtime = candidate
             conversation = candidateConversation
             graph = candidateGraph
@@ -1260,7 +1873,9 @@ internal class HostConnection(
                     latest.runtimeSessionViews[runtimeId]?.leafId != candidate.sessionLeafId ||
                     candidate.sessionLeafId != null && candidateGraph?.hasCompleteEntryChain(candidate.sessionLeafId) != true ||
                     candidateConversation?.sourceEpoch != null && latest.appliedSessionState(candidate.runtimeId) == null)
-            val selected = latest.cancelForegroundSessionSyncs(runtimeId).let {
+            // ADR-0049 §6.8: changing pages revokes the launch's navigation ownership, not its request.
+            detachConfiguredLaunchSelection(latest)
+            val selected = latest.stopFollowingLaunch().cancelForegroundSessionSyncs(runtimeId).let {
                 if (it.selectedRuntimeId != runtimeId) it.clearInteractionOutcome(it.selectedRuntimeId) else it
             }
             val cached = if (runtimeId != null && candidateGraph != null && candidateGraph.entries.isNotEmpty())
@@ -1396,12 +2011,15 @@ internal class HostConnection(
             updateState { it.sessionFailure(sessionId, L10n.tr("该会话没有可用的本地历史缓存")) }
             return
         }
-        updateState { it.cancelForegroundSessionSyncs(null).copy(
-            sessionActivateTargets = emptyMap(),
-            activatedSessionToOpen = null,
-            selectedRuntimeId = null,
-            selectedOfflineSessionId = sessionId,
-        ) }
+        updateState { latest ->
+            detachConfiguredLaunchSelection(latest)
+            latest.stopFollowingLaunch().cancelForegroundSessionSyncs(null).copy(
+                sessionActivateTargets = emptyMap(),
+                activatedSessionToOpen = null,
+                selectedRuntimeId = null,
+                selectedOfflineSessionId = sessionId,
+            )
+        }
         val pairedDevice = device ?: return
         scope.launch(Dispatchers.IO) {
             loadCachedSessionGraph(pairedDevice, sessionId)
@@ -1448,6 +2066,7 @@ internal class HostConnection(
         val operation = mutableState.value.historyReads[operationId] ?: return acceptance
         if (automatic != null) synchronized(automaticHistoryLock) { automaticHistoryProgress[automatic.scopeId] = automatic }
         val kind = mutableState.value.runtimes[key]?.agentKind ?: mutableState.value.sessions[operation.sessionId]?.agentKind
+        val cacheId = mutableState.value.runtimes[key]?.codexCatalogId ?: operation.sessionId
         val probe = HistoryLoadProbe.start(kind ?: "offline", operation.sessionId, operation.beforeEntryId, "history",
             leafId = operation.leafId, cacheEpoch = operation.cacheEpoch)
         // Registration precedes execution, so even an immediately completed cache read has an owner.
@@ -1455,14 +2074,14 @@ internal class HostConnection(
             try {
                 probe?.mark("worker_started")
                 if (device != pairedDevice || !mutableState.value.ownsHistoryRead(operationId)) return@launch
-                if (prepareSessionCache(pairedDevice, operation.sessionId, kind)) return@launch
+                if (prepareSessionCache(pairedDevice, operation.sessionId, kind, cacheId.takeIf { it != operation.sessionId })) return@launch
                 currentCoroutineContext().ensureActive()
                 probe?.mark("cache_read_begin")
                 val (page, cacheEpoch) = synchronized(sessionGraphStore) {
-                    sessionGraphStore.readBranch(pairedDevice, operation.sessionId,
+                    sessionGraphStore.readBranch(pairedDevice, cacheId,
                         leafId = operation.leafId, beforeEntryId = operation.beforeEntryId,
                         maxEntries = automatic?.nextMaxEntries ?: historyPageSize) to
-                        sessionGraphStore.cacheEpoch(pairedDevice, operation.sessionId)
+                        sessionGraphStore.cacheEpoch(pairedDevice, cacheId)
                 }
                 currentCoroutineContext().ensureActive()
                 probe?.mark("cache_read_end", "entries=${page.entries.size} status=${page.status}")
@@ -1528,7 +2147,7 @@ internal class HostConnection(
         val state = mutableState.value
         val session = runtime.sessionId ?: return null
         return listOf(state.hostId ?: "", state.deviceId ?: "", runtime.runtimeId, session,
-            (state.sessionBranchGenerations[runtime.runtimeId] ?: 0).toString(), state.sessionGraphs[session]?.cacheEpoch ?: "",
+            (state.sessionBranchGenerations[runtime.runtimeId] ?: 0).toString(), state.sessionGraphs[state.sessionGraphKey(runtime.runtimeId, session)]?.cacheEpoch ?: "",
             state.sessionHistory[runtime.runtimeId]?.oldestEntryId ?: "").joinToString("\u0000")
     }
 
@@ -1615,9 +2234,10 @@ internal class HostConnection(
     }
     private fun sendSessionSync(pairedDevice: DeviceCredential, commandId: String, pending: PendingSessionSync) {
         sendHistoryInterest()
-        val agentKind = mutableState.value.runtimes[pending.runtimeId]?.agentKind
+        val runtime = mutableState.value.runtimes[pending.runtimeId]
+        val agentKind = runtime?.agentKind
             ?: mutableState.value.sessions[pending.sessionId]?.agentKind
-        if (prepareSessionCache(pairedDevice, pending.sessionId, agentKind)) return
+        if (prepareSessionCache(pairedDevice, pending.sessionId, agentKind, runtime?.codexCatalogId)) return
         val operationId = pending.historyOperationId ?: UUID.randomUUID().toString()
         updateState { current ->
             if (device != pairedDevice || !shouldConnect || pending.connectionGeneration != generation ||
@@ -1643,7 +2263,7 @@ internal class HostConnection(
             try {
                 currentCoroutineContext().ensureActive()
                 val loaded = loadLocalGraphForRuntime(pairedDevice, runtime)
-                val hasLocal = loaded != null || hasAnyLocalSessionData(pairedDevice, runtime.sessionId)
+                val hasLocal = loaded != null || hasAnyLocalSessionData(pairedDevice, runtime.directorySessionId)
                 currentCoroutineContext().ensureActive()
                 updateState { current ->
                     if (device != pairedDevice) current
@@ -1709,6 +2329,18 @@ internal class HostConnection(
         saveDraft(runtimeId, "")
     }
 
+    fun setComposerError(runtimeId: String, message: String) {
+        updateState { it.composerFailure(runtimeId, message) }
+    }
+
+    fun clearComposerError(runtimeId: String) {
+        updateState { state ->
+            val current = state.conversations[runtimeId]
+            if (current?.operationError == null) state
+            else state.copy(conversations = state.conversations + (runtimeId to current.copy(operationError = null)))
+        }
+    }
+
     /**
      * 发一条消息。
      *
@@ -1724,9 +2356,10 @@ internal class HostConnection(
 
     internal fun sendFirstSessionMessage(kind: String, cwd: String, text: String, expectedHost: String?): FirstSessionSubmission? =
         synchronized(stateWriterLock) {
-            if (!mutableState.value.sessionConfigurationSupported) updateState { it.copy(sessionConfiguration =
+            if (!mutableState.value.allowsAgentSource(kind) || kind == "openclaw" && !mutableState.value.canLaunchOpenClaw() || kind == AGY_KIND && !mutableState.value.canLaunchAgy()) return@synchronized null
+            if (!mutableState.value.supportsSessionConfiguration(kind)) updateState { it.copy(sessionConfiguration =
                 it.sessionConfiguration.copy(agentKind = kind, cwd = cwd)) }
-            // S49 / SC70: reuse the original windowed launch without a send operation.
+            // S49 / SC70: an empty first message launches without a send operation.
             if (text.isBlank()) return@synchronized if (createSession(kind, cwd, expectedHost)) FirstSessionSubmission(null) else null
             if (!validateMessageInput(text, newSession = true)) return@synchronized null
             // One local transaction owns both slots; another state writer cannot consume the send slot after launch.
@@ -1734,10 +2367,9 @@ internal class HostConnection(
                 updateState { it.composerFailure(null, L10n.tr("待发送的消息过多，请稍后重试")) }
                 return@synchronized null
             }
-            if (mutableState.value.sessionConfigurationSupported) {
-                if (!validateNewSessionTarget(expectedHost) || !createConfiguredSession(kind, cwd, "tui", text)) return@synchronized null
-                val id = configuredLaunchId ?: return@synchronized null
-                return@synchronized FirstSessionSubmission(mutableState.value.pendingSends.values.firstOrNull { it.sessionId == "launch:$id" }?.commandId)
+            if (mutableState.value.supportsSessionConfiguration(kind)) {
+                if (!validateNewSessionTarget(expectedHost)) return@synchronized null
+                return@synchronized createConfiguredSession(kind, cwd, spawnMode = "headless".takeIf { kind == AGY_KIND }, firstMessage = text)
             }
             if (!createSession(kind, cwd, expectedHost)) return@synchronized null
             FirstSessionSubmission(sendMessage(text))
@@ -1746,8 +2378,10 @@ internal class HostConnection(
     fun sendMessage(text: String, delivery: String? = null, attachments: List<String> = emptyList(), uploadTaskIds: List<String> = emptyList()): String? {
         val current = mutableState.value
         val runtimeId = current.selectedRuntimeId ?: return null
-        if (isKimiCode(current.runtimes[runtimeId]?.agentKind ?: current.launchPage?.target?.get("agentKind"), runtimeId) &&
-            (!current.kimiCodeSupported || delivery != null || attachments.isNotEmpty() || uploadTaskIds.isNotEmpty() || current.runtimes[runtimeId]?.status == "running")) return null
+        val selectedKind = current.runtimes[runtimeId]?.agentKind ?: current.launchPage?.target?.get("agentKind")
+        if (isKimiCode(selectedKind, runtimeId) &&
+            (!current.supportsKimiCode(selectedKind, runtimeId) || delivery != null || attachments.isNotEmpty() || uploadTaskIds.isNotEmpty() || current.runtimes[runtimeId]?.status == "running")) return null
+        if ((current.runtimes[runtimeId]?.agentKind == "openclaw" || runtimeId.startsWith("openclaw:")) && (!current.openClawNegotiated || delivery != null || attachments.isNotEmpty() || uploadTaskIds.isNotEmpty() || current.runtimes[runtimeId]?.status == "running")) return null
         // 只剩附件没正文时也得发出：协议要求 text 非空，而用户确实想把这个文件交给 Pi。
         val attachmentCount = maxOf(attachments.size, uploadTaskIds.size)
         val trimmed = text.trim().ifBlank { if (attachmentCount == 0) "" else L10n.tr("已发送 {0} 个附件", attachmentCount) }
@@ -1758,12 +2392,12 @@ internal class HostConnection(
         val uploads = uploadTaskIds.mapNotNull { state.uploads[it] }
         if (uploads.size != uploadTaskIds.size || uploads.any { it.status == "failed" || it.status == "cancelled" }) return null
         val pending = uploads.filter { it.status != "completed" || it.remotePath == null }
-        val launch = state.launchPage?.takeIf { it.failure == null }
+        val launch = state.launchPage?.takeIf { it.failure == null && !it.endingWait }
         val sessionId = state.runtimes[runtimeId]?.sessionId ?: launch?.let { it.resumed ?: it.placeholder }
         // 启动中发送的消息等“会话启动”（ADR-0049 §6.8）。
         val configs = OperationKinds.activeConfigOps(state.ledger, runtimeId) +
             listOfNotNull(launch?.let { state.ledger.operation(it.requestId) }?.takeIf { !it.phase.isSettled })
-        if (sessionId != null && (pending.isNotEmpty() || configs.isNotEmpty() || state.ledger.blocks(OperationKinds.sendGroup(sessionId)))) {
+        if (sessionId != null && (pending.isNotEmpty() || configs.isNotEmpty() || state.ledger.blocks(OperationKinds.sendGroup(state.runtimes[runtimeId]?.directorySessionId ?: sessionId)))) {
             return sendWhenReady(runtimeId, sessionId, trimmed, delivery, uploadTaskIds, pending, configs)
         }
         return sendUserMessage(runtimeId, trimmed, delivery, attachments + uploads.mapNotNull(UploadTask::remotePath).filter { it !in attachments }, uploadTaskIds)
@@ -1786,7 +2420,7 @@ internal class HostConnection(
         }
         val pairedDevice = device
         val runtime = mutableState.value.runtimes[runtimeId]
-        if (pairedDevice != null && runtime != null && configuredLaunchJournal.snapshot?.get("firstMessageId")?.jsonPrimitive?.contentOrNull != messageId)
+        if (pairedDevice != null && runtime != null && configuredLaunchJournal.launchIdForFirstMessage(messageId) == null)
             draftStore.saveWaiting(pairedDevice, runtime, messageId, text)
         flushReadySends()
         return commandId
@@ -1794,27 +2428,34 @@ internal class HostConnection(
 
     /** 轮到写入通道的等待消息依次写入；写入后账本记录交给 outbox（ADR-0049 §6.2）。 */
     private fun flushReadySends() {
-        if (flushingSends) return
-        flushingSends = true
-        try {
-            while (true) {
-                val state = mutableState.value
-                if (!state.e2eReady) return
-                val (op, send, target) = state.readySends().firstNotNullOfOrNull { op ->
-                    val payload = op.payload as LedgerPayload.Send
-                    val session = state.launchSessions[payload.sessionId] ?: payload.sessionId
-                    val runtime = state.runtimes.values.firstOrNull { it.sessionId == session } ?: return@firstNotNullOfOrNull null
-                    val send = state.pendingSends[payload.messageId] ?: return@firstNotNullOfOrNull null
-                    val paths = send.uploadIds.mapNotNull { id -> state.uploads[id]?.takeIf { it.status == "completed" }?.remotePath }
-                    if (paths.size != send.uploadIds.size) null else Triple(op, send, paths to runtime.runtimeId)
-                } ?: return
-                val (paths, runtimeId) = target
-                if (relay.sendUserMessage(runtimeId, send.text, send.messageId, send.delivery, paths, op.opId) == null) return
-                draftStore.removeWaiting(send.messageId)
-                updateState { it.waitingWritten(op.opId, send.messageId, runtimeId, paths, System.currentTimeMillis()) }
-            }
-        } finally {
-            flushingSends = false
+        sendFlushRequested.set(true)
+        while (sendFlushRequested.get() && flushingSends.compareAndSet(false, true)) {
+            try {
+                sendFlushRequested.set(false)
+                drainReadySends()
+            } finally { flushingSends.set(false) }
+        }
+    }
+
+    private fun drainReadySends() {
+        while (true) {
+            val state = mutableState.value
+            if (!state.e2eReady) return
+            val (op, send, target) = state.readySends().firstNotNullOfOrNull { op ->
+                val payload = op.payload as LedgerPayload.Send
+                val session = state.launchSessions[payload.sessionId] ?: payload.sessionId
+                val runtime = state.runtimes[payload.runtimeId]?.takeIf { it.sessionId == session }
+                    ?: state.runtimeForLaunch(payload.sessionId, session) ?: return@firstNotNullOfOrNull null
+                val send = state.pendingSends[payload.messageId]?.takeIf {
+                    it.sessionId == session && (it.runtimeId == payload.runtimeId || it.runtimeId == runtime.runtimeId)
+                } ?: return@firstNotNullOfOrNull null
+                val paths = send.uploadIds.mapNotNull { id -> state.uploads[id]?.takeIf { it.status == "completed" }?.remotePath }
+                if (paths.size != send.uploadIds.size) null else Triple(op, send, paths to runtime.runtimeId)
+            } ?: return
+            val (paths, runtimeId) = target
+            if (relay.sendUserMessage(runtimeId, send.text, send.messageId, send.delivery, paths, op.opId) == null) return
+            draftStore.removeWaiting(send.messageId)
+            updateState { it.waitingWritten(op.opId, send.messageId, runtimeId, paths, System.currentTimeMillis()) }
         }
     }
 
@@ -1835,7 +2476,7 @@ internal class HostConnection(
         updateState { state ->
             val anchor = state.conversations[runtimeId]?.messages?.lastOrNull()?.messageId
             state.copy(pendingSends = state.pendingSends + (messageId to PendingSend(messageId, commandId, sessionId, text,
-                attachments, delivery, System.currentTimeMillis(), anchor, uploadIds = uploadIds)))
+                attachments, delivery, System.currentTimeMillis(), anchor, uploadIds = uploadIds, runtimeId = runtimeId)))
         }
         return commandId
     }
@@ -1845,7 +2486,9 @@ internal class HostConnection(
         val state = mutableState.value
         val runtimeId = state.selectedRuntimeId ?: return null
         val runtime = state.runtimes[runtimeId] ?: return null
-        val send = state.pendingSends[messageId]?.takeIf { it.sessionId == runtime.sessionId && it.state is PendingSendState.Failed } ?: return null
+        val send = state.pendingSends[messageId]?.takeIf {
+            it.sessionId == runtime.sessionId && it.runtimeId == runtime.runtimeId && it.state is PendingSendState.Failed
+        } ?: return null
         if (!state.e2eReady) return null
         // Slash 产生的消息：再次执行同一命令，新的身份（L6）。
         send.slashName?.let { name ->
@@ -1855,13 +2498,14 @@ internal class HostConnection(
         }
         // 附件没传成的失败：从原文件重新上传，作为一条新的等待消息（L6：新操作、新身份）。
         if (send.uploadIds.isNotEmpty() && send.attachments.isEmpty()) return resendAfterUpload(runtimeId, send)
-        // 按当前状态选择投递方式：忙时直发会被拒绝，Claude 也不支持插入。
+        // Match runtime capabilities on resend: Claude supports steer only when steerSupported == true.
         val delivery = when {
             runtime.status == "idle" -> null
-            send.delivery == "steer" && runtime.agentKind != "claude" -> "steer"
+            send.delivery == "steer" && (runtime.agentKind != "claude" || runtime.steerSupported == true) -> "steer"
             else -> "followUp"
         }
         val commandId = sendUserMessage(runtimeId, send.text, delivery, send.attachments, send.uploadIds) ?: return null
+        clearConfiguredFirstMessage(messageId)
         updateState { it.copy(pendingSends = it.pendingSends - messageId) }
         return commandId
     }
@@ -1872,11 +2516,12 @@ internal class HostConnection(
         updateState { state ->
             val send = state.pendingSends[messageId]?.takeIf { it.state is PendingSendState.Failed || it.state == PendingSendState.Unconfirmed }
                 ?: return@updateState state
+            configuredLaunchJournal.forgetFirstMessages(setOf(messageId))
             restored = send
             state.copy(pendingSends = state.pendingSends - messageId)
         }
         val send = restored ?: return null
-        clearConfiguredFirstMessage(messageId)
+        clearConfiguredFirstMessage(messageId, restoring = true)
         draftStore.removeWaiting(messageId)
         // 附件没传成：正文回到输入框，附件由调用方重新挂回输入框（uploadsOf）。
         // Upload-backed attachments are restored structurally by the composer;
@@ -1907,11 +2552,14 @@ internal class HostConnection(
     /** 等待消息转失败后，放回输入框时要一起挂回的上传任务。 */
     fun uploadsOf(messageId: String): List<String> = mutableState.value.pendingSends[messageId]?.uploadIds.orEmpty()
 
-    private fun clearConfiguredFirstMessage(messageId: String) {
-        val saved = configuredLaunchJournal.snapshot ?: return
-        if (saved["firstMessageId"]?.jsonPrimitive?.contentOrNull == messageId && (saved["sessionId"] != null || saved["rejected"]?.jsonPrimitive?.booleanOrNull == true)) {
-            if (configuredLaunchJournal.update(saved["launchId"]?.jsonPrimitive?.contentOrNull) { null } != null) updateState { it }
-        }
+    private fun clearConfiguredFirstMessage(messageId: String, restoring: Boolean = false) {
+        configuredLaunchJournal.forgetFirstMessages(setOf(messageId))
+        if (restoring) return
+        val id = configuredLaunchJournal.launchIdForFirstMessage(messageId) ?: return
+        if (configuredLaunchJournal.update(id) { current ->
+            if (current["firstMessageId"]?.jsonPrimitive?.contentOrNull != messageId) current
+            else JsonObject(current - setOf("firstMessage", "firstMessageId", "firstCommandId"))
+        } != null) updateState { it }
     }
 
     fun discardPendingSend(messageId: String) {
@@ -1927,13 +2575,24 @@ internal class HostConnection(
     /**
      * 已经把文件交给 Pi 之后清掉 composer 上的附件：任务本身还留在上传列表里（可查进度/删记录）。
      */
+    fun detachUploads(taskIds: Set<String>) {
+        if (taskIds.isEmpty()) return
+        updateState { state ->
+            val waitingIds = state.pendingSends.values
+                .filter { it.state is PendingSendState.Waiting }
+                .flatMapTo(linkedSetOf()) { it.uploadIds }
+            state.copy(uploads = state.uploads - (taskIds - waitingIds))
+        }
+    }
+
     /**
      * 会话输入栏的附件关联，按会话记在 ViewModel 上而不是 Compose 的 remember 里：
      * 退出会话窗口再回来，chip 要原样恢复——上传任务本身不因退出窗口取消，入口也不该消失。
      * 进程级生命周期：App 被杀后任务由持久层标记 paused，重新选文件即续传。
      */
     private val composerAttachments = mutableMapOf<String, MutableSet<String>>()
-    private var flushingSends = false
+    private val flushingSends = AtomicBoolean(false)
+    private val sendFlushRequested = AtomicBoolean(false)
     private var resubmittingConfig = false
 
     fun attachedTaskIds(sessionKey: String): Set<String> =
@@ -1945,6 +2604,8 @@ internal class HostConnection(
     }
 
     fun executeSlashCommand(name: String, args: String): String? {
+        // Quit must use the scoped close plan; an ordinary slash send cannot consume confirmation.
+        if (name == "quit" || name == RUNTIME_CLOSE_CAPABILITY || name == RUNTIME_VIEW_CLOSE_CAPABILITY) return null
         val runtimeId = mutableState.value.selectedRuntimeId
         if (runtimeId == null) {
             Log.i(RELOAD_TRACE_TAG, "ui.slash.rejected name=$name reason=no_runtime")
@@ -1998,7 +2659,7 @@ internal class HostConnection(
         updateState { state ->
             val anchor = state.conversations[runtime.runtimeId]?.messages?.lastOrNull()?.messageId
             state.copy(pendingSends = state.pendingSends + (messageId to PendingSend(messageId, commandId, sessionId, text,
-                emptyList(), null, System.currentTimeMillis(), anchor, slashName = name, slashArgs = args)))
+                emptyList(), null, System.currentTimeMillis(), anchor, slashName = name, slashArgs = args, runtimeId = runtime.runtimeId)))
         }
         return commandId
     }
@@ -2051,20 +2712,37 @@ internal class HostConnection(
     }
 
     /** Home selections are routed explicitly, without opening a chat or changing its draft. */
-    fun closeRuntimes(runtimeIds: Set<String>): Set<String> {
+    internal fun closeRuntimes(runtimeIds: Set<String>, plan: RuntimeClosePlan? = null, confirmed: Boolean = false,
+                               fromChat: Boolean = false): Set<String> {
         val state = mutableState.value
+        fun failure(id: String, message: String) = updateState { current ->
+            if (fromChat && current.selectedRuntimeId == id) current.composerFailure(id, message) else current.closeTargetFailures(setOf(id), message)
+        }
         if (!state.e2eReady) {
-            updateState { it.conversationFailure(it.selectedRuntimeId, L10n.tr("关闭会话未发送：请先连接电脑。")) }
+            val message = L10n.tr("关闭会话未发送：请先连接电脑。")
+            runtimeIds.forEach { failure(it, message) }
             return emptySet()
         }
         return runtimeIds.filterTo(mutableSetOf()) { runtimeId ->
-            if (runtimeId !in state.runtimes) return@filterTo false
-            if (!state.canCloseRuntime(runtimeId)) {
+            val current = mutableState.value
+            if (runtimeId !in current.runtimes || fromChat && current.selectedRuntimeId != runtimeId) return@filterTo false
+            if (!current.canCloseRuntime(runtimeId)) {
                 refreshAgentModel(runtimeId, force = true)
-                updateState { it.conversationFailure(it.selectedRuntimeId, L10n.tr("部分会话暂不支持远程关闭，或可用命令尚未就绪，请稍后重试。")) }
+                failure(runtimeId, L10n.tr("部分会话暂不支持远程关闭，或可用命令尚未就绪，请稍后重试。"))
                 return@filterTo false
             }
-            submitQuit(runtimeId)
+            val target = current.closeTarget(runtimeId) ?: return@filterTo false
+            val entry = plan?.entries?.firstOrNull { it.target == target }
+            if (!current.e2eReady || plan != null && (entry == null || !current.closeTargetIsCurrent(plan, target))) {
+                failure(runtimeId, L10n.tr("会话已变化，请重新确认关闭。"))
+                return@filterTo false
+            }
+            val consent = confirmed && entry?.impact?.needsConfirmation == true
+            if (current.closeImpact(runtimeId)?.needsConfirmation == true && !consent) {
+                failure(runtimeId, L10n.tr("会话活动已变化，请重新确认关闭。"))
+                return@filterTo false
+            }
+            submitQuit(target, consent, current.runtimeCloseNegotiated)
         }
     }
 
@@ -2081,7 +2759,8 @@ internal class HostConnection(
     }
 
     /** ADR-0049 §7.5 `quit`：先记入账本、再写入通道，卡片随账本叠加立即隐藏；结算全部交给账本。 */
-    private fun submitQuit(runtimeId: String): Boolean {
+    private fun submitQuit(target: RuntimeCloseTarget, confirmed: Boolean, negotiated: Boolean): Boolean {
+        val runtimeId = target.runtimeId
         val commandId = UUID.randomUUID().toString()
         var creation: LedgerCreation<LedgerPayload>? = null
         updateState { state ->
@@ -2097,7 +2776,9 @@ internal class HostConnection(
                 return false
             }
         }
-        if (relay.executeSlashCommand(runtimeId, "quit", "", commandId) == null) {
+        val sent = if (negotiated) relay.closeSession(target, confirmed, commandId)
+            else relay.executeSlashCommand(runtimeId, "quit", "", commandId)
+        if (sent == null) {
             updateState { it.copy(ledger = it.ledger.remove(commandId)).sessionFailure(runtimeId, L10n.tr("关闭会话未发送，请连接电脑后重试")) }
             return false
         }
@@ -2558,6 +3239,7 @@ internal class HostConnection(
 
     internal fun setTransferFeedbackScope(downloads: Boolean, uploadIds: Set<String>) { transferFeedbackScope = TransferFeedbackScope(downloads, uploadIds) }
     fun setFeedbackVisible(visible: Boolean) {
+        if (!visible) browserPreview.close()
         updateState { it.copy(feedback = it.feedback.visible(visible)) }
     }
     fun clearFeedbackScope() {
@@ -2604,10 +3286,11 @@ internal class HostConnection(
 
     /** ADR-0049 §6.5 `respond`：面板立即收起，原位显示回答摘要；回执、断线、期限与核对全部交给账本。 */
     private fun respond(request: PendingInteraction, summary: String, send: (String, String) -> String?): Boolean {
-        val runtimeId = mutableState.value.selectedRuntimeId ?: return false
         val current = mutableState.value
+        val runtimeId = current.selectedRuntimeId ?: return false
         val conversation = current.conversations[runtimeId] ?: return false
         val pending = conversation.interactions[request.requestId] ?: return false
+        if (!isMobileSupportedInteractionKind(pending.kind) || pending.kind != request.kind || pending.extensionId != request.extensionId) return false
         if (current.runtimes[runtimeId]?.domainAvailability?.get("interactions") != "ready") {
             refreshAgentModel(runtimeId, force = true)
             return false
@@ -2622,7 +3305,8 @@ internal class HostConnection(
         }
         if (!created) return false
         if (send(runtimeId, commandId) == null) {
-            updateState { it.copy(ledger = it.ledger.remove(commandId)).conversationFailure(runtimeId, L10n.tr("交互响应未发送，请连接电脑后重试")) }
+            updateState { it.copy(ledger = it.ledger.remove(commandId))
+                .withInteractionResponseError(runtimeId, request.requestId, L10n.tr("回答未发送，请检查连接后重试")) }
             return false
         }
         updateState { it.ledgerWritten(commandId, System.currentTimeMillis()) }
@@ -2650,13 +3334,14 @@ internal class HostConnection(
             updateState { RemoteState(
                 connection = RelayConnection.OFFLINE,
                 feedback = FeedbackState().present(AppFeedback(FeedbackCondition.PAIRING.name, L10n.tr("这台手机的配对不完整"), FeedbackLevel.F4, FeedbackCondition.PAIRING, FeedbackAction.REPAIR)),
-                relayTransportMode = savedRelayMode(),
             ) }
             return
         }
         reconnectJob?.cancel()
         relayEventJob?.cancel()
         val currentGeneration = ++generation
+        browserPreview.resetConnection()
+        val filteredReady = java.util.concurrent.atomic.AtomicReference<String?>(null)
         var stopReconnectOnClose = false
         // Relay closes immediately after protocol.error; the async reducer may run after onClosed.
         val protocolVersionMismatch = AtomicBoolean(false)
@@ -2695,34 +3380,105 @@ internal class HostConnection(
                 var payload = interactive.payload
                 val interactiveChannel = interactive.channel
                 var incomingMessage = runCatching { messageJson.parseToJsonElement(payload).jsonObject }.getOrNull()
-                // ADR-0076: a Host that can show DeepSeek Desktop first sends the view released Apps parse
-                // (no `dshDesktop` key). Declare the feature and apply the full device.ready it sends next, so a
-                // selected Desktop session is not dropped; the filtered view is applied only if none arrives.
-                if (interactiveChannel != null && incomingMessage != null && incomingMessage.get("type")?.jsonPrimitive?.contentOrNull == "device.ready") {
-                    val features = deviceAgentFeatures(incomingMessage)
-                    val filtered = features.isNotEmpty() &&
-                        !incomingMessage.containsKey("dshDesktop") && !incomingMessage.containsKey("_orbisFilteredFallback")
-                    if (filtered && relay.sendDeviceMessage(buildJsonObject {
-                            put("type", "device.features")
-                            put("protocolVersion", PROTOCOL_VERSION)
-                            put("features", JsonArray(features.map(::JsonPrimitive)))
-                        })) {
-                        val fallback = JsonObject(incomingMessage + ("_orbisFilteredFallback" to JsonPrimitive(true))).toString()
-                        pendingFilteredReady = fallback
-                        scope.launch {
-                            delay(5_000)
-                            if (currentGeneration == generation && pendingFilteredReady == fallback) {
-                                pendingFilteredReady = null
-                                lanes.offer(fallback, interactiveChannel)
+                if (interactiveChannel != null && incomingMessage != null && consumeExternalImport(incomingMessage)) continue
+                if (interactiveChannel == "ctl" && currentGeneration == generation && incomingMessage != null && browserPreview.consume(incomingMessage)) continue
+                if (interactiveChannel != null && incomingMessage != null && currentGeneration == generation &&
+                    supportedProtocolVersion(incomingMessage["protocolVersion"]) != null) {
+                    when ((incomingMessage["type"] as? JsonPrimitive)?.contentOrNull) {
+                        "device.ready" -> {
+                            val features = (incomingMessage["hostFeatures"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+                            voiceProviderGeneration = if ("voice.cleanup.provider.v1" in features) currentGeneration else -1
+                            if (interactiveChannel == "ctl" && incomingMessage["deviceId"] == JsonPrimitive(credential.deviceId)) {
+                                browserPreview.authenticated(announcesFilePreview(incomingMessage, credential.deviceId),
+                                    announcesFilePreview(incomingMessage, credential.deviceId, ChatFilePreview.NATIVE_FEATURE))
                             }
                         }
-                        continue
+                        "voice.cleanup.provider.result" -> {
+                            val id = (incomingMessage["requestId"] as? JsonPrimitive)?.contentOrNull
+                            if (id != null) voiceProviderPending[id]?.takeIf { it.generation == currentGeneration }?.reply?.complete(incomingMessage)
+                            continue
+                        }
+                        "host.resources.snapshot" -> {
+                            val snapObj = incomingMessage["snapshot"] as? JsonObject
+                            if (snapObj != null) {
+                                val parsed = parseHostResourceSnapshot(snapObj)
+                                updateState { it.copy(hostResourceSnapshot = parsed, hostResourcesLoading = false, hostResourceError = null) }
+                            } else {
+                                updateState { it.copy(hostResourcesLoading = false) }
+                            }
+                            continue
+                        }
+                        "host.resources.result" -> {
+                            val snapObj = incomingMessage["snapshot"] as? JsonObject
+                            val ok = (incomingMessage["ok"] as? JsonPrimitive)?.booleanOrNull ?: true
+                            val err = if (!ok) (incomingMessage["error"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("操作未完成，请稍后重试") else null
+                            updateState {
+                                it.copy(
+                                    hostResourceSnapshot = snapObj?.let(::parseHostResourceSnapshot) ?: it.hostResourceSnapshot,
+                                    hostResourceActionBusy = false,
+                                    hostResourcesLoading = false,
+                                    hostResourceError = err,
+                                )
+                            }
+                            continue
+                        }
                     }
-                    pendingFilteredReady = null
+                }
+                if (interactiveChannel != null && incomingMessage != null && incomingMessage.get("type")?.jsonPrimitive?.contentOrNull == "device.ready") {
+                    // Wait for the acknowledged view without tying negotiation to whether Gateway is online.
+                    val fallback = "_orbisFilteredFallback" in incomingMessage
+                    if (fallback && filteredReady.get() != payload) continue
+                    val features = if (fallback) emptyList() else requestedAgentFeatures(incomingMessage)
+                    if (features.isNotEmpty()) {
+                        if (filteredReady.get() != null) continue
+                        if (relay.sendDeviceMessage(buildJsonObject {
+                                put("type", "device.features")
+                                put("protocolVersion", PROTOCOL_VERSION)
+                                put("features", JsonArray(features.map(::JsonPrimitive)))
+                            })) {
+                            val frame = JsonObject(incomingMessage + ("_orbisFilteredFallback" to JsonPrimitive(true))).toString()
+                            filteredReady.set(frame)
+                            scope.launch {
+                                delay(5_000)
+                                if (currentGeneration == generation && filteredReady.get() == frame) lanes.offer(frame, interactiveChannel)
+                            }
+                            continue
+                        }
+                    }
+                    filteredReady.set(null)
+                    val supportsResources = readyAdmitsHostResources(incomingMessage)
+                    updateState { it.copy(supportsHostResources = supportsResources) }
+                    val management = readyAdmitsAgentEnablement(incomingMessage)
+                    if (management) {
+                        val scoped = readyAdmitsAgentDialReview(incomingMessage)
+                        updateState { it.copy(agentEnablementAvailable = true, agentDial = it.agentDial.copy(scoped = scoped)) }
+                        if (!mutableState.value.agentDial.synchronized && mutableState.value.agentDial.notice?.status != "readFailed") refreshAgentEnablement()
+                    } else updateState { it.copy(agentEnablementAvailable = false, agentEnablementRevision = null,
+                        agentEnablementRows = emptyList(), agentDial = AgentDialSync()) }
+                    if (readyAdmitsAgentExtensions(incomingMessage)) {
+                        updateState { it.copy(agentExtensions = it.agentExtensions.copy(available = true)) }
+                        if (mutableState.value.agentExtensions.snapshot == null && mutableState.value.agentExtensions.requestId == null) refreshAgentExtensions()
+                    } else updateState { it.copy(agentExtensions = AgentExtensionsSync()) }
                     expectedMessageDisplayVersion = when {
-                        MESSAGE_RENDER_FEATURE !in features -> LEGACY_DISPLAY_PROJECTION_VERSION
+                        MESSAGE_RENDER_FEATURE !in deviceAgentFeatures(incomingMessage) -> LEGACY_DISPLAY_PROJECTION_VERSION
                         incomingMessage.containsKey("dshDesktop") -> DISPLAY_PROJECTION_VERSION
                         else -> null  // The capability response may still be in flight.
+                    }
+                }
+                if (interactiveChannel != null && incomingMessage != null) {
+                    val settingsType = (incomingMessage["type"] as? JsonPrimitive)?.contentOrNull
+                    val id = (incomingMessage["requestId"] as? JsonPrimitive)?.contentOrNull
+                    if (settingsType == "agent.enablement.snapshot" || settingsType == "agent.enablement.result") {
+                        receiveAgentEnablement(incomingMessage); continue
+                    }
+                    if (settingsType == "agent.enablement.review" || settingsType == "protocol.error" && id?.startsWith("agent-enablement:") == true) {
+                        receiveAgentDialRejection(incomingMessage); continue
+                    }
+                    if (settingsType == "agent.extensions.snapshot" || settingsType == "agent.extensions.result") {
+                        receiveAgentExtensions(incomingMessage); continue
+                    }
+                    if (settingsType == "protocol.error" && id?.startsWith("agent-extensions:") == true) {
+                        receiveAgentExtensionsError(incomingMessage); continue
                     }
                 }
                 if (interactiveChannel != null && incomingMessage != null && incomingMessage.get("type")?.jsonPrimitive?.contentOrNull in setOf("agent.menu.options.page", "protocol.error") && menuOptions.owns(incomingMessage)) {
@@ -2740,16 +3496,9 @@ internal class HostConnection(
                     }
                     continue
                 }
-                if (interactiveChannel != null && incomingMessage != null && incomingMessage.get("type")?.jsonPrimitive?.contentOrNull == "session.launch.result" &&
-                    incomingMessage["phase"]?.jsonPrimitive?.contentOrNull == "ready" &&
-                    incomingMessage["launchId"]?.jsonPrimitive?.contentOrNull == configuredLaunchId) {
-                    val id = configuredLaunchId
-                    val session = incomingMessage["sessionId"]
-                    if (id != null && session != null && configuredLaunchJournal.update(id) { saved ->
-                        saved?.let { JsonObject(it + ("sessionId" to session)) }
-                    }?.await() != true) {
-                        configuredLaunchPersistenceFailed(id); continue
-                    }
+                if (incomingMessage?.get("type")?.jsonPrimitive?.contentOrNull == "session.launch.result" && !incomingMessage.hasUnsupportedProtocolVersion()) {
+                    if (interactiveChannel != null) receiveConfiguredLaunchResult(incomingMessage, currentGeneration)
+                    continue
                 }
                 val incomingRead = incomingMessage?.get("requestId")?.jsonPrimitive?.contentOrNull?.let { mutableState.value.agentStateReads[it] }
                 if (interactiveChannel != null && incomingMessage != null && catalogReads.consume(incomingMessage)) {
@@ -2846,7 +3595,8 @@ internal class HostConnection(
                                 previous.ownsSessionPatch(runtimeId, patch)
                             ) {
                                 runCatching {
-                                    prepareSessionCache(pairedDevice, patch.sessionId, mutableState.value.runtimes[runtimeId]?.agentKind)
+                                    val owner = previous.runtimes[runtimeId]
+                                    prepareSessionCache(pairedDevice, patch.sessionId, owner?.agentKind, owner?.codexCatalogId)
                                     ingestSessionPatch(sessionGraphStore, pairedDevice, runtimeId, patch,
                                         currentState = { mutableState.value },
                                         connectionCurrent = { currentGeneration == generation && device == pairedDevice && shouldConnect })
@@ -2916,37 +3666,30 @@ internal class HostConnection(
                                     .filter { (taskId, task) -> previous.downloads[taskId] != task }
                                     .values
                                     .forEach(artifactDownloadStore::register)
+                                var downloadPathToSave: String? = null
                                 updateState { latest ->
+                                    if (messageType == "session.browse.result" &&
+                                        (interactiveChannel == null || currentGeneration != generation || !latest.e2eReady || !shouldConnect))
+                                        return@updateState latest
+                                    // Only configured-ready (never a legacy activation receipt) can bind a configured launch.
+                                    if (messageType == "session.activated" && message?.get("requestId")?.jsonPrimitive?.contentOrNull
+                                            ?.let { configuredLaunchJournal.snapshot(it) != null } == true) return@updateState latest
                                     val rebased = if (latest === previous) next
                                         else incomingMessage?.let { reducer.reduce(latest, payload, it, committedBatch, channel = interactiveChannel) }
                                             ?: reducer.reduce(latest, payload, committedBatch, channel = interactiveChannel)
+                                    downloadPathToSave = rebased.lastDownloadBrowserPath?.takeIf { it != latest.lastDownloadBrowserPath }
                                     if (artifactFailure == null) rebased else rebased.copy(
                                         downloads = rebased.downloads.mapValues { (taskId, task) -> persistedDownloads[taskId] ?: task },
                                         feedback = rebased.feedback,
                                     )
                                 }
-                                next = mutableState.value
-                                if (interactiveChannel != null && messageType == "device.ready") scope.launch { recoverConfiguredLaunch() }
-                                if (interactiveChannel != null && messageType == "session.launch.result" && message != null) {
-                                    val id = message["launchId"]?.jsonPrimitive?.contentOrNull
-                                    val saved = configuredLaunchJournal.snapshot
-                                    if (id == configuredLaunchId && saved != null && configuredLaunchAvailable(saved)) {
-                                        if (message["phase"]?.jsonPrimitive?.contentOrNull == "absent") {
-                                            // Authoritative absence permits retrying the identical operation; native creation stays deduplicated.
-                                            if (configuredLaunchJournal.update(id) { it }?.await() == true && configuredLaunchId == id && configuredLaunchAvailable(saved))
-                                                relay.sendDeviceMessage(JsonObject(saved.filterKeys { it !in setOf("firstMessage", "firstMessageId", "firstCommandId", "sessionId", "following") }))
-                                            else if (id != null) configuredLaunchPersistenceFailed(id)
-                                        } else if (message["phase"]?.jsonPrimitive?.contentOrNull == "failed") {
-                                            configuredLaunchJournal.update(id) { current -> current?.let { JsonObject(it + mapOf("rejected" to JsonPrimitive(true),
-                                                "error" to (message["error"] ?: JsonPrimitive(L10n.tr("配置未确认"))))) } }
-                                            updateState { it.ledgerReceipt(id!!, LedgerReceipt.Failed(LedgerRejection("configuration_rejected",
-                                                message["error"]?.jsonPrimitive?.contentOrNull ?: L10n.tr("配置未确认"))), System.currentTimeMillis()) }
-                                            if (saved["firstMessage"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
-                                                if (configuredLaunchJournal.update(id) { null } != null) updateState { it }
-                                            }
-                                        }
+                                downloadPathToSave?.let { path ->
+                                    synchronized(downloadBrowserWriteLock) {
+                                        if (shouldConnect) stores.downloadBrowserPaths.save(hostId, path)
                                     }
                                 }
+                                next = mutableState.value
+                                if (interactiveChannel != null && messageType == "device.ready") scope.launch { recoverConfiguredLaunch() }
                                 if (incomingRead?.scope == "host" && messageType == "agent.state.snapshot" &&
                                     incomingMessage?.get("scope")?.jsonPrimitive?.contentOrNull == "host" &&
                                     ((incomingMessage["domains"] as? JsonArray)?.any {
@@ -2984,7 +3727,10 @@ internal class HostConnection(
                                     val graphRuntimes = next.sessionSyncRequests.mapNotNull(next.runtimes::get)
                                     scheduleSessionGraphLoad(pairedDevice, graphRuntimes)
                                 }
-                                if (messageType == "device.ready" && interactiveChannel != null) deviceReadyArrived = true
+                                if (messageType == "device.ready" && interactiveChannel != null) {
+                                    deviceReadyArrived = true
+                                    if (previous.openClawNegotiated != next.openClawNegotiated) catalogReads.resetProjection()
+                                }
                                 if (next.connection == RelayConnection.ONLINE) reconnectDelayMs = 500
                                 notifyNewInteractions(previous, next)
                             }
@@ -3076,26 +3822,41 @@ internal class HostConnection(
                 // a reducer's older snapshot can overwrite LAN with the previous Relay label.
                 relayStateLock.withLock {
                     if (currentGeneration != generation) return@launch
-                    updateState { it.copy(path = path, pathRttMs = rttMs, relayTransportKind = relay.relayTransportKind) }
+                    updateState { it.copy(path = path, pathRttMs = rttMs) }
                 }
             }
         }
         // Transport callbacks share the reducer lock so a late snapshot cannot revert readiness.
         relay.onE2eStateChanged = { ready ->
+            if (!ready) filteredReady.set(null)
             scope.launch {
                 relayStateLock.withLock {
                     if (currentGeneration != generation) return@launch
-                    if (ready) handshakeStalled = false else expectedMessageDisplayVersion = null
+                    if (ready) handshakeStalled = false else {
+                        expectedMessageDisplayVersion = null
+                        browserPreview.resetConnection()
+                    }
                     updateState { current ->
                         (if (ready) current else current.markReconnecting()).copy(
                             e2eReady = ready,
-                            relayTransportKind = relay.relayTransportKind,
+                            supportsHostResources = if (ready) current.supportsHostResources else false,
+                            hostResourcesLoading = if (ready) current.hostResourcesLoading else false,
+                            hostResourceActionBusy = if (ready) current.hostResourceActionBusy else false,
+                            hostResourceError = if (ready) current.hostResourceError else null,
                             connection = if (!ready && current.connection == RelayConnection.ONLINE) RelayConnection.RECONNECTING else current.connection,
-                            feedback = if (ready) current.feedback.resolve(FeedbackCondition.COMPUTER_UNAVAILABLE.name).resolve(FeedbackCondition.PAIRING.name).resolve(FeedbackCondition.VERSION.name).resolve("computer-disabled") else current.feedback,
+                            feedback = if (ready) current.feedback
+                                .resolve(FeedbackCondition.COMPUTER_UNAVAILABLE.name)
+                                .resolve(FeedbackCondition.PAIRING.name)
+                                .resolve(FeedbackCondition.VERSION.name)
+                                .resolve(FeedbackCondition.OTHER.name)
+                                .resolve("computer-disabled") else current.feedback,
+                            sessionListError = if (ready) null else current.sessionListError,
                         ).let { if (ready) it.ledgerOpenConnection() else it }
                     }
                 }
                 if (ready) {
+                    if (!mutableState.value.agentDial.synchronized) refreshAgentEnablement()
+                    if (mutableState.value.agentExtensions.available && mutableState.value.agentExtensions.snapshot == null && mutableState.value.agentExtensions.requestId == null) refreshAgentExtensions()
                     flushReadySends()
                     autoResumeDownloads()
                     // device.ready can be reduced before the handshake flips e2eReady (device order:
@@ -3143,6 +3904,7 @@ internal class HostConnection(
             onClosed = closed@{ reason ->
                 lanes.close()
                 if (currentGeneration != generation) return@closed
+                browserPreview.resetConnection()
                 if (protocolVersionMismatch.get() || reason == "protocol_version_mismatch") {
                     pairingAwaitingAccept = false
                     shouldConnect = false
@@ -3188,7 +3950,6 @@ internal class HostConnection(
             // 电脑侧永远收不到任何东西。Android 侧从 f822ef9 起一直漏了这一行，表现就是
             // 「每次都显示已连接，却永远无法配对/激活」。
             e2eOptions = options,
-            relayMode = savedRelayMode(),
         )
         // 配对看门狗：配对连接建立后，若电脑迟迟不确认这次配对（pair-accept），必须有人说话。
         // 这段以前是空白——配对帧发出去没人应，APP 就安静地停在「已连接」，用户无从判断该干什么，
@@ -3408,7 +4169,7 @@ internal class HostConnection(
         val previousIds = previous.conversations.values.flatMap { it.interactions.keys }.toSet()
         for ((runtimeId, conversation) in next.conversations) {
             for (request in conversation.interactions.values) {
-                if (request.requestId !in previousIds) {
+                if (request.requestId !in previousIds && isMobileSupportedInteractionKind(request.kind)) {
                     val runtime = next.runtimes[runtimeId]
                     notifier.show(runtime?.let(next::runtimeDisplayName) ?: L10n.tr("Orbis 会话"), request)
                 }
@@ -3427,14 +4188,16 @@ internal class HostConnection(
         registerReadWorker(operationId, currentCoroutineContext()[Job]!!)
         try {
             currentCoroutineContext().ensureActive()
-            if (prepareSessionCache(pairedDevice, sessionId, mutableState.value.sessions[sessionId]?.agentKind)) return
+            val cacheId = sessionId.takeIf(::isCodexCatalogId)
+            if (prepareSessionCache(pairedDevice, sessionId, mutableState.value.sessions[sessionId]?.agentKind, cacheId)) return
+            val storage = cacheId ?: sessionId
             val graph = synchronized(sessionGraphStore) {
-                val leafId = sessionGraphStore.latestLeaf(pairedDevice, sessionId)
-                val range = sessionGraphStore.readBranch(pairedDevice, sessionId, leafId, maxEntries = previewPageSize)
+                val leafId = sessionGraphStore.latestLeaf(pairedDevice, storage)
+                val range = sessionGraphStore.readBranch(pairedDevice, storage, leafId, maxEntries = previewPageSize)
                 if (leafId == null || range.entries.isEmpty()) null else
                     sessionGraphStore.withCacheVersions(pairedDevice, SessionGraph(sessionId,
                         range.entries.associateBy(SessionGraphEntry::entryId), SessionBranchCursor(leafId),
-                        sessionGraphStore.readTurnTimings(pairedDevice, sessionId).associateBy(TurnTiming::turnId)))
+                        sessionGraphStore.readTurnTimings(pairedDevice, storage).associateBy(TurnTiming::turnId)))
             }
             currentCoroutineContext().ensureActive()
             updateState { if (device != pairedDevice) it else if (graph == null)
@@ -3465,7 +4228,8 @@ internal class HostConnection(
         commandId: String,
         snapshot: SessionGraphSnapshot,
     ): PersistedSessionSnapshotResult {
-        prepareSessionCache(pairedDevice, snapshot.sessionId, mutableState.value.runtimes[runtimeId]?.agentKind)
+        val runtime = mutableState.value.runtimes[runtimeId]
+        prepareSessionCache(pairedDevice, snapshot.sessionId, runtime?.agentKind, runtime?.codexCatalogId)
         val committed = ingestSessionSnapshot(
             sessionGraphStore, pairedDevice, runtimeId, commandId, snapshot,
             currentState = { mutableState.value },
@@ -3490,8 +4254,8 @@ internal class HostConnection(
         runtime: RuntimeSummary,
     ): SessionGraph? {
         val sessionId = runtime.sessionId ?: return null
-        prepareSessionCache(pairedDevice, sessionId, runtime.agentKind)
-        return readLocalGraph(pairedDevice, sessionId, runtime.sessionLeafId)
+        prepareSessionCache(pairedDevice, sessionId, runtime.agentKind, runtime.codexCatalogId)
+        return readLocalGraph(pairedDevice, sessionId, runtime.sessionLeafId, runtime.codexCatalogId ?: sessionId)
     }
 
     /** Reads the bounded local preview without requiring a live Runtime. */
@@ -3499,17 +4263,18 @@ internal class HostConnection(
         pairedDevice: DeviceCredential,
         sessionId: String,
         runtimeLeafId: String? = null,
+        storage: String = sessionId,
     ): SessionGraph? {
         return synchronized(sessionGraphStore) {
-            val observedLeaf = sessionGraphStore.latestLeaf(pairedDevice, sessionId)
-            var graph = SessionGraph(sessionId, cacheEpoch = sessionGraphStore.cacheEpoch(pairedDevice, sessionId))
+            val observedLeaf = sessionGraphStore.latestLeaf(pairedDevice, storage)
+            var graph = SessionGraph(sessionId, cacheEpoch = sessionGraphStore.cacheEpoch(pairedDevice, storage))
             for (leaf in listOfNotNull(runtimeLeafId, observedLeaf).distinct()) {
-                val range = sessionGraphStore.readBranch(pairedDevice, sessionId, leaf, maxEntries = previewPageSize)
+                val range = sessionGraphStore.readBranch(pairedDevice, storage, leaf, maxEntries = previewPageSize)
                 graph = graph.merge(SessionGraphSnapshot(sessionId, "local", SessionBranchCursor(leaf), "prepend", range.entries))
             }
             graph = graph.merge(SessionGraphSnapshot(sessionId, "local", SessionBranchCursor(), "prepend", emptyList(),
-                turnTimings = sessionGraphStore.readTurnTimings(pairedDevice, sessionId)))
-            graph = sessionGraphStore.withCacheVersions(pairedDevice, graph)
+                turnTimings = sessionGraphStore.readTurnTimings(pairedDevice, storage)))
+            graph = sessionGraphStore.withCacheVersions(pairedDevice, graph.copy(sessionId = storage)).copy(sessionId = sessionId)
             graph.takeIf { it.entries.isNotEmpty() || it.cacheEpoch != null && runtimeLeafId == null }?.let {
                 if (it.cursor.leafId == null) it.copy(cursor = SessionBranchCursor(observedLeaf)) else it
             }
@@ -3587,10 +4352,11 @@ internal class HostConnection(
     }
 
     /** Runs before any old canonical content can be seeded or validated in memory. */
-    private fun prepareSessionCache(pairedDevice: DeviceCredential, sessionId: String, agentKind: String?): Boolean {
-        // 显示投影版本换代与 Codex 格式重建一样，都要先清掉旧缓存再让内容重新进来。
-        val codexRebuilt = sessionGraphStore.prepareSession(pairedDevice, sessionId, agentKind)
-        val displayRebuilt = sessionGraphStore.prepareDisplayCache(pairedDevice, sessionId, expectedMessageDisplayVersion.takeIf { mutableState.value.e2eReady })
+    private fun prepareSessionCache(pairedDevice: DeviceCredential, sessionId: String, agentKind: String?, cacheId: String? = null): Boolean {
+        // 显示投影版本换代与 Codex 格式重建一样，都要先清掉该目录身份的缓存再让内容重新进来。
+        val storage = cacheId ?: sessionId
+        val codexRebuilt = sessionGraphStore.prepareSession(pairedDevice, storage, agentKind)
+        val displayRebuilt = sessionGraphStore.prepareDisplayCache(pairedDevice, storage, expectedMessageDisplayVersion.takeIf { mutableState.value.e2eReady })
         if (codexRebuilt || displayRebuilt) {
             // 这条日志是"一直在重新同步"的判据：重复出现说明重建判据没有收敛。
             Log.i(RELOAD_TRACE_TAG, "session.cache_rebuild sessionId=$sessionId codex=$codexRebuilt display=$displayRebuilt")
@@ -3598,7 +4364,7 @@ internal class HostConnection(
         if (device != pairedDevice || !(codexRebuilt || displayRebuilt)) return false
         val current = mutableState.value
         val affected = current.historyReads.values.filter { it.sessionId == sessionId && it.phase.active }.map { it.operationId }
-        updateState { state -> if (device != pairedDevice) state else state.afterSessionCacheRebuild(sessionId).reconcileHistoryReads() }
+        updateState { state -> if (device != pairedDevice) state else state.afterSessionCacheRebuild(sessionId, storage).reconcileHistoryReads() }
         synchronized(historyJobs) { affected.mapNotNull { historyJobs[it] } }.forEach(Job::cancel)
         scheduleSessionGraphLoad(pairedDevice, mutableState.value.runtimes.values.filter { it.sessionId == sessionId && it.sessionGraphSync })
         return true
@@ -3623,11 +4389,12 @@ internal class HostConnection(
         var recheck = false
         var capturedName = false
         var retiredViewer: FileChangeViewer? = null
+        var launchDraftMoves: List<Pair<RuntimeSummary, RuntimeSummary>> = emptyList()
         synchronized(stateWriterLock) {
             val current = mutableState.value
             var next = transform(current).openAcknowledgedSession().trackSessionReadDemands(current).reconcileHistoryReads(current)
             if (!next.feedback.foreground && next.sessionActivation != null) next = next.copy(sessionActivation = null)
-            val named = next.cachePiSessionNames(current)
+            val named = next.reconcileSessionTitleCache(current)
             capturedName = named !== next
             next = named
             if ((!next.e2eReady || next.connection != RelayConnection.ONLINE) &&
@@ -3635,19 +4402,27 @@ internal class HostConnection(
                 next = next.copy(agentProviders = next.agentProviders.stopOperation(L10n.tr("连接已断开，请刷新以确认操作结果")))
             }
             if ((!next.e2eReady || next.connection != RelayConnection.ONLINE) && next.agentProviders.quotaRequestId != null) {
-                next = next.copy(agentProviders = next.agentProviders.copy(quotaRequestId = null, quota = null, quotaError = L10n.tr("连接已断开，请重新查询配额")))
+                next = next.interruptSubscriptionQuery()
             }
-            // ADR-0049：每次状态变化都用源端事实核对本地待确认发送。
-            val (reconciled, syncs) = next.reconcilePendingSends(System.currentTimeMillis())
+            val handoffs = next.launchDraftMoves
+            for ((from, to) in handoffs) {
+                val launchId = from.runtimeId.removePrefix("launch:")
+                val record = configuredLaunchJournal.snapshot(launchId) ?: continue
+                if (record["sessionId"]?.jsonPrimitive?.contentOrNull != to.sessionId) continue
+                val firstId = record["firstMessageId"]?.jsonPrimitive?.contentOrNull
+                configuredLaunchJournal.handoff(launchId, ConfiguredFirstMessage.landed(record, to,
+                    next.pendingSends[firstId]?.createdAt ?: System.currentTimeMillis()))
+            }
+            launchDraftMoves = handoffs
+            if (handoffs.isNotEmpty()) next = next.copy(launchDraftMoves = emptyList())
+            val firstMessages = configuredLaunchJournal.firstMessages
+            val (restored, materialized) = next.reconcileConfiguredFirstMessages(firstMessages)
+            configuredLaunchJournal.forgetFirstMessages(materialized)
+            val retained = firstMessages.mapTo(mutableSetOf()) { it.messageId }
+            configuredLaunchJournal.pending.mapNotNullTo(retained) { it["firstMessageId"]?.jsonPrimitive?.contentOrNull }
+            val (reconciled, syncs) = restored.reconcilePendingSends(System.currentTimeMillis(), retained::contains)
             next = reconciled
-            val savedLaunch = configuredLaunchJournal.snapshot
-            val firstId = savedLaunch?.get("firstMessageId")?.jsonPrimitive?.contentOrNull
-            val savedSession = savedLaunch?.get("sessionId")?.jsonPrimitive?.contentOrNull
-            if (savedSession != null && next.launching == null && (savedLaunch["firstMessage"]?.jsonPrimitive?.contentOrNull.isNullOrBlank() ||
-                firstId != null && current.pendingSends.containsKey(firstId) && !next.pendingSends.containsKey(firstId))) {
-                configuredLaunchJournal.update(savedLaunch["launchId"]?.jsonPrimitive?.contentOrNull) { null }
-            }
-            val configuration = next.sessionConfiguration.reconcileLaunchJournal(configuredLaunchJournal.isLoaded, configuredLaunchJournal.snapshot != null)
+            val configuration = next.sessionConfiguration.reconcileLaunchJournal(configuredLaunchJournal.isLoaded)
             if (configuration !== next.sessionConfiguration) next = next.copy(sessionConfiguration = configuration)
             settlementSyncs = syncs
             recheck = next.pendingSends.values.any { it.state == PendingSendState.Accepted && !it.sawBusy }
@@ -3664,13 +4439,14 @@ internal class HostConnection(
         }
         ledgerRead?.let(::sendLedgerVerify)
         // ADR-0049 §6.8 / V17：启动成功后，启动页的草稿迁到真实会话。
-        mutableState.value.launchDraftMove?.let { (from, to) ->
+        launchDraftMoves.forEach { (from, to) ->
             device?.let { paired ->
                 val text = draftStore.load(paired, from)
-                if (text.isNotBlank() && draftStore.load(paired, to).isBlank()) draftStore.save(paired, to, text)
-                draftStore.save(paired, from, "")
+                if (draftIdentity(paired, from) != draftIdentity(paired, to) && text.isNotBlank() && draftStore.load(paired, to).isBlank()) {
+                    draftStore.save(paired, to, text)
+                    draftStore.save(paired, from, "")
+                }
             }
-            updateState { it.copy(launchDraftMove = null) }
         }
         if (mutableState.value.configSelections.isNotEmpty() && !resubmittingConfig) {
             resubmittingConfig = true
@@ -3776,13 +4552,13 @@ internal class HostConnection(
         for (requested in runtimes.sortedBy { it.runtimeId != mutableState.value.selectedRuntimeId }) {
             if (device != pairedDevice || !shouldConnect || generation != connectionGeneration ||
                 mutableState.value.connection != RelayConnection.ONLINE) return
-            val runtime = mutableState.value.runtimes[requested.runtimeId]?.takeIf { it.sessionId == requested.sessionId }
+            val runtime = mutableState.value.runtimes[requested.runtimeId]?.takeIf { it.sessionId == requested.sessionId && it.codexCatalogId == requested.codexCatalogId }
                 ?: continue
             val sessionId = runtime.sessionId ?: continue
             if (runtime.runtimeId != mutableState.value.selectedRuntimeId) {
                 continue
             }
-            prepareSessionCache(pairedDevice, sessionId, runtime.agentKind)
+            prepareSessionCache(pairedDevice, sessionId, runtime.agentKind, runtime.codexCatalogId)
             val initial = mutableState.value
             // A trusted baseline needs a source check, not another local decrypt/projection pass.
             val conditional = initial.requestedSessionRecovery(runtime.runtimeId, generation, UUID.randomUUID().toString())
@@ -3995,6 +4771,7 @@ internal class HostConnection(
 
     private fun processArtifactChunk(payload: ByteArray) {
         val frame = decodeArtifactChunkFrame(payload)
+        if (browserPreview.consume(frame)) return
         val state = mutableState.value
         val task = state.downloads.values.firstOrNull {
             // The frame runtimeId is the Host serving the download. The task runtimeId is
@@ -4050,6 +4827,7 @@ internal class HostConnection(
     fun queueUpload(uri: Uri, runtimeId: String, onQueued: (String) -> Unit = {}, onFinished: () -> Unit = {}) {
         if (isKimiCode(mutableState.value.runtimes[runtimeId]?.agentKind, runtimeId)) return
         val runtime = mutableState.value.runtimes[runtimeId]
+        if (runtime?.agentKind == "openclaw") return
         if (runtime == null) {
             updateState { it.composerFailure(runtimeId, L10n.tr("会话已离线，无法发送文件")) }
             return

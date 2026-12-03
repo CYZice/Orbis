@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#E6EBF4">
-  <meta name="description" content="零侵入桌面，不替代各家原生 Agent。Orbis 安静承接在后，专注移动端最顺手的远控体验。">
-  <title>Orbis — 零侵入桌面，最顺手的 Agent 移动远控</title>
+  <meta name="description" content="电脑上的 Agent，在手机上继续。">
+  <title>Orbis — 其实，你只缺一个远控</title>
   <link rel="icon" type="image/png" href="assets/orbis.png">
   <link rel="stylesheet" href="assets/cinema.css">
   <link rel="stylesheet" href="assets/phone3d.css">
@@ -43,14 +43,41 @@
         </div>
       </div>
     </details>
-    <a class="button small" href="#download">即刻开始 <i class="ico i-arrow-right" aria-hidden="true"></i></a>
+    <a class="button small" href="#download">下载 <i class="ico i-arrow-right" aria-hidden="true"></i></a>
   </header>
   <main id="main">
     <section class="agent-section" id="agents" aria-labelledby="hero-title">
       <div class="hero-heading shell">
-        <p class="eyebrow">EASY AGENTS EVERYWHERE</p>
-        <h1 id="hero-title">你想要的<span class="hero-tail">都在这<span class="full-stop">。</span></span></h1>
-        <p class="hero-lead">零侵入桌面，各家原生 Agent 照常运行，Orbis 只做背后连接与最顺手的移动远控。</p>
+        <p class="eyebrow">NOTHING BUT THE REMOTE</p>
+        <h1 id="hero-title">其实，你只缺<span class="hero-tail">一个远控<span class="full-stop">。</span></span></h1>
+        <p class="hero-lead">电脑上的 Agent，在手机上继续。</p>
+        <div class="hero-download" id="download" aria-label="下载 Orbis">
+          <div class="hero-actions">
+            <a class="button hero-download-primary" id="primary-download" href="https://github.com/WGooold/Orbis/releases" aria-busy="true"><i class="ico i-download" aria-hidden="true"></i><span id="primary-download-label">正在读取下载…</span></a>
+            <a class="button hero-github-link" href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer"><i class="ico i-github" aria-hidden="true"></i><span>查看 GitHub 仓库</span></a>
+          </div>
+          <button class="download-more-toggle" type="button" id="download-more-toggle" aria-expanded="false" aria-controls="download-drawer"><span id="download-more-text">也支持 Windows / macOS / Linux CLI / Android / iOS</span><i class="ico i-chevron-down" aria-hidden="true"></i></button>
+          <div class="download-drawer" id="download-drawer" hidden>
+            <p class="device-recommendation" id="device-recommendation" role="status" hidden></p>
+            <div class="download-grid">
+              <article class="download-card" id="host-card" aria-labelledby="host-title">
+                <div class="download-heading"><div><p class="download-kind">在电脑上 <span class="recommend-tag" id="host-recommend" hidden>当前设备推荐</span></p><h3 id="host-title">Orbis Host</h3></div><span class="download-symbol" aria-hidden="true"><i class="ico i-desktop"></i></span></div>
+                <label class="platform-select"><span>平台</span><select id="host-platform"><option value="windows">Windows</option><option value="macos-arm64">macOS（Apple Silicon）</option><option value="macos-x64">macOS（Intel）</option><option value="linux-x64">Linux CLI（x64）</option><option value="linux-arm64">Linux CLI（ARM64）</option></select></label>
+                <div class="download-meta"><p id="host-requirement">Windows 10 / 11（x64）</p><span class="version-tag" id="host-version">正在读取版本…</span></div>
+                <div class="platform-downloads" id="host-downloads" role="status" aria-busy="true">正在读取下载信息…</div>
+              </article>
+              <article class="download-card" id="app-card" aria-labelledby="app-title">
+                <div class="download-heading"><div><p class="download-kind">在手机上 <span class="recommend-tag" id="app-recommend" hidden>当前设备推荐</span></p><h3 id="app-title">Orbis App</h3></div><span class="download-symbol" aria-hidden="true"><i class="ico i-iphone"></i></span></div>
+                <label class="platform-select"><span>平台</span><select id="app-platform"><option value="android">Android</option><option value="ios">iOS</option></select></label>
+                <div class="download-meta"><p id="app-requirement">Android 手机（APK）</p><span class="version-tag" id="app-version">正在读取版本…</span></div>
+                <div class="platform-downloads" id="app-downloads" role="status" aria-busy="true">正在读取下载信息…</div>
+              </article>
+            </div>
+            <p class="registration-status" id="registration-status" role="status">正在读取激活状态…</p>
+            <a class="release-link" href="https://github.com/WGooold/Orbis/releases" target="_blank" rel="noopener noreferrer">所有版本 <i class="ico i-arrow-right" aria-hidden="true"></i></a>
+          </div>
+          <noscript><p class="noscript-note">开启 JavaScript 可体验转盘和功能演示。也可以直接前往 <a href="https://github.com/WGooold/Orbis/releases">GitHub 版本页</a>。</p></noscript>
+        </div>
       </div>
       <div class="agent-theatre" aria-label="Agent 环形选择器">
         <div class="orbit-shadow" aria-hidden="true"></div>
@@ -62,6 +89,7 @@
       </div>
       <div class="agent-controls shell">
         <div class="agent-current"><span class="status-dot" aria-hidden="true"></span><span id="agent-name">Claude Code</span><span class="agent-availability" id="agent-availability">已接入</span></div>
+        <p class="agent-detail" id="agent-detail">在 Host 启用后即可连接</p>
         <div class="orbit-navigation"><button class="icon-button" type="button" id="agent-prev" aria-label="上一个 Agent"><i class="ico i-arrow-left" aria-hidden="true"></i></button><p>转一转，找到你的 Agent</p><button class="icon-button" type="button" id="agent-next" aria-label="下一个 Agent"><i class="ico i-arrow-right" aria-hidden="true"></i></button></div>
         <div class="agent-picks" id="agent-picks" role="group" aria-label="选择 Agent"></div>
         <button class="playback subtle" type="button" id="orbit-play" aria-label="暂停 Agent 自动旋转"><span class="play-icon" aria-hidden="true">Ⅱ</span><span class="play-label">暂停旋转</span></button>
@@ -70,20 +98,21 @@
       <a class="scroll-cue" href="#experience"><span>往下，亲手感受</span><i class="ico i-arrow-down" aria-hidden="true"></i></a>
     </section>
     <section class="experience-section" id="experience" aria-labelledby="experience-title">
-      <div class="experience-heading shell"><p class="eyebrow">MADE TO BE FELT.</p><h2 id="experience-title">零侵入桌面，<br>只把<span class="accent">移动远控</span><br class="mobile-break">做到最顺。</h2><p class="experience-lead">不替代任何桌面客户端，Orbis 轻驻背后，把全部功夫留给掌心体验。</p></div>
+      <div class="experience-heading shell"><p class="eyebrow">MADE TO BE FELT.</p><h2 id="experience-title">拿起手机，<br><span class="accent">接着做</span>。</h2><p class="experience-lead">管理 Agent、预览文件、加密直连，不用回到电脑。</p></div>
       <div class="film-demo" id="feature-demo">
         <div class="chapter-tabs" role="tablist" aria-label="选择功能">
           <button id="tab-chat" type="button" role="tab" aria-selected="true" aria-controls="film-viewport" tabindex="0" data-scene="chat">实时对话</button>
           <button id="tab-diff" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="diff">文件审阅</button>
           <button id="tab-download" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="download">文件下载</button>
+          <button id="tab-preview" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="preview">文件预览</button>
           <button id="tab-sessions" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="sessions">会话管理</button>
           <button id="tab-create" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="create">新建会话</button>
-          <button id="tab-quota" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="quota">订阅配额</button>
-          <button id="tab-pair" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="pair">扫码配对</button>
+          <button id="tab-agent" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="agent">Agent 配置</button>
+          <button id="tab-privacy" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="privacy">隐私安全</button>
         </div>
         <div class="film-viewport" id="film-viewport" role="tabpanel" aria-labelledby="tab-chat">
           <div id="film-canvas"></div>
-          <noscript><p class="film-fallback">实时对话、文件审阅、文件下载、会话管理、新建会话、订阅配额、扫码配对</p></noscript>
+          <noscript><p class="film-fallback">实时对话、文件审阅、文件下载、文件预览、会话管理、新建会话、Agent 配置、隐私安全</p></noscript>
         </div>
         <div class="film-controls">
           <button class="playback" id="demo-play" type="button" aria-label="播放功能演示"><span class="play-icon" aria-hidden="true">▶</span><span class="play-label">播放</span></button>
@@ -93,29 +122,24 @@
         <p id="demo-announcement" class="sr-only" role="status"></p>
       </div>
     </section>
-    <section class="download-section shell" id="download" aria-labelledby="download-title">
-      <div class="download-intro"><img class="outro-symbol" src="assets/promo/orbis-symbol-2048.png" width="140" height="140" alt=""><p class="eyebrow">YOUR AGENTS. WITH YOU.</p><h2 id="download-title">现在，交给你。</h2><p class="outro-tagline">Orbis <span>Easy Agents Everywhere</span></p><p class="download-lead">桌面端轻巧打底，移动端顺手即用。</p></div>
-      <div class="download-grid">
-        <article class="download-card" aria-labelledby="host-title">
-          <div class="download-heading"><div><p class="download-kind">在电脑上</p><h3 id="host-title">Orbis Host</h3></div><span class="download-symbol" aria-hidden="true"><i class="ico i-desktop"></i></span></div>
-          <label class="platform-select"><span>平台</span><select id="host-platform"><option value="windows">Windows</option><option value="macos-arm64">macOS（Apple Silicon）</option><option value="macos-x64">macOS（Intel）</option></select></label>
-          <p id="host-requirement">Windows 10 / 11（x64）</p><span class="version-tag" id="host-version">正在读取版本…</span>
-          <p class="download-detail" id="host-detail">安装后，添加你的手机。</p>
-          <div class="platform-downloads" id="host-downloads" role="status" aria-busy="true">正在读取下载信息…</div><small id="host-note"></small>
-        </article>
-        <article class="download-card" aria-labelledby="app-title">
-          <div class="download-heading"><div><p class="download-kind">在手机上</p><h3 id="app-title">Orbis App</h3></div><span class="download-symbol" aria-hidden="true"><i class="ico i-iphone"></i></span></div>
-          <label class="platform-select"><span>平台</span><select id="app-platform"><option value="android">Android</option><option value="ios">iOS</option></select></label>
-          <p id="app-requirement">Android 手机（APK）</p><span class="version-tag" id="app-version">正在读取版本…</span>
-          <p class="download-detail" id="app-detail">扫码，让 Agent 来到手边。</p>
-          <div class="platform-downloads" id="app-downloads" role="status" aria-busy="true">正在读取下载信息…</div><small id="app-note"></small>
-        </article>
-      </div>
-      <p class="registration-status" id="registration-status" role="status">正在读取激活状态…</p>
-      <a class="release-link" href="https://github.com/WGooold/Orbis/releases" target="_blank" rel="noopener noreferrer">所有版本 <i class="ico i-arrow-right" aria-hidden="true"></i></a>
-      <noscript><p class="noscript-note">开启 JavaScript 可体验转盘和功能演示。也可以直接前往 <a href="https://github.com/WGooold/Orbis/releases">GitHub 版本页</a>。</p></noscript>
-    </section>
+
   </main>
-  <footer class="site-footer shell"><a class="brand" href="./"><span>Orbis</span></a><p>Easy Agents Everywhere</p><div><a href="assets/promo/agents/NOTICES.txt">图标许可</a><a href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer">GitHub <i class="ico i-arrow-right" aria-hidden="true"></i></a><span>© 2026 Orbis</span></div></footer>
+  <footer class="site-footer shell"><a class="brand" href="./"><span>Orbis</span></a><p>Nothing But the Remote</p><div><a href="assets/promo/agents/NOTICES.txt">图标许可</a><a href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer">GitHub <i class="ico i-arrow-right" aria-hidden="true"></i></a><span>© 2026 Orbis</span></div></footer>
+  <details class="wechat-fab" id="wechat-fab">
+    <summary class="wechat-trigger" aria-label="加入 Orbis 微信交流群">
+      <i class="ico i-wechat" aria-hidden="true"></i>
+      <span>微信群</span>
+    </summary>
+    <div class="wechat-popover" role="region" aria-label="Orbis 微信交流群二维码">
+      <div class="wechat-popover-head">
+        <h2>Orbis 交流群</h2>
+        <button class="wechat-close" type="button" id="wechat-close" aria-label="关闭微信群二维码"><i class="ico i-close" aria-hidden="true"></i></button>
+      </div>
+      <div class="wechat-qr-frame">
+        <img src="/downloads/wechat-group.png" width="1166" height="1640" alt="Orbis 微信交流群二维码" decoding="async">
+      </div>
+      <p class="wechat-caption">微信扫码加入交流群</p>
+    </div>
+  </details>
 </body>
 </html>

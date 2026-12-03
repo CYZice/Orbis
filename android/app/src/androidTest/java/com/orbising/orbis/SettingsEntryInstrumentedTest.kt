@@ -38,7 +38,7 @@ class SettingsEntryInstrumentedTest {
         compose.setContent {
             OrbisTheme {
                 RuntimeListScreen(state, listOf(HostSnapshot(pairing("host", "Work"), state), HostSnapshot(pairing("other", "Home"), state.copy(hostId = "other"))),
-                    onOpenRuntime = { _, _ -> }, onCloseRuntimes = { _, _ -> emptySet() }, onOpenDownloads = { downloads++ }, onUnpairHost = {},
+                    onOpenRuntime = { _, _ -> }, onCloseRuntimes = { _, _, _, _ -> emptySet() }, onOpenDownloads = { downloads++ }, onUnpairHost = {},
                     onOpenSession = { _, _ -> }, onOpenHistory = { _, _ -> }, onNewSession = { _, _ -> },
                     onSetArchived = { _, _, _ -> }, onSelectHost = {}, onAddHost = {}, onOpenStatus = { settings++ }, onRequestProviders = {})
             }
@@ -135,7 +135,6 @@ class SettingsEntryInstrumentedTest {
                     }
                 }
             }
-            compose.onNodeWithTag("settings-protocol").performScrollTo().assertIsDisplayed()
             compose.onNodeWithTag("settings-language").performScrollTo().performClick()
             for (key in listOf("system", "zh-Hans", "en")) {
                 val choice = compose.onNodeWithTag("language-$key")
@@ -219,10 +218,10 @@ class SettingsEntryInstrumentedTest {
                     StatusScreen(RemoteState(hostId = "host", hostName = "Work"), model, model.pairingStatus(), onBack = {})
                 }
             }
-            compose.onNodeWithText("外观").assertIsDisplayed()
-            compose.onNodeWithTag("appearance-light").assertIsDisplayed()
-            compose.onNodeWithTag("appearance-dark").assertIsDisplayed()
-            compose.onNodeWithTag("appearance-system").assertIsDisplayed()
+            compose.onNodeWithText("外观").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("appearance-light").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("appearance-dark").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("appearance-system").performScrollTo().assertIsDisplayed()
             compose.onNodeWithTag("settings-language").performScrollTo().assertIsDisplayed()
             assertEquals(orbisMaterialColors(dark).base, surface)
             capture(if (dark) "settings-unified-dark" else "settings-unified-light")
@@ -238,8 +237,7 @@ class SettingsEntryInstrumentedTest {
         val model = RemoteViewModel(app)
         owner.put("settings", model)
         val state = mutableStateOf(RemoteState(hostId = "host", hostName = "Work", e2eReady = true, connection = RelayConnection.ONLINE,
-            path = "lan", pathRttMs = 42L, relayTransportKind = RelayTransportKind.QUIC,
-            relayTransportMode = RelayTransportMode.AUTO))
+            path = "lan", pathRttMs = 42L))
         try {
             compose.setContent {
                 OrbisTheme(darkTheme = dark) { StatusScreen(state = state.value, model = model, pairing = model.pairingStatus(), onBack = {}, root = true) }
@@ -249,22 +247,8 @@ class SettingsEntryInstrumentedTest {
             compose.onNodeWithText("Agent 供应商").assertDoesNotExist()
             capture(if (dark) "settings-dark" else "settings-light")
             compose.onNodeWithText("连接").assertIsDisplayed()
-            compose.onNodeWithText("连接协议").performScrollTo().assertIsDisplayed()
-            compose.onNodeWithTag("settings-protocol").assertTextContains("自动")
-            compose.onNodeWithTag("settings-protocol").performClick()
-            compose.onNodeWithTag("relay-mode-WS").assertIsDisplayed()
-            compose.onNodeWithTag("relay-mode-AUTO").performScrollTo().assertIsSelected()
-            compose.onNodeWithTag("relay-mode-WS").assertIsNotSelected()
-            compose.onNodeWithTag("relay-mode-QUIC").assertIsNotSelected()
-            compose.runOnIdle { state.value = state.value.copy(relayTransportMode = RelayTransportMode.WS) }
-            compose.onNodeWithTag("relay-mode-WS").assertIsSelected()
-            compose.runOnIdle { state.value = state.value.copy(relayTransportMode = RelayTransportMode.QUIC) }
-            compose.onNodeWithTag("relay-mode-QUIC").assertIsSelected()
-            compose.runOnIdle { state.value = state.value.copy(relayTransportMode = RelayTransportMode.AUTO) }
-            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation
-                .performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
             compose.waitForIdle()
-            compose.onNodeWithText("自动").assertIsDisplayed()
+            compose.onNodeWithText("局域网").assertIsDisplayed()
             compose.runOnIdle { state.value = state.value.copy(path = "relay", pathRttMs = 137L) }
             compose.onNodeWithText("中继").assertIsDisplayed()
             compose.onNodeWithText("Agent 供应商").assertDoesNotExist()

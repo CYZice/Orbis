@@ -12,7 +12,6 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 
 import {
-  encodePairingQrText,
   loadDeviceStore,
   resolveStateDir,
   revokeDeviceRecord,
@@ -22,18 +21,32 @@ import {
 import { LoopbackDescriptorSchema, type AgentKind } from "@orbis/protocol";
 
 import { loadHostConfig } from "./config.js";
-import { CodexAppServer } from "./codex-daemon.js";
+import { CodexAppServer, resolveCodexCommand } from "./codex-daemon.js";
 import { CODEX_SOURCE_COALESCE_MS, CodexRuntime } from "./codex-runtime.js";
-import { CodexDesktopLifecycle, launchCodexDesktopApp } from "./codex-desktop-lifecycle.js";
-import { codexDesktopEndpointPath, launchCodexDesktopThroughWrapper, readCodexDesktopEndpoint, resolveCodexWrapper } from "./codex-desktop-launcher.js";
-import { readDesktopRecoveryReason } from "./codex-desktop-recovery.js";
+import type { CodexDesktopLifecycle } from "./codex-desktop-lifecycle.js";
+import { createCodexDesktopLifecycle } from "./codex-desktop-integration.js";
 import { DshRuntime } from "./dsh-runtime.js";
 import { DshDesktopLifecycle } from "./dsh-desktop-lifecycle.js";
 import { resolveDshCommand } from "./dsh-client.js";
 import { HostService } from "./host-service.js";
-import { KimiRuntime } from "./kimi-runtime.js";
+import { createLocalKimiRuntime } from "./kimi-runtime.js";
+import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
+import { openAgyProfile } from "./agy-client.js";
+import { agyEnvironmentKey } from "./agy-credential.js";
+import { AgyRuntime } from "./agy-runtime.js";
+import { agySubmissionFence } from "./agy-submission-fence.js";
+import { createOpenCodeLocalLauncher } from "./opencode-local-launch.js";
+import { OpenCodeServiceConnection } from "./opencode-service-connection.js";
+import { KIMI_DESKTOP_KIND, KIMI_KIND, type KimiKind } from "./kimi-sessions.js";
 import { ProviderManager } from "./provider-manager.js";
 import { describePath } from "./path.js";
+import { AgentEnablementController, AgentEnablementStore } from "./agent-enablement.js";
+import { readOpenClawDesktopSettings } from "./openclaw-gateway.js";
+import { loadHermesRemoteGatewayConfig } from "./hermes-remote-gateway.js";
+import { cliExposesAgent, hostCliProfile } from "./cli-profile.js";
+import { runPairingWindow } from "./cli-pair.js";
+import { checkCliUpdate, performCliUpdate, readCurrentCliVersion } from "./cli-update.js";
+import { SessionSpawner } from "./spawner.js";
 
 const USAGE = `orbis —— 电脑侧的 Host 进程
 
@@ -41,18 +54,21 @@ const USAGE = `orbis —— 电脑侧的 Host 进程
   orbis host                 常驻运行，等待手机连接
   orbis devices              列出已配对设备
   orbis devices revoke <id>  撤销一台设备
+  orbis update               检查新版本并一键升级 CLI Host
 
 可选参数：
   --state-dir <路径>             覆盖状态目录（默认 ~/.orbis）
-  --codex                        host 子命令：预启动 Codex 终端后端（需已全局安装 codex-cli）
-  --dsh                          host 子命令：预启动 DeepSeek Harness；App 启动会话时也可按需启动
-  --kimi-code                    host 子命令：连接已由用户启动的本机 Kimi Code Web 服务（只连接，不启停）
+  --check                        update 子命令：仅检查是否有新版本，不执行下载替换
+  --codex                        host 子命令：首次沿用 Codex 终端接入；开启时预启动终端后端
+  --dsh                          host 子命令：首次沿用 DeepSeek 接入；开启时预启动 Web 后端
+  --kimi-code                    host 子命令：首次启用 Kimi Code 接入，按需启动本机服务
   --sessions-root <路径>         host 子命令：只扫这个目录下的 Pi 会话（隔离测试台用它，
                                  免得把真实会话列进来；默认 ~/.pi/agent/sessions）
   --print-payload                pair 子命令：把配对载荷按一行 JSON 打到 stdout（不给二维码），
                                  供隔离测试台或脚本把载荷交给客户端，不必用摄像头扫码
 
 环境变量：
+  ORBIS_KIMI_CODE_SOURCE    选择 web（默认）或 desktop（macOS arm64）
   ORBIS_LAN_PORT             覆盖 LAN 直连端口（默认 42130）
 `;
 
@@ -63,15 +79,28 @@ async function main(): Promise<void> {
       "state-dir": { type: "string" },
       "sessions-root": { type: "string" },
       "print-payload": { type: "boolean" },
+      "site-url": { type: "string" },
+      check: { type: "boolean" },
       codex: { type: "boolean" },
       dsh: { type: "boolean" },
       "kimi-code": { type: "boolean" },
+      version: { type: "boolean", short: "v" },
       help: { type: "boolean", short: "h" },
     },
     allowPositionals: true,
   });
   const [command, ...rest] = parsed.positionals;
   const stateDir = parsed.values["state-dir"];
+
+  if (parsed.values.version === true && command === undefined) {
+    console.log(await readCurrentCliVersion());
+    return;
+  }
+
+  if (parsed.values.help === true && command !== undefined) {
+    console.log(USAGE);
+    return;
+  }
 
   switch (command) {
     case "pair":
@@ -82,6 +111,9 @@ async function main(): Promise<void> {
       return;
     case "devices":
       await runDevices(rest[0], rest[1], stateDir);
+      return;
+    case "update":
+      await runUpdate(stateDir, parsed.values.check === true, parsed.values["site-url"]);
       return;
     default:
       console.log(USAGE);
@@ -97,157 +129,200 @@ async function runHost(
   sessionsRoot: string | undefined,
   kimiCodeFlag = false,
 ): Promise<void> {
+  const shutdown = waitForSignal();
+  try {
+    await runHostUntilShutdown(stateDirOption, codexEnabled, dshEnabled, sessionsRoot, kimiCodeFlag, shutdown.promise);
+  } finally {
+    shutdown.dispose();
+  }
+}
+
+async function runHostUntilShutdown(
+  stateDirOption: string | undefined,
+  codexEnabled: boolean,
+  dshEnabled: boolean,
+  sessionsRoot: string | undefined,
+  kimiCodeFlag: boolean,
+  shutdown: Promise<void>,
+): Promise<void> {
   const stateDir = resolveStateDir(stateDirOption);
+  const profile = hostCliProfile(process.platform);
   const config = await loadHostConfig({ stateDir });
 
+  if (await isLocalHostAlive(stateDir)) throw new Error("此状态目录已有正在运行的 Host");
   let service: HostService | undefined;
-  const kimiRuntime = config.kimiCodeEnabled || kimiCodeFlag
-    ? new KimiRuntime({ stateDir, homeDir: config.kimiCodeHome, ...(config.kimiCodeEndpoint === undefined ? {} : { endpoint: config.kimiCodeEndpoint }),
-      log: line => console.log(`[kimi-code] ${line}`) })
-    : undefined;
-  // 与桌面 Host 一致：DeepSeek Web 能热加载配置，所以编辑当前在用的供应商不需要先空闲。
+  const kimiKind = config.kimiCodeSource === "desktop" ? KIMI_DESKTOP_KIND : KIMI_KIND;
+  const enablement = cliEnablement(stateDir, { ...(codexEnabled ? { codex: true } : {}), ...(dshEnabled ? { dsh: true } : {}),
+    ...(agyLocallyAllowed() && sessionsRoot === undefined ? { agy: true } : {}),
+    ...(config.kimiCodeEnabled || kimiCodeFlag ? { [kimiKind]: true } : {}) });
   const liveApply = (kind: AgentKind, liveEdit: boolean): boolean => liveEdit && kind === "dsh";
   const providers = new ProviderManager(stateDir, undefined, {
     beforeApply: async (kind, hotSwitch, liveEdit) => { if (!hotSwitch && !liveApply(kind, liveEdit)) await service?.assertProviderSwitchReady(kind); },
     afterApply: async (kind, hotSwitch, liveEdit) => { if (!hotSwitch) await service?.reloadProviderConfiguration(kind, await providers.environment(kind), liveApply(kind, liveEdit)); },
   });
 
-  // Codex TUI 后端按需启用；Codex Desktop 独立提供给 App 按需打开。
-  let codexServer: CodexAppServer | undefined;
-  let codexRuntime: CodexRuntime | undefined;
-  if (codexEnabled) {
-    try {
-      codexServer = await CodexAppServer.create({
-        log: (line) => console.log(`[codex] ${line}`),
-        onExit: (code) => console.log(`[codex] app-server 已退出（code=${code ?? "signal"}），Codex 后端不可用`),
-      });
-      codexRuntime = new CodexRuntime({
-        server: codexServer,
-        sourceCoalesceMs: CODEX_SOURCE_COALESCE_MS,
-        log: (line) => console.log(`[codex] ${line}`),
-        onEvent: () => {}, // 真正的出口由 HostService 接管（setEventSink）
-      });
-    } catch (error) {
-      console.error(`[codex] 后端未启用：${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  const wrapper = resolveCodexWrapper();
-  const endpointPath = codexDesktopEndpointPath(stateDir);
-  if (wrapper === undefined) console.error("[codex-desktop] 未找到 Orbis 包装器（codex-launcher 或 codex-desktop-wrapper.js），本轮无法接入");
-  const codexDesktopLifecycle = new CodexDesktopLifecycle({
-    log: line => console.log(`[codex-desktop] ${line}`),
-    onReady: runtime => service?.attachCodexDesktopRuntime(runtime),
-    onOffline: runtime => service?.detachCodexDesktopRuntime(runtime),
-    resolveEndpoint: async () => readCodexDesktopEndpoint(endpointPath)?.url,
-    resolveStartupFailure: waiting => readDesktopRecoveryReason(endpointPath, waiting),
-    desktopRefresh: { journalDirectory: join(stateDir, "codex-desktop-refresh"), resolveBridge: () => readCodexDesktopEndpoint(endpointPath)?.refresh },
-    launchApp: async () => {
-      if (wrapper !== undefined && await launchCodexDesktopThroughWrapper(wrapper, endpointPath)) return;
-      await launchCodexDesktopApp();
-    },
-  });
-
-  const codexDesktopLaunchable = await codexDesktopLifecycle.isInstalled();
-
-  let dshRuntime: DshRuntime | undefined;
-  let dshLaunchable = false;
-  try { await resolveDshCommand(await providers.environment("dsh")); dshLaunchable = true; }
-  catch { /* Keep DeepSeek unavailable when its CLI or native provider configuration is missing. */ }
-  if (dshEnabled) {
-    try { dshRuntime = await DshRuntime.create(await providers.environment("dsh")); }
-    catch (error) { console.error(`[dsh] 后端未启用：${error instanceof Error ? error.message : String(error)}`); }
-  }
-
-  // DeepSeek Desktop (ADR-0076): opened by this Host on a phone request and attached through its own API Peer.
-  // Stopping releases only that connection (DSH-DESKTOP-07).
-  let dshDesktopRuntime: DshRuntime | undefined;
-  const dshDesktopLifecycle = new DshDesktopLifecycle({
-    stateDir,
-    log: line => console.log(`[dsh-desktop] ${line}`),
-    onStatusChange: status => {
-      console.log(`[dsh-desktop] ${status.state} · ${status.reason}`);
-      service?.announceDshDesktopStatus();
-    },
-  });
-  const dshDesktopLaunchable = await dshDesktopLifecycle.isInstalled();
-  const connectDshDesktop = async (existingOnly: boolean): Promise<DshRuntime | undefined> => {
-    if (dshDesktopRuntime?.isReady()) return dshDesktopRuntime;
-    const runtime = existingOnly ? await dshDesktopLifecycle.connectExisting() : await dshDesktopLifecycle.ensure();
-    if (runtime) dshDesktopRuntime = runtime;
-    return runtime;
+  let codexRuntime: CodexRuntime | undefined, codexPending: Promise<CodexRuntime | undefined> | undefined;
+  let codexGeneration = 0;
+  let codexDesktop: CodexDesktopLifecycle | undefined, dshDesktop: DshDesktopLifecycle | undefined;
+  const log = (line: string) => console.error(`[host] ${line}`);
+  const spawner = new SessionSpawner({ stateDir, log });
+  const ensureCodex = (): Promise<CodexRuntime | undefined> => {
+    const lease = enablement.lease("codex");
+    if (!lease) return Promise.resolve(undefined);
+    if (codexRuntime?.isReady()) return Promise.resolve(codexRuntime);
+    if (codexPending) return codexPending;
+    const generation = codexGeneration;
+    const pending = (async () => {
+      const server = await CodexAppServer.create({ log });
+      if (!lease.isCurrent() || generation !== codexGeneration) { await server.stop(); return undefined; }
+      return codexRuntime = new CodexRuntime({ server, ...(profile.headless ? { headless: true } : {}), sourceCoalesceMs: CODEX_SOURCE_COALESCE_MS, log, onEvent: () => {} });
+    })().finally(() => { if (codexPending === pending) codexPending = undefined; });
+    return codexPending = pending;
+  };
+  const connectDsh = async (existing: boolean): Promise<DshRuntime | undefined> => {
+    const lease = enablement.lease("dsh");
+    if (!lease) return undefined;
+    const env = await providers.environment("dsh");
+    if (!lease.isCurrent()) return undefined;
+    return existing ? DshRuntime.connectExisting(env) : DshRuntime.create(env);
   };
 
   try {
     service = await HostService.create({
-      ...(kimiRuntime === undefined ? {} : { kimiCodeRuntime: kimiRuntime }),
+      spawner,
+      agentEnablement: enablement,
+      ...(agyLocallyAllowed() && sessionsRoot === undefined ? { agyCredentialConfigured: () => agyEnvironmentKey() !== undefined, createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(stateDir, signal, { key: agyEnvironmentKey() }), hostId, agySubmissionFence(stateDir)) } : {}),
+      createKimiCodeRuntime: async (kind: KimiKind) => {
+        const source = kind === KIMI_DESKTOP_KIND ? "desktop" : "web";
+        if (source === "desktop" && !profile.launchDesktopAgents) throw new Error("当前平台不支持 Kimi Code 桌面接入");
+        return createLocalKimiRuntime({ stateDir, source, homeDir: config.kimiCodeHome,
+        ...(config.kimiCodeEndpoint === undefined || source !== config.kimiCodeSource ? {} : { endpoint: config.kimiCodeEndpoint }), log });
+      },
+      kimiCodeDesktopSupported: profile.launchDesktopAgents,
       providers,
       relayUrl: config.relayUrl,
-      relayTransport: config.relayTransport,
       relayHistoryMode: config.relayHistoryMode,
       credential: config.runtimeCredential,
       stateDir,
+      preferAutoSessionSpawn: profile.headless,
       ...(config.adminToken === undefined ? {} : { adminToken: config.adminToken }),
       // 隔离测试台用：只列这个目录里的 Pi 会话，避免联调时把真实会话（以及它们的运行状态）拉进来。
       ...(sessionsRoot === undefined ? {} : { sessionsRoot }),
       ...(config.lanPort === undefined ? {} : { lanPort: config.lanPort }),
-      ...(codexRuntime === undefined ? {} : { codexRuntime, codexLaunch: (request: { cwd: string }) => codexRuntime!.prepareTerminalLaunch(request.cwd) }),
-      ensureCodexDesktop: () => codexDesktopLifecycle.ensureReady(),
-      codexDesktopLaunchable,
-      codexDesktopStatus: () => codexDesktopLifecycle.status,
-      ...(dshRuntime === undefined ? {} : { dshRuntime }),
-      ensureDshRuntime: async () => {
-        if (dshRuntime?.isReady()) return dshRuntime;
-        dshRuntime = await DshRuntime.create(await providers.environment("dsh"));
-        return dshRuntime;
+      ensureCodexRuntime: ensureCodex,
+      codexLaunch: async request => {
+        const lease = enablement.lease("codex");
+        const runtime = await ensureCodex();
+        if (!runtime || !lease?.isCurrent()) throw new Error("Codex 终端接入未启用或未就绪");
+        service?.attachCodexRuntime(runtime);
+        return runtime.prepareTerminalLaunch(request.cwd);
       },
-      recoverDshRuntime: async () => {
-        if (dshRuntime?.isReady()) return dshRuntime;
-        const runtime = await DshRuntime.connectExisting(await providers.environment("dsh"));
-        if (runtime) dshRuntime = runtime;
-        return runtime;
+      prepareManagedCodex: async (kind, lease) => {
+        if (kind === "codex") {
+          if (codexEnabled || profile.headless) void ensureCodex().then(runtime => { if (runtime && lease.isCurrent()) service?.attachCodexRuntime(runtime); }).catch(error => log(String(error)));
+          return resolveCodexCommand().then(() => true, () => false);
+        }
+        if (!profile.launchDesktopAgents) return false;
+        const lifecycle = codexDesktop = createCodexDesktopLifecycle({
+          stateDir, log,
+          onReady: runtime => {
+            if (!lease.isCurrent() || codexDesktop !== lifecycle) throw new Error("Codex Desktop 接入已取消");
+            service?.attachCodexDesktopRuntime(runtime);
+          },
+          onOffline: runtime => service?.detachCodexDesktopRuntime(runtime),
+        });
+        const installed = await lifecycle.isInstalled();
+        if (lease.isCurrent()) void lifecycle.probe().catch(() => {});
+        return installed;
       },
-      dshLaunchable,
-      dshDesktopLaunchable,
-      dshDesktopStatus: () => dshDesktopLifecycle.status,
-      ensureDshDesktopRuntime: () => connectDshDesktop(false),
-      recoverDshDesktopRuntime: () => connectDshDesktop(true),
-      onDshDesktopOffline: reason => dshDesktopLifecycle.noteOffline(reason),
-      claude: {},
-      log: (line) => console.log(`[host] ${line}`),
-      onStateChange: (state) => console.log(`[host] relay ${state}`),
+      releaseManagedCodex: async kind => {
+        if (kind === "codex") {
+          codexGeneration++; codexPending = undefined;
+          const runtime = codexRuntime; codexRuntime = undefined;
+          await runtime?.stop();
+        } else {
+          const lifecycle = codexDesktop; codexDesktop = undefined;
+          await lifecycle?.stop();
+        }
+      },
+      ensureCodexDesktop: () => codexDesktop?.ensureReady() ?? Promise.resolve(undefined),
+      codexDesktopStatus: () => codexDesktop?.status,
+      ensureDshRuntime: () => connectDsh(false),
+      recoverDshRuntime: () => connectDsh(true),
+      ...(sessionsRoot === undefined ? { hermes: { getRemoteGateway: () => loadHermesRemoteGatewayConfig(stateDir) },
+        openClawLauncher: createOpenClawLocalLauncher(), createOpenCodeConnection: () => new OpenCodeServiceConnection({ launcher: createOpenCodeLocalLauncher() }) }
+        : { openClaw: false as const, opencodeConnection: false as const }),
+      prepareManagedDsh: async (kind, lease) => {
+        if (kind === "dsh") {
+          const env = await providers.environment("dsh");
+          if (!lease.isCurrent()) return false;
+          if (dshEnabled) void service?.prepareDshRuntime().catch(error => log(String(error)));
+          return resolveDshCommand(env).then(() => true, () => false);
+        }
+        if (!profile.launchDesktopAgents) return false;
+        const lifecycle = dshDesktop = new DshDesktopLifecycle({ stateDir, log, onStatusChange: () => {
+          if (lease.isCurrent()) service?.announceDshDesktopStatus();
+        } });
+        const installed = await lifecycle.isInstalled();
+        if (lease.isCurrent()) lifecycle.watch();
+        return installed;
+      },
+      releaseManagedDsh: kind => { if (kind === "dshDesktop") { dshDesktop?.stop(); dshDesktop = undefined; } },
+      dshDesktopStatus: () => dshDesktop?.status,
+      ensureDshDesktopRuntime: () => dshDesktop?.ensure() ?? Promise.resolve(undefined),
+      recoverDshDesktopRuntime: () => dshDesktop?.connectExisting() ?? Promise.resolve(undefined),
+      onDshDesktopOffline: reason => dshDesktop?.noteOffline(reason),
+      ...(cliExposesAgent(process.platform, "claude", false) ? { claude: {} } : {}),
+      log: (line) => console.error(`[host] ${line}`),
+      onStateChange: (state) => console.error(`[host] relay ${state}`),
       onPathChange: (deviceId, change) => {
-        console.log(`[host] 设备 ${deviceId} 切到${describePath(change.to)}`);
+        console.error(`[host] 设备 ${deviceId} 切到${describePath(change.to)}`);
       },
       onData: (_deviceId, payload) => {
-        console.log(`[host] 收到 ${payload.byteLength} 字节载荷，但没有对应的本机 runtime 能处理它`);
+        console.error(`[host] 收到 ${payload.byteLength} 字节载荷，但没有对应的本机 runtime 能处理它`);
       },
     });
 
     await service.start();
-    await codexDesktopLifecycle?.probe().catch(error => console.log(`[codex-desktop] 探测失败：${error instanceof Error ? error.message : String(error)}`));
-    dshDesktopLifecycle.watch();
-    console.log(`[host] hostId=${service.hostId} 已就绪，共 ${service.devices.length} 台已配对设备`);
+    console.error(`[host] hostId=${service.hostId} 已就绪，共 ${service.devices.length} 台已配对设备`);
     if (service.lan !== undefined) {
       const endpoints = service.lan.endpoints.map((entry) => `${entry.host}:${entry.port}`).join("、");
-      console.log(`[host] LAN 直连已就绪：${endpoints.length === 0 ? "（未找到非回环网卡）" : endpoints}`);
+      console.error(`[host] LAN 直连已就绪：${endpoints.length === 0 ? "（未找到非回环网卡）" : endpoints}`);
     }
     if (service.loopback !== undefined) {
       for (const runtime of service.localRuntimes) {
-        console.log(`[host] 本机已接入 runtime ${runtime.runtimeId}（${runtime.cwd}）`);
+        console.error(`[host] 本机已接入 runtime ${runtime.runtimeId}（${runtime.cwd}）`);
       }
-      console.log("[host] 在另一台终端启动 Pi 即会自动接上本机通道；Ctrl+C 退出");
+      console.error("[host] Agent 可在配对 App 的 Host 设置中修改；Ctrl+C 退出");
+    }
+    if (sessionsRoot === undefined && process.env.ORBIS_DISABLE_UPDATE_CHECK !== "1") {
+      void checkCliUpdate({ timeoutMs: 5_000 }).then(info => {
+        if (!info.updateAvailable || !info.latestVersion) return;
+        const hint = info.packagedBundleDir && process.platform === "linux"
+          ? "运行 `orbis update` 一键升级"
+          : "前往 https://orbising.com 或打开桌面客户端一键升级";
+        console.error(`[host] 发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}），${hint}`);
+      }).catch(() => {});
     }
 
-    await waitForSignal();
+    await shutdown;
   } finally {
-    try { await service?.stop(); }
+    try { await spawner.stopHeadless(); }
     finally {
-      dshDesktopLifecycle.stop();
-      await Promise.all([codexRuntime ? codexRuntime.stop() : codexServer?.stop(), codexDesktopLifecycle?.stop(), dshRuntime?.stop(), dshDesktopRuntime?.stop()]);
+      try { await service?.stop(); }
+      finally { await providers.closeRouting(); }
     }
   }
-  console.log("[host] 已退出");
+  console.error("[host] 已退出");
+}
+
+const agyLocallyAllowed = () => process.env.ORBIS_AGY_ENABLED === "1";
+
+function cliEnablement(stateDir: string, choices: Partial<Record<AgentKind, boolean>> = {}): AgentEnablementController {
+  return new AgentEnablementController(new AgentEnablementStore(stateDir, async () => {
+    const openClaw = await readOpenClawDesktopSettings(stateDir);
+    return { ...(openClaw.url ? { openclaw: true } : {}), ...choices };
+  }, kind => cliExposesAgent(process.platform, kind, agyLocallyAllowed())), () => {});
 }
 
 /** 配对模式：短命进程。开窗、收 PAIR_REQUEST、落盘，然后退出。 */
@@ -287,38 +362,12 @@ async function runPair(stateDirOption: string | undefined, printPayload = false)
     onStateChange: (state) => console.error(`[pair] relay ${state}`),
   });
 
-  await service.start();
-  const opened = await service.openPairingWindow();
-  const remainingSeconds = Math.round((opened.expiresAtMs - Date.now()) / 1_000);
-  const pairingText = encodePairingQrText(opened.payload);
-  if (printPayload) {
-    // 只有这一行写到 stdout：脚本可以直接拿去当载荷用，诊断信息全部留在 stderr。
-    console.log(pairingText);
-  } else {
-    process.stdout.write(await renderTerminalQr(pairingText));
-    console.log(`请用 Orbis APP 扫码。窗口 ${remainingSeconds} 秒后关闭。`);
+  const shutdown = waitForSignal();
+  try {
+    if (await runPairingWindow(service, paired, printPayload, shutdown.promise) === "expired") process.exitCode = 1;
+  } finally {
+    shutdown.dispose();
   }
-  const lan = opened.payload.lan;
-  if (lan !== undefined && lan.length > 0) {
-    console.log(`同一局域网内会直连：${lan.map((entry) => `${entry.host}:${entry.port}`).join("、")}`);
-  }
-
-  // 这个定时器**不能 unref**：配对进程里没有别的常驻句柄（LAN/loopback 都关着），
-  // Relay 掉线时剩下的只有它。unref 掉事件循环就空了，Node 会在扫码前直接退出
-  // （表现为 "Detected unsettled top-level await"）——配对窗口正是要活满的这段时间。
-  const expiry = new Promise<undefined>((resolve) => {
-    setTimeout(() => resolve(undefined), Math.max(0, opened.expiresAtMs - Date.now()));
-  });
-  const device = await Promise.race([paired, expiry]);
-  await service.stop();
-
-  if (device === undefined) {
-    console.error("配对窗口已过期，没有设备完成配对。");
-    process.exitCode = 1;
-    return;
-  }
-  console.log(`配对成功：${device.deviceId}`);
-  console.log("接着运行 `orbis host` 常驻即可。");
 }
 
 /**
@@ -385,17 +434,32 @@ async function runDevices(
   process.exitCode = 2;
 }
 
-async function renderTerminalQr(text: string): Promise<string> {
-  const QRCode = (await import("qrcode")).default;
-  return await QRCode.toString(text, { type: "terminal", small: true });
+async function runUpdate(
+  stateDirOption: string | undefined,
+  checkOnly: boolean,
+  siteUrlOption: string | undefined,
+): Promise<void> {
+  const result = await performCliUpdate({
+    checkOnly,
+    ...(siteUrlOption === undefined ? {} : { siteUrl: siteUrlOption }),
+  });
+  if (result.status === "updated" && await isLocalHostAlive(stateDirOption)) {
+    console.log("检测到 `orbis host` 正在后台运行，重启该进程后即可使用新版本。");
+  }
 }
 
-function waitForSignal(): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const done = (): void => resolve();
-    process.once("SIGINT", done);
-    process.once("SIGTERM", done);
-  });
+function waitForSignal(): { promise: Promise<void>; dispose: () => void } {
+  let resolveSignal!: () => void;
+  const promise = new Promise<void>(resolve => { resolveSignal = resolve; });
+  let settled = false;
+  const done = (): void => {
+    if (settled) return;
+    settled = true;
+    resolveSignal();
+  };
+  process.once("SIGINT", done);
+  process.once("SIGTERM", done);
+  return { promise, dispose: () => { process.off("SIGINT", done); process.off("SIGTERM", done); } };
 }
 
 await main();

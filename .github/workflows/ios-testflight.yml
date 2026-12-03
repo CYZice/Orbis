@@ -23,13 +23,14 @@ on:
         description: Send Apple notification to all testers assigned to this build after Beta Review approval
         type: boolean
         default: false
-      review_ready:
-        description: Confirm review Host, reviewer instructions and exact candidate validation are ready for external distribution
+      simulator_verified:
+        description: Confirm the candidate source passed iOS simulator verification
         type: boolean
         default: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: orbis-ios-testflight-external
@@ -49,11 +50,11 @@ jobs:
       - name: Check external release inputs
         if: inputs.operation == 'release' || inputs.operation == 'resume'
         env:
-          REVIEW_READY: ${{ inputs.review_ready }}
+          SIMULATOR_VERIFIED: ${{ inputs.simulator_verified }}
         run: |
           set -euo pipefail
-          if [[ "$REVIEW_READY" != true ]]; then
-            echo 'Verify the review environment and instructions before external distribution.' >&2
+          if [[ "$SIMULATOR_VERIFIED" != true ]]; then
+            echo 'Verify the candidate source on an iOS simulator before external distribution.' >&2
             exit 1
           fi
           : "${ASC_TESTFLIGHT_NOTES:?Add tester-facing What to Test notes.}"
@@ -88,8 +89,34 @@ jobs:
           set -euo pipefail
           python3 scripts/check-ios-export-compliance.py ios/Orbis/Orbis/Info.plist
           node scripts/ios-testflight-external.mjs preflight --upload-only --version "$IOS_VERSION" --build "$BUILD_NUMBER"
-      - name: Verify core protocol and build iOS Simulator app
+      - name: Check existing verified iOS CI run for HEAD
+        id: ios-verified
         if: inputs.operation == 'release' || inputs.operation == 'upload'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          verdict=$(node scripts/ci-verified-checks.mjs --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --mode ios)
+          echo "$verdict"
+          if printf '%s' "$verdict" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("verified") else 1)'; then
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "verified=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Identify Swift toolchain
+        id: swift
+        if: (inputs.operation == 'release' || inputs.operation == 'upload') && steps.ios-verified.outputs.verified != 'true'
+        run: echo "version=$(swift --version | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Restore Swift test bundle cache
+        if: (inputs.operation == 'release' || inputs.operation == 'upload') && steps.ios-verified.outputs.verified != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ios/Orbis/.build
+          key: swift-tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift.outputs.version }}-${{ hashFiles('ios/Orbis/Package.swift', 'ios/Orbis/Orbis/**', 'ios/Orbis/Tests/**', 'shared/**', 'scripts/check-ios.sh') }}
+          restore-keys: |
+            swift-tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift.outputs.version }}-
+      - name: Verify core protocol and build iOS Simulator app
+        if: (inputs.operation == 'release' || inputs.operation == 'upload') && steps.ios-verified.outputs.verified != 'true'
         run: bash scripts/check-ios.sh
       - name: Archive, verify the signed bundle, and upload to TestFlight
         if: inputs.operation == 'release' || inputs.operation == 'upload'
@@ -143,6 +170,7 @@ jobs:
           NOTIFY_APPROVED: ${{ inputs.notify_approved_build }}
         run: |
           set -euo pipefail
-          notify_args=()
-          if [[ "$NOTIFY_APPROVED" == true ]]; then notify_args+=(--notify-approved); fi
-          node scripts/ios-testflight-external.mjs distribute --version "$IOS_VERSION" --build "$BUILD_NUMBER" --wait 720 "${notify_args[@]}"
+          # Bash 3.2 with nounset rejects expansion of an empty array.
+          set -- scripts/ios-testflight-external.mjs distribute --version "$IOS_VERSION" --build "$BUILD_NUMBER" --wait 720
+          if [[ "$NOTIFY_APPROVED" == true ]]; then set -- "$@" --notify-approved; fi
+          node "$@"

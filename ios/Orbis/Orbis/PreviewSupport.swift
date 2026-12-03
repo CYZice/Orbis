@@ -98,7 +98,7 @@ struct ReplyCardMotionPreview: View {
     @State private var showNew = false
     @State private var arrivals = ReplyCardArrivals()
     @State private var expanded = false
-    @StateObject private var disclosureFrames = DisclosureFrameProbe()
+    @StateObject private var disclosureFrames = PreviewLayoutFrameProbe()
     private var measuresDisclosure: Bool { ProcessInfo.processInfo.arguments.contains("--preview-reply-disclosure") }
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -138,7 +138,7 @@ struct ReplyCardMotionPreview: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
                 .modifier(OrbisReplyCard(id: "old", parts: [.init(id: "text", text: text)], live: true, arrivals: nil))
-                .background { if measuresDisclosure { DisclosureFrameView(probe: disclosureFrames) } }
+                .background { if measuresDisclosure { PreviewLayoutFrameView(probe: disclosureFrames) } }
                 .accessibilityElement(children: .contain).accessibilityIdentifier("reply-card")
             if showNew {
                 VStack(alignment: .leading) { Text("NEW FIRST\nNEW SECOND\nNEW THIRD") }
@@ -153,9 +153,36 @@ struct ReplyCardMotionPreview: View {
     }
 }
 
-/// SC89: sample actual laid-out reply bounds while the nested disclosure animates.
+/// CHAT-PAGING-08: feed exact pull values without XCTest releasing the pointer
+/// before inspecting the threshold. Use the same progress pill as the transcript.
+struct HistoryStatusMotionPreview: View {
+    @Environment(\.colorScheme) private var scheme
+    @State private var stage = 0
+    @StateObject private var frames = PreviewLayoutFrameProbe()
+    private let progress: [CGFloat] = [0.25, 0.7, 1, 0.7, 1, 1]
+    private let narrow = ProcessInfo.processInfo.arguments.contains("--preview-narrow-history-status")
+
+    var body: some View {
+        VStack(spacing: 20) {
+            Button("Advance history status") {
+                frames.begin()
+                stage += 1
+            }.disabled(stage == progress.count - 1)
+                .accessibilityIdentifier("history-motion-advance")
+            Text(frames.report).font(.system(size: 1)).frame(height: 1)
+                .accessibilityIdentifier("history-motion-frames")
+            ChatHistoryProgress(loading: stage == progress.count - 1, pullProgress: { progress[stage] })
+                .background { PreviewLayoutFrameView(probe: frames) }
+                .frame(width: narrow ? 150 : nil)
+            Spacer()
+        }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(OrbisPalette(scheme).base)
+    }
+}
+
+/// Sample actual laid-out bounds across an animation (SC89, CHAT-PAGING-08).
 /// XCTest waits for idle after a tap, so endpoint snapshots alone miss a jump or reversal.
-private final class DisclosureFrameProbe: NSObject, ObservableObject {
+private final class PreviewLayoutFrameProbe: NSObject, ObservableObject {
     @Published private(set) var report = "idle"
     weak var view: UIView?
     private var link: CADisplayLink?
@@ -186,8 +213,8 @@ private final class DisclosureFrameProbe: NSObject, ObservableObject {
     }
 }
 
-private struct DisclosureFrameView: UIViewRepresentable {
-    let probe: DisclosureFrameProbe
+private struct PreviewLayoutFrameView: UIViewRepresentable {
+    let probe: PreviewLayoutFrameProbe
     func makeUIView(context: Context) -> UIView {
         let view = UIView(); view.isUserInteractionEnabled = false
         probe.view = view
@@ -475,8 +502,11 @@ func makePreviewStore(screen: String) -> OrbisStore {
     // keystroke's draft write triggers; preview drafts start empty and files stay temporary.
     let standardPreferences = ProcessInfo.processInfo.arguments.contains("--preview-standard-preferences")
     if standardPreferences { UserDefaults.standard.removeObject(forKey: "orbis.sessionDrafts") }
-    let store = OrbisStore(secure: PreviewStorage(empty: screen == "pairing", twoHosts: twoHosts), preferences: standardPreferences ? .standard : nil,
-                           transferRoot: standardPreferences ? FileManager.default.temporaryDirectory.appendingPathComponent("orbis-preview-" + UUID().uuidString) : nil,
+    let browserPreferences = screen == "downloads" && ProcessInfo.processInfo.arguments.contains("--preview-download-browser")
+    let preferences = browserPreferences ? UserDefaults(suiteName: "orbis.preview.download-browser") : (standardPreferences ? UserDefaults.standard : nil)
+    if browserPreferences { preferences?.removePersistentDomain(forName: "orbis.preview.download-browser") }
+    let store = OrbisStore(secure: PreviewStorage(empty: screen == "pairing", twoHosts: twoHosts), preferences: preferences,
+                           transferRoot: preferences == nil ? nil : FileManager.default.temporaryDirectory.appendingPathComponent("orbis-preview-" + UUID().uuidString),
                            transportFactory: { pairing in pairing.hostId == "preview-host" ? transport : PreviewTransport(screen: screen, variant: 1) })
     PreviewViewportUpdates.changeList = { [weak store, weak transport] operation in
         transport?.changeList(operation)
@@ -497,7 +527,9 @@ func makePreviewStore(screen: String) -> OrbisStore {
         }
     }
     transport.launchGate = { [weak store] in
-        store?.pendingSends.items.contains { if case .waiting = $0.state { return true }; return false } == true
+        // LAUNCH-FIRST-01 queues the draft's first message immediately on launch;
+        // wait until a follow-up message is sent while launching before coming online.
+        (store?.pendingSends.items.filter { if case .waiting = $0.state { return true }; return false }.count ?? 0) >= 2
     }
     if screen == "chat", let mode = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--preview-upload-waiting") }) {
         // 夹具（ADR-0049 §6.1–§6.2）：输入框挂一个正在上传的图片；带着它发出消息后推进进度，
@@ -509,6 +541,22 @@ func makePreviewStore(screen: String) -> OrbisStore {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             store.executeSlash("model", args: "model-a")
+        }
+    }
+    if ProcessInfo.processInfo.arguments.contains("--preview-f4-banner") ||
+       ProcessInfo.processInfo.arguments.contains("--preview-f3-toast") {
+        let showBanner = ProcessInfo.processInfo.arguments.contains("--preview-f4-banner")
+        let showToast = ProcessInfo.processInfo.arguments.contains("--preview-f3-toast")
+        Task { @MainActor in
+            // `device.ready` clears recovered banners. Inject only after it publishes the preview runtime.
+            for _ in 0..<100 where store.selectedRuntime == nil { try? await Task.sleep(for: .milliseconds(50)) }
+            guard store.selectedRuntime != nil else { return }
+            if showBanner {
+                store.presentFeedback(.banner, L10n.tr("这台手机的配对已失效"), condition: .pairing, action: .pair)
+            }
+            if showToast {
+                store.presentFeedback(.toast, L10n.tr("草稿已保留"), action: .restoreDraft)
+            }
         }
     }
     if PreviewHistoryPrependProbe.enabled { PreviewHistoryPrependProbe.shared.bind(store.chatScreens) }
@@ -646,16 +694,11 @@ private final class PreviewStorage: SecureStorage {
 
 @MainActor
 private final class PreviewTransport: OrbisTransport {
-    var relayTransportKind: RelayTransportKind? {
-        ProcessInfo.processInfo.arguments.contains("--preview-relay-quic") ? .quic : .ws
-    }
-    var relayTransportMode: RelayTransportMode = .auto
     let screen: String
     /// 0 is the main fixture computer; 1 is a second computer with its own sessions.
     let variant: Int
     init(screen: String, variant: Int = 0) { self.screen = screen; self.variant = variant }
     var receive: (([String: Any], String?) -> Void)?
-    func setRelayTransportMode(_ mode: RelayTransportMode) { relayTransportMode = mode }
     var sequence = 0
     private var archivedSessionIds: Set<String> = []
     private var providerRevision = 1
@@ -745,10 +788,19 @@ private final class PreviewTransport: OrbisTransport {
             }
             if ProcessInfo.processInfo.arguments.contains("--preview-background-tasks") { runtimes[0]["agentKind"] = "claude"; runtimes[0]["name"] = "Claude Code" }
             let launchableDshOnly = ProcessInfo.processInfo.arguments.contains("--preview-launchable-dsh")
-            receive(["type": "device.ready", "protocolVersion": orbisProtocolVersion, "modelEpoch": "preview-model", "notificationEpoch": "preview-notices", "runtimes": runtimes,
+            let managedDial = ProcessInfo.processInfo.arguments.contains("--preview-agent-enablement")
+            let providerAgents = managedDial ? ["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop"]
+                : screen == "providers" ? ["pi", "codex", "claude", "dsh"] : ["pi", "codex", "dsh"]
+            var ready: [String: Any] = ["type": "device.ready", "protocolVersion": orbisProtocolVersion, "modelEpoch": "preview-model", "notificationEpoch": "preview-notices", "runtimes": runtimes,
                      "sessionConfiguration": ProcessInfo.processInfo.arguments.contains("--preview-permission-options") ? 1 : 0,
-                     "agents": launchableDshOnly ? ["pi"] : ["pi", "codex", "dsh"],
-                     "launchableAgents": launchableDshOnly ? ["pi", "dsh"] : ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop-only") ? ["codexDesktop"] : ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop") ? ["pi", "codex", "codexDesktop", "dsh"] : ["pi", "codex", "dsh"]], "ctl")
+                     "agents": launchableDshOnly ? ["pi"] : providerAgents,
+                     "launchableAgents": launchableDshOnly ? ["pi", "dsh"] : managedDial ? ["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop", "pi"] : ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop-only") ? ["codexDesktop"] : ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop") ? ["pi", "codex", "codexDesktop", "dsh"] : ["pi", "codex", "dsh"]]
+            if managedDial {
+                let features = ["agent.enablement.v1", "agent.kimiCode", "agent.kimiCodeDesktop"]
+                ready["hostFeatures"] = features
+                ready["deviceFeatures"] = features
+            }
+            receive(ready, "ctl")
             var path: [String: Any] = ["type": "device.path", "path": "relay"]
             if !ProcessInfo.processInfo.arguments.contains("--preview-no-rtt") { path["rttMs"] = 42 }
             receive(path, "ctl")
@@ -1037,8 +1089,27 @@ private final class PreviewTransport: OrbisTransport {
                     rows.append(["runtimeId": runtime, "requestId": "preview-approval", "extensionId": "preview", "kind": "confirm", "title": "允许执行验证命令？", "description": "Agent 请求运行项目的测试，以检查本次修改。", "argumentSummary": "swift test --package-path ios/Orbis", "expiresAt": expires])
                 }
                 if screen == "interactions" {
-                    for (id, title, kind) in [("draft-one", "填写验证说明", "input"), ("draft-two", "确认下一步", "confirm")] {
-                        rows.append(["runtimeId": runtime, "requestId": id, "extensionId": "preview", "kind": kind, "title": title, "placeholder": "输入验证说明", "expiresAt": expires])
+                    if ProcessInfo.processInfo.arguments.contains("--preview-questionnaire") {
+                        let firstOptions: [[String: Any]] = (1...12).map { index in
+                            ["value": "choice-\(index)", "label": "长选项 \(index)", "description": "用于验证回答卡片在内容超出可视区域时仍可独立滚动。"]
+                        }
+                        var questions: [[String: Any]] = [
+                            ["id": "preference", "header": "偏好", "question": "请选择一个偏好", "options": firstOptions,
+                             "multiSelect": false, "allowOther": true, "allowNotes": true, "secret": false],
+                            ["id": "details", "header": "补充", "question": "是否还需要补充说明？", "options": [
+                                ["value": "yes", "label": "需要", "description": "继续填写补充说明。"],
+                                ["value": "no", "label": "不需要", "description": "无需填写其他内容。"],
+                             ], "multiSelect": false, "allowOther": false, "allowNotes": false, "secret": false],
+                        ]
+                        if ProcessInfo.processInfo.arguments.contains("--preview-questionnaire-single") {
+                            questions = Array(questions.prefix(1))
+                        }
+                        rows.append(["runtimeId": runtime, "requestId": "preview-questionnaire", "extensionId": "preview",
+                                     "kind": "questionnaire", "title": "回答问题", "expiresAt": expires, "questions": questions])
+                    } else {
+                        for (id, title, kind) in [("draft-one", "填写验证说明", "input"), ("draft-two", "确认下一步", "confirm")] {
+                            rows.append(["runtimeId": runtime, "requestId": id, "extensionId": "preview", "kind": kind, "title": title, "placeholder": "输入验证说明", "expiresAt": expires])
+                        }
                     }
                 }
                 return Dictionary(uniqueKeysWithValues: rows.map { ($0["requestId"] as! String, $0) })
@@ -1118,13 +1189,29 @@ private final class PreviewTransport: OrbisTransport {
             receive?(snapshot, "ctl")
         } else if object["type"] as? String == "provider.subscription", let kind = object["kind"] as? String {
             let used = quotaReads; quotaReads += 1
+            let failQuota = ProcessInfo.processInfo.arguments.contains("--preview-quota-error") && used == 1
             Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(900))
-                self?.receive?(["type": "provider.subscription.result", "requestId": object["requestId"]!, "kind": kind, "id": object["id"]!,
-                    "quota": ["checkedAt": 1793232000000, "windows": [
-                        ["name": "five_hour", "remainingPercent": (kind == "codex" ? 82 : 64) - used, "resetsAt": 1793242000000],
-                        ["name": "seven_day", "remainingPercent": kind == "codex" ? 35 : 18, "resetsAt": 1793432000000]]]], "ctl")
+                try? await Task.sleep(for: .milliseconds(failQuota ? 150 : 900))
+                if failQuota {
+                    self?.receive?(["type": "provider.subscription.result", "requestId": object["requestId"]!, "kind": kind, "id": object["id"]!,
+                        "error": "登录已过期，请重新登录电脑端"], "ctl")
+                } else {
+                    self?.receive?(["type": "provider.subscription.result", "requestId": object["requestId"]!, "kind": kind, "id": object["id"]!,
+                        "quota": ["checkedAt": 1793232000000, "windows": [
+                            ["name": "five_hour", "remainingPercent": (kind == "codex" ? 82 : 64) - used, "resetsAt": 1793242000000],
+                            ["name": "seven_day", "remainingPercent": kind == "codex" ? 35 : 18, "resetsAt": 1793432000000]]]], "ctl")
+                }
             }
+        } else if object["type"] as? String == "agent.enablement.read" {
+            let agents: [[String: Any]] = [
+                ["kind": "codex", "label": "Codex CLI", "enabled": true],
+                ["kind": "codexDesktop", "label": "Codex Desktop", "enabled": true],
+                ["kind": "kimiCode", "label": "Kimi Code Web", "enabled": true],
+                ["kind": "kimiCodeDesktop", "label": "Kimi Code 桌面版", "enabled": true],
+                ["kind": "pi", "label": "Pi", "enabled": false]
+            ]
+            receive?(["type": "agent.enablement.snapshot", "requestId": object["requestId"]!,
+                      "snapshot": ["revision": 1, "agents": agents]], "ctl")
         } else if object["type"] as? String == "provider.switch", let kind = object["kind"] as? String, let id = object["id"] as? String {
             if kind == "pi" {
                 if object["enabled"] as? Bool == true { enabledProviders[kind, default: []].insert(id) }
@@ -1142,8 +1229,29 @@ private final class PreviewTransport: OrbisTransport {
             receive?(["type": "diagnostics.page", "requestId": object["requestId"]!,
                       "page": ["records": records, "nextCursor": next ? "preview-next" as Any : NSNull(), "truncated": false]], "ctl")
         } else if object["type"] as? String == "session.browse" {
-            receive?(["type": "session.browse.result", "requestId": object["requestId"]!, "path": object["path"] as? String ?? "/Projects", "parent": "/",
-                      "entries": [["name": "orbis", "isDir": true, "hasSessions": true], ["name": "website", "isDir": true, "hasSessions": true], ["name": "experiments", "isDir": true, "hasSessions": false]]], "ctl")
+            let path = object["path"] as? String
+            if ProcessInfo.processInfo.arguments.contains("--preview-chat-path-mention") {
+                let entries: [[String: Any]] = path == "/Projects/orbis" ? [
+                    ["name": "ios", "isDir": true, "hasSessions": false],
+                    ["name": "README.md", "isDir": false, "hasSessions": false],
+                    ["name": "Package.swift", "isDir": false, "hasSessions": false]
+                ] : [["name": "orbis", "isDir": true, "hasSessions": true]]
+                receive?(["type": "session.browse.result", "requestId": object["requestId"]!, "path": path ?? "/Projects", "parent": "/Projects", "entries": entries], "ctl")
+            } else if screen == "downloads" && ProcessInfo.processInfo.arguments.contains("--preview-download-browser") {
+                if path == "/missing" {
+                    receive?(["type": "protocol.error", "requestId": object["requestId"]!, "code": "session_request_failed", "message": "目录不可读"], "ctl")
+                } else {
+                    let entries: [[String: Any]] = path == "/Projects/releases" ?
+                        ["report.zip", "notes.txt"].map { ["name": $0, "isDir": false, "hasSessions": false] } :
+                        [["name": path == nil ? "/Projects" : "releases", "isDir": true, "hasSessions": false]]
+                    var result: [String: Any] = ["type": "session.browse.result", "requestId": object["requestId"]!, "path": path ?? "", "entries": entries]
+                    if path == "/Projects/releases" { result["parent"] = "/Projects" }
+                    receive?(result, "ctl")
+                }
+            } else {
+                receive?(["type": "session.browse.result", "requestId": object["requestId"]!, "path": path ?? "/Projects", "parent": "/",
+                          "entries": [["name": "orbis", "isDir": true, "hasSessions": true], ["name": "website", "isDir": true, "hasSessions": true], ["name": "experiments", "isDir": true, "hasSessions": false]]], "ctl")
+            }
         } else if object["type"] as? String == "runtime.git.request" {
             ChatLifecycleProbe.shared.gitRequested()
             receive?(["type": "runtime.git", "requestId": object["requestId"]!, "runtimeId": object["runtimeId"]!, "sessionId": "session-1", "cwd": "/Projects/orbis", "branch": "main"], "ctl")
@@ -1248,9 +1356,12 @@ private final class PreviewTransport: OrbisTransport {
                         self.event(["type": "command.result", "commandId": commandId, "ok": false, "status": "failure", "error": "runtime_busy"], runtimeId: runtime)
                         return
                     }
+                    if mode == "pi" {
+                        self.event(["type": "command.result", "commandId": commandId, "ok": true, "status": "pending"], runtimeId: runtime)
+                        // Long enough for UI automation to observe the pending row before the Host commits it.
+                        try? await Task.sleep(nanoseconds: 3_600_000_000)
+                    }
                     self.event(["type": "command.result", "commandId": commandId, "ok": true, "status": "success"], runtimeId: runtime)
-                    // Long enough for UI automation to observe the pending row before the Host commits it.
-                    if mode == "pi" { try? await Task.sleep(nanoseconds: 4_000_000_000) }
                     self.commitSent(text: text, clientId: clientId, runtime: runtime)
                 }
             } else if type == "slash.execute" {
@@ -1296,7 +1407,8 @@ private final class PreviewTransport: OrbisTransport {
                      "official": id == "official", "subscriptionSupported": id == "official" && ["codex", "claude"].contains(kind)]
                 }
                 return ["agentKind": kind, "availability": "ready", "current": enabledProviders[kind]?.sorted().first as Any,
-                        "modelProvider": "openai", "profiles": profiles, "profilesTruncated": false,
+                        "modelProvider": "openai", "profiles": profiles,
+                        "profilesTruncated": ProcessInfo.processInfo.arguments.contains("--preview-provider-problem"),
                         "authenticated": true, "switching": false, "usage": ["availability": "unknown", "detail": NSNull()],
                         "authentication": ["availability": "ready", "method": "api_key", "credentialPresent": true, "bindingReady": true, "verified": NSNull()],
                         "health": ["availability": "unknown", "circuits": []]]
@@ -1305,9 +1417,25 @@ private final class PreviewTransport: OrbisTransport {
         case "diagnostics": return ["records": 3, "dropped": 0, "persistFailures": 0, "checkedAt": 1793232000000]
         case "catalog": return ["totalSessions": 7, "truncated": false, "nextCursor": NSNull(),
                                 "backends": ["pi", "codex", "dsh"].map { ["kind": $0, "ready": true, "complete": true] }]
-        case "backends": return ["backends": ["pi", "codex", "dsh"].map { ["kind": $0, "ready": true] },
-                                 "agents": ["pi", "codex", "dsh"], "launchableAgents": ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop-only") ? ["codexDesktop"] : ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop") ? ["pi", "codex", "codexDesktop", "dsh"] : ["pi", "codex", "dsh"],
-                                 "codexDesktop": ["state": "closed", "reason": "Codex 桌面版未打开"]]
+        case "backends":
+            let arguments = ProcessInfo.processInfo.arguments
+            let openCodeReady = arguments.contains("--preview-opencode-ready")
+            let openCodeIncompatible = arguments.contains("--preview-opencode-incompatible")
+            let managedDial = arguments.contains("--preview-agent-enablement")
+            let baseAgents = managedDial ? ["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop"]
+                : screen == "providers" ? ["pi", "codex", "claude", "dsh"] : ["pi", "codex", "dsh"]
+            let agents = baseAgents + (openCodeReady ? ["opencode"] : [])
+            let launchable = managedDial ? ["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop", "pi"]
+                : arguments.contains("--preview-draft-desktop-only") ? ["codexDesktop"]
+                : arguments.contains("--preview-draft-desktop") ? ["pi", "codex", "codexDesktop", "dsh"] : agents
+            var rows: [[String: Any]] = baseAgents.map { ["kind": $0, "ready": true] }
+            if openCodeReady {
+                rows.append(["kind": "opencode", "ready": true])
+            } else if openCodeIncompatible {
+                rows.append(["kind": "opencode", "ready": false, "reason": "unsupported_version"])
+            }
+            return ["backends": rows, "agents": agents, "launchableAgents": launchable,
+                    "codexDesktop": ["state": "closed", "reason": "Codex Desktop 未打开"]]
         case "management": return ["lifecycle": "running", "platform": "darwin", "nodeVersion": "v24"]
         default: return [:]
         }
@@ -1450,12 +1578,14 @@ private final class PreviewTransport: OrbisTransport {
             }
             return transcript
         }
-        return [message("m1", role: "user", text: "把 iOS 的 UI 和交互体验对齐到 Android，一个页面一个页面做。"),
+        let base = [message("m1", role: "user", text: "把 iOS 的 UI 和交互体验对齐到 Android，一个页面一个页面做。"),
          ["messageId": "m2", "role": "assistant", "timestamp": 1793232000001, "content": [
             ["type": "thinking", "text": "先确认两端已有的页面和交互，再逐页对齐视觉、导航和状态反馈。"],
             ["type": "text", "text": "已经梳理了两端的页面结构。接下来按顺序处理：\n\n- 配对与扫码\n- 会话主页和目录\n- 聊天、历史与分支\n\n统一浅色、深色配色和控件的按压反馈。"]]],
          message("m3", role: "user", text: "聊天输入和滚动也要保持一致。"),
          message("m4", role: "assistant", text: "阅读旧消息时会保留当前位置，点击右下角按钮可以跳回最新消息。\n\n```swift\nlet followsLatest = isNearBottom\nif followsLatest {\n    scrollToLatest()\n}\n```\n\n**草稿按电脑和会话隔离**，返回目录后仍会保留。")]
+        let historyPrefix = (screen == "approval" && ProcessInfo.processInfo.arguments.contains("--preview-long-transcript")) ? recycleHistory : []
+        return historyPrefix + base
             // M16: a file the reply produced, to download from the chat.
             + (ProcessInfo.processInfo.arguments.contains("--preview-chat-artifact") ? [["messageId": "m5", "role": "assistant", "timestamp": 1793232000002,
                 "content": [["type": "artifact", "artifact": ["artifactId": "3f2504e0-4f89-11d3-9a0c-0305e82c3301", "fileName": "report.pdf",

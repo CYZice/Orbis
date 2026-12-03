@@ -2,15 +2,27 @@ import { describe, expect, it } from "vitest";
 import { type AgentSessionSummary, type CatalogQueryRequest, type HostCatalogState } from "@orbis/protocol";
 import { AgentStateRegistry } from "./agent-state-registry.js";
 import { CompactStateModel } from "./compact-state-model.js";
-import { agentViews, allowsAgent, allowsAgentRequest, hiddenKinds, projectAgentMessage } from "./device-agent-visibility.js";
+import { agentViews, allowsAgent, allowsAgentRequest, deviceAgentView, hiddenKinds, policyAgentViews, projectAgentMessage } from "./device-agent-visibility.js";
 import { HostStateFacts } from "./host-state-facts.js";
 
-const kinds = ["pi", "dshDesktop", "kimiCode"] as const;
-const row = (index: number): AgentSessionSummary => ({ agentKind: kinds[index % 3]!, sessionId: `s${index}`,
+const kinds = ["pi", "dshDesktop", "kimiCode", "kimiCodeDesktop", "openclaw", "hermes", "agy"] as const;
+const row = (index: number): AgentSessionSummary => ({ agentKind: kinds[index % kinds.length]!, sessionId: `s${index}`,
   cwd: `/isolated/${index % 6}`, hostname: "fixture", createdAt: 1, modifiedAt: 200 - index, messageCount: 0, firstMessage: "a".repeat(900) });
 
 describe("KIMI-06 negotiated device projections", () => {
-  it("keeps all four snapshot projections, compact baselines, query totals and continuation cursors separate", () => {
+  it("isolates Kimi Web and Desktop sessions and requests by their declared features", () => {
+    const webOnly = deviceAgentView(new Set(["agent.kimiCode"]));
+    const both = deviceAgentView(new Set(["agent.kimiCode", "agent.kimiCodeDesktop"]));
+    const web = { agentKind: "kimiCode", runtimeId: "kimi-code:web-root:session_one", sessionId: "kimi-code:web-root:session_one" };
+    const desktop = { agentKind: "kimiCodeDesktop", runtimeId: "kimi-code-desktop:desktop-root:session_one", sessionId: "kimi-code-desktop:desktop-root:session_one" };
+    expect(allowsAgentRequest(webOnly, { type: "session.activate", target: { type: "resume", ...web } })).toBe(true);
+    expect(allowsAgentRequest(webOnly, { type: "session.activate", target: { type: "resume", ...desktop } })).toBe(false);
+    expect(allowsAgentRequest(both, { type: "session.activate", target: { type: "resume", ...desktop } })).toBe(true);
+    expect(projectAgentMessage(webOnly, { type: "runtime.online", runtime: desktop })).toBeUndefined();
+    expect(projectAgentMessage(both, { type: "runtime.online", runtime: desktop })).toEqual({ type: "runtime.online", runtime: desktop });
+  });
+
+  it("keeps negotiated snapshot projections, compact baselines, query totals and continuation cursors separate", () => {
     const scope = { kind: "host" } as const;
     const registry = new AgentStateRegistry();
     const facts = new HostStateFacts({ registry });
@@ -52,6 +64,18 @@ describe("KIMI-06 negotiated device projections", () => {
       expect(facts.catalogRange({ cursor }, hiddenKinds(view)).error).toBe("snapshot_changed");
     }
     compact.close();
+  });
+
+  it("projects Host-disabled sources even for released clients without a feature declaration", () => {
+    const disabled = new Set(["dsh", "codex"] as const);
+    const view = deviceAgentView(undefined, disabled);
+    expect(hiddenKinds(view)).toEqual(expect.arrayContaining(["dsh", "codex"]));
+    expect(policyAgentViews(disabled)).toContain(view);
+    expect(policyAgentViews(disabled).length).toBeLessThanOrEqual(agentViews.length + 1);
+    expect(allowsAgentRequest(view, { type: "session.activate", target: { type: "resume", sessionId: "dsh:cached" } })).toBe(false);
+    expect(allowsAgentRequest(view, { type: "runtime.command", runtimeId: "codex:cached" })).toBe(false);
+    expect(projectAgentMessage(view, { type: "device.ready", agents: ["pi", "codex", "dsh"], runtimes: [{ runtimeId: "dsh:cached" }] }))
+      .toMatchObject({ agents: ["pi"], runtimes: [] });
   });
 
   it("rejects envelope identities without filtering the user's text", () => {

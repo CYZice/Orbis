@@ -5,14 +5,48 @@
 
 class NeuSurfaceTest : public QObject {
     Q_OBJECT
-    static QImage render(NeuSurface &surface) {
+    static QImage paintImmediately(NeuSurface &surface) {
         QImage image(QSize(int(std::ceil(surface.width())), int(std::ceil(surface.height()))), QImage::Format_ARGB32_Premultiplied);
         image.fill(Qt::transparent);
         QPainter painter(&image);
         surface.paint(&painter);
         return image;
     }
+    static QImage render(NeuSurface &surface) {
+        if (!QTest::qWaitFor([&] { return surface.hasCurrentShadows(); }, 5000)) {
+            QTest::qFail("The current shadow did not become ready", __FILE__, __LINE__);
+            return {};
+        }
+        return paintImmediately(surface);
+    }
 private slots:
+    // HOST-PERF-05: a first paint cannot fill a cache synchronously; rapid
+    // geometry/palette changes cancel obsolete work rather than showing it later.
+    void coldPaintDoesNotWaitForShadows() {
+        NeuSurface surface;
+        surface.setSize(QSizeF(640, 440));
+        surface.setMargin(16);
+        QVERIFY(!surface.hasCurrentShadows());
+        const auto first = paintImmediately(surface);
+        QCOMPARE(first.pixelColor(320, 220), surface.surface());
+        QCOMPARE(qAlpha(first.pixel(630, 220)), 0);
+        QVERIFY(!surface.hasCurrentShadows());
+
+        surface.startShadows();
+        const auto obsolete = surface.m_cancelShadows;
+        QVERIFY(obsolete);
+        surface.setSize(QSizeF(160, 96));
+        surface.setShadeColor(QColor("#162435"));
+        QVERIFY(obsolete->load());
+        const auto settled = render(surface);
+        QVERIFY(qAlpha(settled.pixel(148, 48)) > 0);
+        NeuSurface fresh;
+        fresh.setSize(surface.size());
+        fresh.setMargin(surface.margin());
+        fresh.setShadeColor(surface.shadeColor());
+        QCOMPARE(settled, render(fresh));
+    }
+
     void outerShadowFollowsGaussianFalloff() {
         NeuSurface surface;
         surface.setSize(QSizeF(160, 96));
@@ -39,6 +73,27 @@ private slots:
         QCOMPARE(image.pixelColor(80, 48), surface.surface());
         QVERIFY(image.pixelColor(17, 48).lightness() < surface.surface().lightness());
         QVERIFY(image.pixelColor(142, 48).lightness() > surface.surface().lightness());
+    }
+    // S67: a modal suppresses only the outer light, including after a raised frame was cached.
+    void modalKeepsCastShadowAndInsetReliefWithoutOuterHighlight() {
+        NeuSurface surface;
+        surface.setSize(QSizeF(160, 96));
+        surface.setMargin(16);
+        const auto raised = render(surface);
+        surface.setOuterHighlightEnabled(false);
+        const auto modal = render(surface);
+        QCOMPARE(modal.pixelColor(80, 48), surface.surface());
+        QVERIFY(qAlpha(raised.pixel(80, 10)) > 0);
+        // The dark Gaussian has a faint tail here; the upper sample must be cast shadow only.
+        QVERIFY(qAlpha(modal.pixel(80, 10)) <= 2);
+        QVERIFY(qAlpha(modal.pixel(148, 48)) > 0);
+        surface.setInset(true);
+        const auto inset = render(surface);
+        QVERIFY(inset.pixelColor(142, 48).lightness() > surface.surface().lightness());
+        surface.setOuterHighlightEnabled(true);
+        QCOMPARE(render(surface), inset);
+        surface.setInset(false);
+        QCOMPARE(render(surface), raised);
     }
     void geometryAndModeChangesRefreshShadowCache() {
         NeuSurface surface;

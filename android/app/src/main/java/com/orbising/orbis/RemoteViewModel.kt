@@ -169,17 +169,45 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         setActiveHost(hostId)
     }
 
-    /** Saves phone-to-Relay selection for the active Host. */
-    fun setRelayTransportMode(mode: RelayTransportMode) {
-        active()?.setRelayTransportMode(mode)
+    fun setAgentEnabled(hostId: String?, kind: String, enabled: Boolean, review: AgentDialReview? = null, expectedRevision: Long? = null) {
+        active()?.takeIf { it.hostId == hostId }?.setAgentEnabled(kind, enabled, review, expectedRevision)
+    }
+    fun dismissAgentDialReview(hostId: String?, review: AgentDialReview) {
+        active()?.takeIf { it.hostId == hostId }?.dismissAgentDialReview(review)
+    }
+    fun refreshAgentEnablement(hostId: String?) { active()?.takeIf { it.hostId == hostId }?.refreshAgentEnablement() }
+    fun refreshAgentExtensions(hostId: String?) { active()?.takeIf { it.hostId == hostId }?.refreshAgentExtensions() }
+    fun toggleExtensionMcp(hostId: String?, serverId: String, target: String, enabled: Boolean) {
+        active()?.takeIf { it.hostId == hostId }?.toggleExtensionMcp(serverId, target, enabled)
+    }
+    fun toggleExtensionSkill(hostId: String?, skillId: String, target: String, enabled: Boolean) {
+        active()?.takeIf { it.hostId == hostId }?.toggleExtensionSkill(skillId, target, enabled)
+    }
+    fun resyncAgentExtensions(hostId: String?, target: String? = null) {
+        active()?.takeIf { it.hostId == hostId }?.resyncAgentExtensions(target)
+    }
+
+    fun hasActiveRelayPairing(): Boolean = pairingOrder.value.any { it.hostId == activeHostId.value }
+
+    suspend fun relayTelemetryConsent(): Boolean? {
+        val pairing = pairingOrder.value.firstOrNull { it.hostId == activeHostId.value } ?: return null
+        return RelayClient().telemetryConsent(pairing.credential())
+    }
+
+    suspend fun setRelayTelemetryConsent(enabled: Boolean): Boolean? {
+        val pairing = pairingOrder.value.firstOrNull { it.hostId == activeHostId.value } ?: return null
+        return RelayClient().setTelemetryConsent(pairing.credential(), enabled)
     }
 
     private fun setActiveHost(hostId: String?) {
+        if (active()?.hostId != hostId) active()?.cancelQueuedAgentDial()
         active()?.closeToolDetail()
         active()?.closeChangeViewer()
         val resolved = synchronized(lock) { hostId?.takeIf { connections.containsKey(it) } }
             ?: pairingOrder.value.firstOrNull()?.hostId
         if (activeHostId.value != resolved) {
+            active()?.browserPreview?.close()
+            active()?.dismissBrowse(forDownload = true)
             active()?.clearFeedbackScope()
             active()?.setFeedbackVisible(false)
         }
@@ -207,6 +235,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         pairing?.let { removed ->
             val credential = removed.credential()
             viewModelScope.launch(Dispatchers.IO) {
+                stores.downloadBrowserPaths.clear(id)
                 val downloadIds = stores.downloads.load().filter { it.hostId == id }.map(ArtifactDownload::taskId).toSet()
                 val uploadIds = stores.uploads.load().filter { it.hostId == id }.map(UploadTask::taskId).toSet()
                 if (downloadIds.isNotEmpty()) stores.downloads.delete(downloadIds)
@@ -311,6 +340,9 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshHome() = active()?.refreshHome()
 
     fun refreshDiagnostics(cursor: String? = null) = active()?.refreshDiagnostics(cursor)
+    fun refreshHostResources() = active()?.refreshHostResources()
+    fun runHostResourceAction(action: kotlinx.serialization.json.JsonObject) = active()?.runHostResourceAction(action)
+    fun clearHostResourceError() = active()?.clearHostResourceError()
 
     fun refreshProviderFacts() = active()?.refreshProviderModel()
     fun refreshHostModel(domains: List<String> = HOME_HOST_MODEL_DOMAINS, force: Boolean = false) = active()?.refreshHostModel(domains, force)
@@ -350,11 +382,11 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /** Switches to [hostId] and opens its runtime (or activates the Session) in one step. */
-    fun openSession(hostId: String, sessionId: String) {
+    fun openSession(hostId: String, sessionId: String, codexLaunchMode: String? = null) {
         val connection = connectionFor(hostId) ?: return
         setActiveHost(hostId)
-        val runtime = connection.state.value.runtimes.values.firstOrNull { it.sessionId == sessionId }
-        if (runtime != null) connection.selectRuntime(runtime.runtimeId) else connection.activateSession(sessionId)
+        val runtime = if (codexLaunchMode == null) connection.state.value.runtimes.values.singleOrNull { it.directorySessionId == sessionId } else null
+        if (runtime != null) connection.selectRuntime(runtime.runtimeId) else connection.activateSession(sessionId, codexLaunchMode)
     }
 
     fun openOfflineSession(hostId: String, sessionId: String) {
@@ -367,6 +399,62 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         val connection = connectionFor(hostId) ?: return
         setActiveHost(hostId)
         connection.selectRuntime(runtimeId)
+    }
+
+    internal suspend fun externalImportDestinations(): List<ExternalImportChoice> = withContext(Dispatchers.Default) {
+        val (current, activeHost) = synchronized(lock) { connections.values.toList() to activeHostId.value }
+        current.flatMap { connection ->
+            val pairing = connection.pairing
+            val state = connection.state.value
+            val pairingKey = externalImportPairingKey(pairing)
+            val hostName = HostSnapshot(pairing, state, hasPendingInteraction = false).name
+            state.externalImportRuntimes().mapNotNull { runtime ->
+                val session = runtime.sessionId ?: return@mapNotNull null
+                ExternalImportChoice(
+                    ExternalImportDestination(ExternalImportTarget(pairing.hostId, pairingKey, session, runtime.cwd),
+                        hostName, state.sessionDisplayName(session, runtime)),
+                    agentKind = runtime.agentKind ?: state.sessions[session]?.agentKind,
+                    running = runtime.status == "running",
+                    current = pairing.hostId == activeHost && state.selectedRuntimeId == runtime.runtimeId,
+                )
+            }
+        }
+    }
+
+    /** True while a paired computer may still publish sessions, so an empty picker is not yet final. */
+    internal fun externalImportConnecting(): Boolean = synchronized(lock) { connections.values.toList() }.any { connection ->
+        val state = connection.state.value
+        state.connection == RelayConnection.CONNECTING || state.connection == RelayConnection.RECONNECTING ||
+            (state.connection == RelayConnection.ONLINE && !state.homeDirectoryReceived)
+    }
+
+    internal fun externalImportAgent(target: ExternalImportTarget): String? {
+        val connection = connectionFor(target.hostId) ?: return null
+        return externalImportRuntime(target)?.agentKind ?: connection.state.value.sessions[target.sessionId]?.agentKind
+    }
+
+    internal suspend fun deliverExternalImport(batch: ExternalImportBatch, inbox: ExternalImportStore, instruction: String?,
+                                               phase: (ImportPhase) -> Unit = {}) {
+        val hostId = batch.destination?.target?.hostId ?: batch.launch?.hostId ?: reject(ImportProblem.TARGET_UNAVAILABLE)
+        val connection = connectionFor(hostId) ?: reject(ImportProblem.TARGET_UNAVAILABLE)
+        if (batch.destination == null && instruction == null) connection.recoverImportLaunch(batch, inbox, phase)
+        else connection.deliverImport(batch, inbox, instruction, phase)
+    }
+
+    internal fun externalImportHosts(): List<Pair<HostSnapshot, HostConnection>> = synchronized(lock) {
+        connections.values.mapNotNull { connection ->
+            if (!connection.canLaunchExternalImport()) null else HostSnapshot(connection.pairing, connection.state.value, false) to connection
+        }
+    }
+
+    internal fun externalImportConnection(hostId: String): HostConnection? = connectionFor(hostId)
+
+    internal fun externalImportRuntime(target: ExternalImportTarget): RuntimeSummary? {
+        val connection = connectionFor(target.hostId) ?: return null
+        if (externalImportPairingKey(connection.pairing) != target.pairingKey) return null
+        val state = connection.state.value
+        if (state.hostId != target.hostId) return null
+        return state.externalImportRuntimes().firstOrNull { it.sessionId == target.sessionId && it.cwd == target.cwd }
     }
 
     fun setSessionArchived(sessionId: String, archived: Boolean) =
@@ -382,9 +470,11 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun activateSession(sessionId: String) = active()?.activateSession(sessionId)
 
+    fun reviewPreviousLaunch() { active()?.reviewPreviousLaunch() }
+
     internal fun currentLaunchPresentation(): LaunchState? = active()?.state?.value?.launching
 
-    fun createSession(agentKind: String, cwd: String, expectedHostId: String?, spawnMode: String = "tui"): Boolean =
+    fun createSession(agentKind: String, cwd: String, expectedHostId: String?, spawnMode: String? = null): Boolean =
         active()?.createSession(agentKind, cwd, expectedHostId, spawnMode) == true
 
     internal fun sendFirstSessionMessage(kind: String, cwd: String, text: String, expectedHost: String?): FirstSessionSubmission? =
@@ -436,6 +526,10 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearDraft(runtimeId: String) = active()?.clearDraft(runtimeId)
 
+    fun setComposerError(runtimeId: String, message: String) = active()?.setComposerError(runtimeId, message)
+
+    fun clearComposerError(runtimeId: String) = active()?.clearComposerError(runtimeId)
+
     fun setSessionArchivedOn(hostId: String, sessionId: String, archived: Boolean) =
         connectionFor(hostId)?.setSessionArchived(sessionId, archived)
 
@@ -450,7 +544,14 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun retryLaunch() { active()?.retryLaunch() }
     fun canAbandonConfiguredLaunch(requestId: String): Boolean = active()?.canAbandonConfiguredLaunch(requestId) == true
-    fun abandonConfiguredLaunch(): String? = active()?.abandonConfiguredLaunch()
+    fun isRejectedConfiguredLaunch(requestId: String): Boolean = active()?.isRejectedConfiguredLaunch(requestId) == true
+    suspend fun abandonConfiguredLaunch(hostId: String?, requestId: String, mayReturnToDraft: () -> Boolean): Boolean {
+        val owner = active()?.takeIf { it.hostId == hostId } ?: return false
+        return owner.abandonConfiguredLaunch(requestId) { active() === owner && mayReturnToDraft() }
+    }
+    internal fun recoveredLaunchDraft(hostId: String?, launchId: String): RecoveredLaunchDraft? = synchronized(lock) {
+        hostId?.takeIf { it == activeHostId.value }?.let(connections::get)?.recoveredLaunchDraft(launchId)
+    }
 
     fun producesMessage(command: RuntimeSlashCommand, runtime: RuntimeSummary?): Boolean =
         runtime != null && active()?.producesMessage(command, runtime) == true
@@ -469,8 +570,11 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun executeSlashCommand(name: String, args: String): String? =
         active()?.executeSlashCommand(name, args)
 
-    fun closeRuntimesOn(hostId: String, runtimeIds: Set<String>): Set<String> =
-        connectionFor(hostId)?.closeRuntimes(runtimeIds).orEmpty()
+    internal fun closeRuntimesOn(hostId: String, runtimeIds: Set<String>, plan: RuntimeClosePlan?, confirmed: Boolean): Set<String> =
+        if (activeHostId.value == hostId) connectionFor(hostId)?.closeRuntimes(runtimeIds, plan, confirmed).orEmpty() else emptySet()
+
+    internal fun closeSessionFromChat(hostId: String, runtimeId: String, plan: RuntimeClosePlan?, confirmed: Boolean): Boolean =
+        activeHostId.value == hostId && connectionFor(hostId)?.closeRuntimes(setOf(runtimeId), plan, confirmed, fromChat = true)?.contains(runtimeId) == true
 
     fun updatePermissions(settingId: String, value: String): String? =
         active()?.updatePermissions(settingId, value)
@@ -509,6 +613,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun requestFullEntry(runtimeId: String, entryId: String) =
         active()?.requestFullEntry(runtimeId, entryId)
 
+    internal fun filePreviewConnection(hostId: String?): HostConnection? = active()?.takeIf { it.hostId == hostId }
+
     fun downloadArtifact(artifact: RemoteArtifact): Boolean = active()?.downloadArtifact(artifact) == true
 
     fun downloadFile(path: String, previewOnly: Boolean = false): Boolean = active()?.downloadFile(path, previewOnly) == true
@@ -534,7 +640,11 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearError() = active()?.clearError()
     fun setTransferFeedbackScope(downloads: Boolean, uploadIds: Set<String> = emptySet()) = active()?.setTransferFeedbackScope(downloads, uploadIds)
-    fun setFeedbackVisible(visible: Boolean) { feedbackForeground = visible; active()?.setFeedbackVisible(visible) }
+    fun setFeedbackVisible(visible: Boolean) {
+        feedbackForeground = visible
+        active()?.setFeedbackVisible(visible)
+        if (!visible) active()?.browserPreview?.close()
+    }
     fun dismissToast(key: String) = active()?.dismissToast(key)
     fun showShortFeedback(message: String, key: String, action: FeedbackAction? = null) = active()?.showShortFeedback(message, key, action)
     fun retryFeedbackConnection() = active()?.retryFeedbackConnection()
@@ -555,11 +665,34 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun queueUpload(uri: Uri, runtimeId: String, onQueued: (String) -> Unit = {}, onFinished: () -> Unit = {}) =
         active()?.queueUpload(uri, runtimeId, onQueued, onFinished)
 
+    fun detachUploads(taskIds: Set<String>) = active()?.detachUploads(taskIds)
+
     fun removeUploads(taskIds: Set<String>) = active()?.removeUploads(taskIds)
 
 
 
-    private fun connectionFor(hostId: String): HostConnection? = synchronized(lock) { connections[hostId] }
+    internal suspend fun requestVoiceProvider(provider: VoiceCleanupProvider, action: String,
+        model: String? = null, text: String? = null): kotlinx.serialization.json.JsonObject =
+        requestVoiceProviderOn(provider.hostId, action, provider, model, text)
+
+    internal suspend fun discoverVoiceProviders(hostId: String): List<VoiceCleanupProvider> {
+        val host = requireNotNull(hosts.value.find { it.hostId == hostId })
+        val reply = requestVoiceProviderOn(hostId, "providers")
+        return kotlinx.serialization.json.Json.decodeFromJsonElement(
+            kotlinx.serialization.builtins.ListSerializer(VoiceCleanupProvider.serializer()), requireNotNull(reply["providers"]),
+        ).map { it.copy(hostId = hostId, hostName = host.name) }
+    }
+
+    private suspend fun requestVoiceProviderOn(hostId: String, action: String, provider: VoiceCleanupProvider? = null,
+        model: String? = null, text: String? = null): kotlinx.serialization.json.JsonObject {
+        // The provider's computer is independent of the active chat. Never reroute to another Host.
+        val connection = requireNotNull(connectionFor(hostId))
+        return connection.requestVoiceProvider(action, provider, model, text).also {
+            check(connectionFor(hostId) === connection)
+        }
+    }
+
+    internal fun connectionFor(hostId: String): HostConnection? = synchronized(lock) { connections[hostId] }
 
     // ── Diagnostics ─────────────────────────────────────────────────────────
 

@@ -49,7 +49,9 @@ internal fun AgentStatusProvidersCard(
 ) {
     NeumorphSurface(modifier = Modifier.fillMaxWidth(), contentInset = 16.dp) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            listOf("pi", "codex", "claude", "dsh").forEach { kind ->
+            val kinds = listOf("pi", "codex", "claude", "dsh") +
+                if ((state.launchableAgents ?: state.supportedAgents)?.contains("agy") == true || state.agentEnablementRows.any { it.kind == "agy" }) listOf("agy") else emptyList()
+            kinds.forEach { kind ->
                 AgentStatusProviderCard(state, kind, onSwitch, onQuery)
             }
         }
@@ -97,7 +99,7 @@ internal fun AgentStatusProviderCard(
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(agentBrand(kind).title, modifier = Modifier.weight(1f, fill = false),
+                        Text(agentTitle(kind), modifier = Modifier.weight(1f, fill = false),
                             style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                         if (hasQuota) SubscriptionRefreshGlyph(loading, pending = quota == null, tint = accent)
@@ -118,7 +120,7 @@ internal fun AgentStatusProviderCard(
                         .heightIn(min = 48.dp).widthIn(min = 64.dp)
                         .alpha(if (!available) 0.4f else if (pressed) 0.55f else 1f)
                         .clickable(interactionSource = interactions, indication = null, enabled = available, role = Role.Button) { glyphActivation++; menuOpen = true }
-                        .semantics { contentDescription = L10n.tr("切换 {0} 供应商", agentBrand(kind).title) },
+                        .semantics { contentDescription = L10n.tr("切换 {0} 供应商", agentTitle(kind)) },
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally)) {
                         Icon(OrbisSymbols.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp).actionGlyphMotion(glyphActivation), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(L10n.tr("切换"), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -139,6 +141,13 @@ internal fun AgentStatusProviderCard(
             }
             if (hasQuota) {
                 snapshot?.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                quota?.pools?.take(8)?.forEach { pool ->
+                    val fiveHour = pool.windows.firstOrNull { it.name == "five_hour" }?.remainingPercent?.let { "${it.toInt()}%" } ?: "—"
+                    val weekly = pool.windows.firstOrNull { it.name == "seven_day" }?.remainingPercent?.let { "${it.toInt()}%" } ?: "—"
+                    Text(L10n.tr("{0} · 5 小时 {1} · 周 {2}", pool.label, fiveHour, weekly),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
             if (state.agentProviders.kind == kind) {
                 state.agentProviders.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }

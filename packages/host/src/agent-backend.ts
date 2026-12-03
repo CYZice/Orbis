@@ -43,7 +43,14 @@ export type BackendActivation = {
 /** 分派一条已认领命令的三种结果：处理成功 / 后端不认识 / runtime 掉线。 */
 export type CommandDispatch = "handled" | "unsupported" | "offline";
 
+/** Revoked before issuing a native launch; this generation must not be retried. */
+export class AgentLaunchRevoked extends ActivationError {
+  constructor() { super("agent_unsupported", "Agent 已停用或连接已改变，已取消待启动的操作"); }
+}
+
 export type AgentActivateContext = {
+  /** Invoke after asynchronous preflight, just before issuing a native launch. */
+  requireCurrent?: () => void;
   deviceId?: string;
   launchId?: string;
   /** Claude's preallocated native identity, durably recorded before terminal launch. */
@@ -51,12 +58,21 @@ export type AgentActivateContext = {
   /** Opaque marker reserved in the launch ledger before Kimi creates a session. */
   nativeLaunchMarker?: string;
   spawnMode?: SpawnMode;
+  /** Old App `tui` defaults and replay of a recorded mode are not explicit window requests. */
+  legacyCodexSpawn?: boolean;
   configuration?: SessionConfigurationValues;
   onCreated?: (activation: BackendActivation) => Promise<void>;
 };
 
+/** Read-only desktop presence; it does not confer a runtime or mobile control. */
+export type NativeRunningSession = { sessionId: string; name?: string };
+
 export interface AgentBackend {
   readonly kind: AgentKind;
+  /** False when the native catalog has no way to enumerate archived rows; active rows may still be complete. */
+  readonly archivedCatalogSupported?: boolean;
+  /** Whether the most recent active catalog read is known complete. */
+  readonly catalogComplete?: boolean | (() => boolean);
   /** Device-private full entry read; never publish native details into the shared event stream. */
   readSessionEntry?(runtimeId: string, sessionId: string, entryId: string): Promise<RemoteSessionEntry | undefined>;
   /** Device-private content access; never returns raw content through the shared event sink. */
@@ -75,6 +91,7 @@ export interface AgentBackend {
   listProjects?(): Promise<Array<{ cwd: string; name: string; projectId?: string; recencyAt?: number }>>;
   /** Hidden Codex workspace used for new conversations without project membership. */
   projectlessWorkspaceRoot?(): Promise<string | undefined>;
+  /** A bounded backend can return valid rows without asserting catalog exhaustion. */
   /** Effective configured provider, independent of any open session. Unknown on failure. */
   currentProvider?(): Promise<string | undefined>;
   sessionConfiguration?(cwd: string): Promise<SessionConfigurationCatalog>;
@@ -94,6 +111,8 @@ export interface AgentBackend {
    * 常驻进程可以同时挂多个会话（如 Codex 的 app-server）：一个会话一条进程卡。
    */
   directoryEntries?(): RuntimeMetadata[];
+  /** Optional bounded read from an already-connected native source, without activating sessions. */
+  readRunningSessions?(): Promise<NativeRunningSession[]>;
 }
 
 export type PiBackendOptions = {
@@ -157,6 +176,7 @@ export class PiBackend implements AgentBackend {
     if (target.type === "resume") {
       const online = this.#options.runtimeMetadata?.().find(item => item.sessionId === target.sessionId);
       if (online) {
+        context?.requireCurrent?.();
         if (context?.configuration) await this.#confirmConfiguration(target.sessionId, context.configuration, true);
         return { sessionId: target.sessionId, spawnMode: "tui" };
       }
@@ -172,6 +192,7 @@ export class PiBackend implements AgentBackend {
       const spawned = await this.#options.spawner.activate({
         deviceId: context?.deviceId ?? "",
         target: { type: "resume", sessionId: target.sessionId, cwd: entry.cwd, sessionFile },
+        ...(context?.requireCurrent === undefined ? {} : { requireCurrent: context.requireCurrent }),
         ...(context?.configuration === undefined ? {} : { configuration: context.configuration }),
         ...(context?.spawnMode === undefined ? {} : { spawnMode: context.spawnMode }),
       });
@@ -185,6 +206,7 @@ export class PiBackend implements AgentBackend {
     const spawned = await this.#options.spawner.activate({
       deviceId: context?.deviceId ?? "",
       target: { type: "new", agentKind: "pi", cwd: target.cwd },
+      ...(context?.requireCurrent === undefined ? {} : { requireCurrent: context.requireCurrent }),
       ...(context?.spawnMode === undefined ? {} : { spawnMode: context.spawnMode }),
       ...(context?.configuration === undefined ? {} : { configuration: context.configuration }),
     });
@@ -310,13 +332,13 @@ export class ClaudeBackend implements AgentBackend {
       const file = await this.#options.catalog?.find(target.sessionId, this.#configDirs());
       if (file === undefined) throw new ActivationError("session_not_found", `Claude Code 会话目录里没有 ${target.sessionId}`);
       await this.#requireDirectory(file.cwd);
-      const runtime = await this.#launch({ cwd: file.cwd, resume: target.sessionId, ...(context?.configuration === undefined ? {} : { configuration: context.configuration }) });
+      const runtime = await this.#launch({ cwd: file.cwd, resume: target.sessionId, ...(context?.requireCurrent === undefined ? {} : { requireCurrent: context.requireCurrent }), ...(context?.configuration === undefined ? {} : { configuration: context.configuration }) });
       if (context?.configuration) await this.#confirmConfiguration(runtime, context.configuration);
       return { sessionId: runtime.sessionId ?? target.sessionId, spawnMode: "tui" };
     }
     if (!isAbsolute(target.cwd)) throw new ActivationError("cwd_missing", "请选择存在的绝对目录");
     await this.#requireDirectory(target.cwd);
-    const runtime = await this.#launch({ cwd: target.cwd, ...(context?.launchId === undefined ? {} : { launchId: context.launchId }),
+    const runtime = await this.#launch({ cwd: target.cwd, ...(context?.requireCurrent === undefined ? {} : { requireCurrent: context.requireCurrent }), ...(context?.launchId === undefined ? {} : { launchId: context.launchId }),
       ...(context?.expectedSessionId === undefined ? {} : { sessionId: context.expectedSessionId }),
       ...(context?.configuration === undefined ? {} : { configuration: context.configuration }) });
     await context?.onCreated?.({ ...(runtime.sessionId === undefined ? {} : { sessionId: runtime.sessionId }), spawnMode: "tui" });
@@ -347,7 +369,8 @@ export class ClaudeBackend implements AgentBackend {
   dispatchCommand(runtimeId: string, commandId: string, command: RuntimeCommand): CommandDispatch {
     if (!this.ownsRuntime(runtimeId)) return "offline";
     if (command.type === "interaction.respond") {
-      const result = this.#options.bridge.respond(command.requestId, this.#options.bridge.generation, command.response);
+      const result = this.#options.bridge.respond(command.requestId, this.#options.bridge.generation, command.response,
+        { runtimeId, extensionId: command.extensionId });
       if (result === "accepted") {
         this.#options.onCommandResult?.(runtimeId, { type: "command.result", commandId, ok: true, status: "success" });
         return "handled";
@@ -366,8 +389,8 @@ export class ClaudeBackend implements AgentBackend {
 
     if (command.type === "user_message") {
       if (!this.#options.modsBridge.isOnline(runtimeId)) return "unsupported";
-      // Claude Mods only submits once the turn ends; a Pi-style steer would be a lie.
-      if (command.delivery === "steer") {
+      // Older Claude Mods plugins without prompt.sendNow cannot interrupt a running turn.
+      if (command.delivery === "steer" && !this.#options.modsBridge.supportsPromptSendNow(runtimeId)) {
         this.#options.onCommandResult?.(runtimeId, { type: "command.result", commandId, ok: false,
           status: "failure", error: "claude_steer_unsupported" });
         return "handled";
@@ -376,17 +399,19 @@ export class ClaudeBackend implements AgentBackend {
       const text = command.attachments === undefined || command.attachments.length === 0
         ? command.text : `${command.text}\n\n附件路径：\n${command.attachments.join("\n")}`;
       const result = this.#options.modsBridge.sendCommand(runtimeId, commandId,
-        { type: "user_message", text, ...(command.messageId === undefined ? {} : { messageId: command.messageId }) });
+        { type: "user_message", text,
+          ...(command.messageId === undefined ? {} : { messageId: command.messageId }),
+          ...(command.delivery === undefined ? {} : { delivery: command.delivery }) });
       return this.#reportModsCommandResult(runtimeId, commandId, result);
     }
-    if (command.type === "slash.execute") {
+    if (command.type === "slash.execute" || command.type === "session.close") {
       if (!this.#options.modsBridge.isOnline(runtimeId)) return "unsupported";
-      if (!this.#options.modsBridge.hasCommand(runtimeId, command.name)) return "unsupported";
-      if (command.name === "quit") {
-        if (command.args.trim()) return "unsupported";
+      if (command.type === "slash.execute" && !this.#options.modsBridge.hasCommand(runtimeId, command.name)) return "unsupported";
+      if (command.type === "session.close" || command.name === "quit") {
+        if (command.type === "slash.execute" && command.args.trim()) return "unsupported";
         const generation = this.#options.modsBridge.generationOf(runtimeId);
         this.#options.onCommandResult?.(runtimeId, { type: "command.result", commandId, ok: true, status: "pending" });
-        void this.#options.modsBridge.quit(runtimeId).then(() => {
+        void this.#options.modsBridge.quit(runtimeId, command.type === "session.close" ? command : undefined).then(() => {
           this.#options.onCommandResult?.(runtimeId, { type: "command.result", commandId, ok: true, status: "success" });
           if (this.#options.modsBridge.generationOf(runtimeId) !== generation) return;
           this.#options.bridge.cancelRuntime(runtimeId, "owner_closed");
@@ -406,8 +431,20 @@ export class ClaudeBackend implements AgentBackend {
       return this.#reportModsCommandResult(runtimeId, commandId, result);
     }
     if (command.type === "user_message.cancel") {
-      this.#options.onCommandResult?.(runtimeId, { type: "command.result", commandId, ok: false,
-        status: "not_cancelable", error: "claude_prompt_submit_not_cancelable" });
+      if (!this.#options.modsBridge.isOnline(runtimeId)) return "unsupported";
+      const result = this.#options.modsBridge.cancelQueuedMessage(runtimeId, command.messageId);
+      if (result === "offline") return "offline";
+      if (result === "cancelled") {
+        this.#options.onCommandResult?.(runtimeId, { type: "command.result", commandId, ok: true, status: "cancelled" });
+        return "handled";
+      }
+      this.#options.onCommandResult?.(runtimeId, {
+        type: "command.result",
+        commandId,
+        ok: false,
+        status: result,
+        error: result === "already_delivered" ? "消息已送达或不存在" : "claude_prompt_submit_not_cancelable",
+      });
       return "handled";
     }
     if (command.type === "session.sync") {
@@ -438,8 +475,7 @@ export class ClaudeBackend implements AgentBackend {
 
   async #sync(runtimeId: string, commandId: string, command: Extract<RuntimeCommand, { type: "session.sync" }>): Promise<void> {
     const emit = (event: RuntimeEvent): void => this.#options.onEvent?.(runtimeId, event);
-    // Claude submits wait for idle inside the TUI; there is no Host-visible delivery queue.
-    emit({ type: "delivery.snapshot", items: [], complete: true });
+    emit(this.#options.modsBridge.deliverySnapshot(runtimeId) ?? { type: "delivery.snapshot", items: [], complete: true });
     const activity = this.#options.modsBridge.activity(runtimeId);
     if (activity !== undefined) emit(activity);
     let snapshot: Awaited<ReturnType<ClaudeModsBridge["sync"]>>;
@@ -483,9 +519,10 @@ export class ClaudeBackend implements AgentBackend {
     return this.#options.modsBridge.findLaunch(launchId, expectedSessionId);
   }
 
-  async #launch(request: { cwd: string; resume?: string; sessionId?: string; launchId?: string; configuration?: SessionConfigurationValues }): Promise<RuntimeMetadata> {
+  async #launch(request: { cwd: string; resume?: string; sessionId?: string; launchId?: string; configuration?: SessionConfigurationValues; requireCurrent?: () => void }): Promise<RuntimeMetadata> {
     const reason = await this.#launchUnavailable();
     if (reason !== undefined || this.#options.launcher === undefined) throw new ActivationError("agent_unsupported", reason ?? "无法打开 Claude Code");
+    request.requireCurrent?.();
     const launchId = request.launchId ?? randomUUID();
     const timeoutMs = this.#options.launchTimeoutMs ?? 60_000;
     const connected = this.#options.modsBridge.waitForLaunch(launchId, timeoutMs, request.sessionId ?? request.resume);

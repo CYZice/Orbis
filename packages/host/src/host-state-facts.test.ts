@@ -18,6 +18,17 @@ const backend = (over: Partial<HostCatalogBackend> = {}): HostCatalogBackend =>
 const state = (registry: AgentStateRegistry) => registry.read<HostCatalogState>({ kind: "host" }, "catalog");
 
 describe("HostStateFacts 目录完整性", () => {
+  it("保留缺省标题，只接受原生目录的显式空标题作为清除", () => {
+    const { registry, facts } = setup();
+    const row = { sessionId: "session", cwd: "/repo", firstMessage: "首条请求", createdAt: 1, modifiedAt: 2,
+      messageCount: 1, agentKind: "pi" as const, hostname: "host" };
+    facts.catalog({ totalSessions: 1, truncated: false, backends: [backend({ sessions: 1 })], sessions: [{ ...row, name: "原生标题" }] });
+    facts.catalog({ totalSessions: 1, truncated: false, backends: [backend({ sessions: 1 })], sessions: [row] });
+    expect(state(registry)?.value?.sessions?.[0]).toMatchObject({ name: "原生标题", firstMessage: "首条请求" });
+    facts.catalog({ totalSessions: 1, truncated: false, backends: [backend({ sessions: 1 })], sessions: [{ ...row, name: "" }] });
+    expect(state(registry)?.value?.sessions?.[0]).toMatchObject({ name: "", firstMessage: "首条请求" });
+  });
+
   it("全部后端读全且未截断时才是完整目录", () => {
     const { registry, facts } = setup();
     facts.catalog({ totalSessions: 3, truncated: false, backends: [backend()] });
@@ -49,6 +60,47 @@ describe("HostStateFacts 目录完整性", () => {
     expect(truncated?.value?.truncated).toBe(true);
   });
 
+  it("协商后的 Codex 投影不依赖隐藏来源，目录查询、供应商筛选和旧更新均保留统一库存", () => {
+    const { registry, facts } = setup();
+    const terminal = { sessionId: "native-thread", cwd: "/fixture", createdAt: 1, modifiedAt: 10, messageCount: 4,
+      agentKind: "codex" as const, hostname: "host", modelProvider: "openai" };
+    const desktop = { ...terminal, sessionId: "codex-desktop:native-thread", agentKind: "codexDesktop" as const, modifiedAt: 11 };
+    const unified = { ...terminal, sessionId: `codex-history:${"a".repeat(64)}`, agentKind: "codex" as const,
+      modifiedAt: 12, codexLaunchModes: ["desktop" as const, "terminal" as const] };
+    const base = { totalSessions: 2, truncated: false, backends: [
+      backend({ kind: "codex", sessions: 1 }), backend({ kind: "codexDesktop", sessions: 1 }),
+    ], sessions: [terminal, desktop], currentProviders: [
+      { agentKind: "codex" as const, provider: "openai" }, { agentKind: "codexDesktop" as const, provider: "openai" },
+    ] };
+    facts.catalog(base, { sessions: [unified], complete: true, ready: true });
+
+    const page = facts.catalogRange({}, undefined, true);
+    expect(page.sessions.map(row => row.sessionId)).toEqual([unified.sessionId]);
+    expect(page.sessions[0]).toMatchObject({ agentKind: "codex", codexLaunchModes: ["desktop", "terminal"] });
+
+    const queried = facts.catalogQuery({ type: "session.catalog.query", requestId: "q", format: "v1",
+      query: { text: "fixture", agentKind: "codex", archived: false, provider: "current" }, cursor: null, limit: 20 }, undefined, true);
+    expect(queried.page.sessions.map(row => row.sessionId)).toEqual([unified.sessionId]);
+    expect(queried.providers).toEqual(["openai"]);
+
+    // Stale per-source filter selections are folded into the one Codex family.
+    const staleFilter = facts.catalogQuery({ type: "session.catalog.query", requestId: "q-old-filter", format: "v1",
+      query: { text: "", agentKind: "codexDesktop", archived: false, provider: "all" }, cursor: null, limit: 20 }, undefined, true);
+    expect(staleFilter.page.sessions.map(row => row.sessionId)).toEqual([unified.sessionId]);
+    expect(staleFilter.providers).toEqual(["openai"]);
+
+    const committed = registry.read<HostCatalogState>({ kind: "host" }, "catalog")!.value!;
+    const hidden = facts.hiddenCatalog(committed as unknown as Record<string, unknown>, [], true);
+    expect((hidden.sessions as { sessionId: string }[]).map(row => row.sessionId)).toEqual([unified.sessionId]);
+
+    // A later ordinary projection update does not own the negotiated inventory and
+    // therefore cannot erase the canonical rows used by devices that negotiated it.
+    facts.catalog({ ...base, totalSessions: 3, sessions: [...base.sessions, {
+      ...terminal, sessionId: "pi-session", agentKind: "pi" as const, modelProvider: undefined,
+    }] });
+    expect(facts.catalogView([], true).sessions?.map(row => row.sessionId).sort())
+      .toEqual([unified.sessionId, "pi-session"].sort());
+  });
   it("还没有聚合过时目录领域不存在，读取返回 undefined", () => {
     const { facts } = setup();
     expect(facts.read()).toBeUndefined();

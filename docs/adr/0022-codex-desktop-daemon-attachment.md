@@ -4,6 +4,8 @@ Date: 2026-10-04
 
 Status: accepted; revised 2026-10-28 to support macOS; revised 2026-10-04 to separate terminal and desktop backends; revised 2026-10-05 to record automatic re-attachment and the attach state published to the two clients; **replaced 2026-10-05**: the proxy/daemon route cannot work on Windows, so the desktop backend attaches through an Orbis wrapper instead (see the withdrawal note at the end).
 
+2026-11-21: CLI resolution on macOS, wrapper process supervision and the reaping of orphaned Desktop backends are decided in [ADR-0096](0096-codex-desktop-launcher-supervision.md); it replaces the parent-process CLI lookup of the 2026-10-28 revision below.
+
 2026-11-01: The Codex Desktop lifecycle is independent of the optional Codex terminal backend. App session requests reuse an attached Desktop runtime; when none is ready, Host opens the GUI through the Orbis wrapper, waits for its app-server endpoint and handshake, then creates or resumes the requested session. `orbis host --codex` only prestarts the terminal backend.
 
 ## Context
@@ -58,6 +60,12 @@ originator cleanup, idle writer release and the transparent Desktop wrapper
 remain in effect. The current decision, evidence and validation boundary are in
 [ADR-0021's shared-history revision](0021-codex-terminal-host-attachment.md#revision-2026-11-16-shared-native-history-and-installed-cli-startup-codex-shared-history-01).
 
+### CODEX-DESKTOP-DRAFT-01: Admission of passively discovered threads
+
+A loaded idle Desktop thread becomes an Orbis session when the native catalog lists it or a native read confirms a turn. An active thread can attach immediately; ephemeral title threads and subagents do not become sessions. The gate works whether Desktop starts a new thread on send or reuses the draft ID. A complete, metadata-only Desktop rollout does not qualify for disk-only history on either backend. Neither rule changes native threads, recorded ownership, or the explicit App activation path: Desktop and terminal pre-creates remain usable before the first turn and keep that ID on send and configured-launch retry.
+
+The upstream split was observed with Host stopped. Orbis implementation is covered by the [Desktop discovery tests](../../packages/host/src/codex-desktop.test.ts), [device protocol tests](../../packages/host/src/host-service.test.ts) and [isolated native app-server tests](../../packages/host/src/codex-session-source-native.test.ts). [Local verification evidence](../../.artifacts/codex-desktop-draft-20261120/); deployment and physical App acceptance are pending.
+
 Desktop integration requires a compatible installed Codex CLI and a running, reachable desktop daemon. If the desktop connection fails, desktop sessions are unavailable while terminal sessions continue independently. If the connection drops after startup, Host reports attached desktop Sessions offline and re-attaches on its next poll once the desktop side answers again; no Host restart is needed. Host owns no desktop process and cannot repair or restart it. The polling interval adds small metadata traffic even while no desktop thread is active. The same watch publishes one attach state — `unsupported`, `notInstalled`, `closed`, `attached` or `error` — with a user-facing reason on `device.ready`, so the Windows Host diagnostics page and the phone connection status page can say why desktop sessions are or are not available instead of only showing them missing. A failed attach is a reported state, not a silent one.
 
 ## Decision (replaced 2026-10-05): attach through the Orbis wrapper
@@ -68,7 +76,7 @@ Orbis therefore ships a wrapper and makes the desktop application run its app-se
 
 Host reads that descriptor (loopback websocket plus a live bridge process only), attaches as an ordinary second WebSocket client with `initialize` and `thread/loaded/list`, and keeps the rest of the desktop behaviour described above — namespaced `codex-desktop:<thread>` IDs, `thread/resume` without overrides, offline/online transitions and one published attach bracket. Nothing about the GUI's own transport changes, and the app-server serves both clients natively, which is the same multi-client shape the terminal backend already relies on.
 
-The entry is the user-level environment variable `CODEX_CLI_PATH`, which the desktop application reads at startup as a CLI override. Host writes it (idempotently, pointing at the staged wrapper) as soon as the wrapper is ready, and removes it on uninstall. It never overwrites a value that is not its own: a foreign value is reported instead, the same way a machine-PATH conflict for the terminal shim is reported. Because the override is an environment variable rather than something Orbis does at launch time, a desktop application started from the Start menu is wrapped too, and whether Host or the desktop application starts first does not matter — the desktop side publishes its endpoint whenever it starts and Host attaches whenever it sees it. Host opens the registered Windows application as described in the 2026-10-08 revision below.
+The entry is the user-level environment variable `CODEX_CLI_PATH`, which the desktop application reads at startup as a CLI override. Host writes it (idempotently, pointing at the staged wrapper) as soon as the wrapper is ready. It leaves custom overrides alone. A value verified as the registered Store package's own CLI can be replaced reversibly (CODEX-DESKTOP-WIN-ENTRY-01). Because the override is an environment variable rather than something Orbis does at launch time, a desktop application started from the Start menu is wrapped too, and whether Host or the desktop application starts first does not matter — the desktop side publishes its endpoint whenever it starts and Host attaches whenever it sees it. Host opens the registered Windows application as described in the 2026-10-08 revision below.
 
 Rejected alternative: replacing the CLI the desktop application provisions into `%LOCALAPPDATA%\OpenAI\Codex\bin\<key>\codex.exe`. Those keyed directories are cache keys rather than content hashes (the directory name is not the hash of the file inside), so such a replacement is not integrity-checked — but the application provisions a fresh keyed copy when its own version or paths change, so a replaced binary silently stops being used and the attach breaks again after every desktop update. It would also require keeping the displaced real CLI aside, since the wrapper's own lookup must not find itself.
 
@@ -79,6 +87,12 @@ Orbis stages `codex-launcher.exe` and the pinned `node.exe` outside its own inst
 Overview and on-demand desktop launches use `IApplicationActivationManager.ActivateApplication` with the installed package family and the GUI application ID read from its manifest. They no longer start the versioned `WindowsApps/.../ChatGPT.exe` directly. Direct EXE launch can give the taskbar the embedded EXE icon and a shortcut to a package version that disappears after an update; registered activation uses the application's Windows identity and its official icon assets. Activation errors propagate to Host rather than reporting success immediately after an asynchronous spawn.
 
 Host waits for its user-level wrapper entry before activation. The staged forwarding script also records the Host endpoint as a default, preserving custom state directories when Shell activation does not inherit Host's temporary environment. An explicit endpoint in the wrapper environment still takes precedence. Existing running desktop processes retain their lifecycle; launch does not close or restart them. Previously pinned EXE shortcuts need to be unpinned and recreated from the registered application.
+
+### CODEX-DESKTOP-WIN-ENTRY-01: preserve a registered Store CLI override
+
+When opening Codex on Windows, Host can register its wrapper over the exact bundled CLI path of the current user's verified Microsoft Store package. It saves the original registry text and type before writing and restores them on native recovery or uninstall if the entry is still Orbis-owned. Other executables and ambiguous installations still open natively. A successful registration supersedes the previous unattached launch result.
+
+Implementation: [entry registration](../../packages/host/src/codex-shim-install.ts) and [package matching](../../packages/host/src/codex-desktop-cli.ts). Verification: [registry fixture](../../packages/host/src/codex-shim-install.test.ts), [launch retry](../../packages/host/src/codex-desktop-launcher.test.ts), and the local `.artifacts/` logs. Windows Store activation, installation and user acceptance are pending.
 
 ### Revision 2026-10-10: mobile answers to desktop async questions
 
@@ -93,7 +107,7 @@ The desktop also initializes a 30-second composer-panel deadline and clears it o
 The macOS desktop application (`com.openai.codex`, installed as `ChatGPT.app` — the same bundle name as the plain ChatGPT app `com.openai.chat`, so Host identifies it by bundle id only) also spawns its app-server as a private stdio child by default. Its WebSocket/daemon branch is taken only when `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` and no `CODEX_CLI_PATH` is set, and it honours an absolute `CODEX_CLI_PATH` as a CLI override (verified against `26.1023.50603` with `codex-cli 0.165.0-alpha.1.2`). macOS therefore attaches through the same wrapper and endpoint descriptor; only the platform pieces differ:
 
 - No launcher binary ships. Staging generates `~/Library/Application Support/Orbis/wrapper/bin/codex-launcher`, a POSIX `sh` script that runs the Host's own `node` on the staged stub. Node is not copied, because macOS can replace files that running processes hold open. When node or the script is missing, the launcher executes `ORBIS_CODEX_REAL` or the CLI bundled with its parent `.app`, so the desktop application still starts.
-- The wrapper resolves the real CLI from its parent process, which is the GUI main process: `<app>/Contents/Resources/codex-cli/bin/codex`. That CLI and `codex-code-mode-host` update in place with the application, so the Windows install-race wait does not apply.
+- The wrapper resolves the real CLI from its parent process, which is the GUI main process: `<app>/Contents/Resources/codex-cli/bin/codex`. That CLI and `codex-code-mode-host` update in place with the application, so the Windows install-race wait does not apply. *Superseded by ADR-0096: since 26.1117 the parent is a nested helper; the launching bundle is the outermost `com.openai.codex` bundle among the ancestors, and its `codex-package.json` names the CLI.*
 - The entry is the launchd user-session environment (`launchctl setenv CODEX_CLI_PATH …`), which apps opened from the Dock, Launchpad, Finder or Spotlight inherit. A LaunchAgent (`~/Library/LaunchAgents/dev.orbis.codex-desktop-entry.plist`) sets it again at every login. The ownership rules match Windows: a foreign value is reported and left alone. An application that is already running keeps its old environment and has to be reopened.
 - Presence means the bundle's main executable is in `ps`. Electron helpers live under `Contents/Frameworks` and do not match. Launch and thread links use `open -b com.openai.codex`, passing the wrapper variables with `--env`.
 
@@ -150,6 +164,26 @@ registered GUI with the Orbis override removed. Successful preflight permits
 re-enabling the wrapper, but retains guidance for a GUI already running in
 native mode. The recovery marker is cleared only when a bridge becomes ready;
 a live endpoint takes precedence over a stale marker.
+
+### Revision 2026-11-20: Windows staged bootstrap (`CODEX-DESKTOP-BOOTSTRAP-01`)
+
+The Start-menu launcher can start the staged `.js` outside the installed ESM
+package. If Node parses it as CommonJS, the old static import fails before the
+CLI selection or recovery code can run. The native launcher's filename and
+relative lookup stay unchanged. The staged script uses dynamic `import()` and
+does not depend on module syntax detection or a staged package manifest.
+
+The installer refreshes an existing registered staged entry before the next
+Start-menu launch, preserving its saved Host endpoint. It does not enable a
+missing override or replace a foreign one. If staging fails, Host attempts
+native activation instead of registering an incomplete wrapper; the installer
+suspends only the entry it was repairing. Neither path closes a running GUI.
+
+Regression: [launcher tests](../../packages/host/src/codex-desktop-launcher.test.ts)
+and the [Windows packaging smoke](../../scripts/windows/windows-host-build.ps1).
+The original and fixed Node results are in
+`.artifacts/codex-desktop-bootstrap-20261120/`. No deployment; Windows installer
+and GUI acceptance remain separate from these results.
 
 ### Withdrawn: proxy through the desktop daemon
 

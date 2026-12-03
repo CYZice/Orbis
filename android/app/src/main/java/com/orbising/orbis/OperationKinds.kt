@@ -141,8 +141,11 @@ object OperationKinds {
     /** 回答摘要：确认结果、选项名或“已提交”；自由文本与敏感输入不回显（ADR-0049 §6.5）。 */
     fun confirmSummary(request: PendingInteraction, approved: Boolean) =
         if (approved) L10n.tr("已{0}", request.confirmLabel ?: L10n.tr("允许")) else L10n.tr("已{0}", request.cancelLabel ?: L10n.tr("拒绝"))
-    fun valueSummary(request: PendingInteraction, value: String) =
-        if (request.kind != "select" || request.secret) L10n.tr("已提交") else L10n.tr("已选择：{0}", request.options.firstOrNull { it.value == value }?.label ?: value)
+    fun valueSummary(request: PendingInteraction, value: String): String {
+        if (request.kind != "select" || request.secret) return L10n.tr("已提交")
+        val label = request.options.firstOrNull { it.value == value }?.label ?: value
+        return L10n.tr("已选择：{0}", if (request.extensionId == "claude-code") L10n.hostText(label) else label)
+    }
     fun valuesSummary(request: PendingInteraction, values: List<String>) =
         if (request.secret || values.isEmpty()) L10n.tr("已提交") else L10n.tr("已选择：") + values.joinToString(L10n.tr("、")) { value -> request.options.firstOrNull { it.value == value }?.label ?: value }
 
@@ -152,15 +155,17 @@ object OperationKinds {
         .mapNotNullTo(mutableSetOf()) { (it.payload as? LedgerPayload.Respond)?.takeIf { p -> p.runtimeId == runtimeId }?.requestId }
 
     /** 原位短状态：确认前带处理中标记；结果不明显示“未确认”。 */
-    fun respondStatus(ledger: AppLedger, runtimeId: String): Pair<String, Boolean>? {
+    internal fun respondStatus(ledger: AppLedger, runtimeId: String, excluding: Set<String> = emptySet()): InteractionStatus? {
         for (op in ledger.operations.asReversed()) {
             val payload = op.payload as? LedgerPayload.Respond ?: continue
-            if (payload.runtimeId != runtimeId) continue
-            when (op.phase) {
-                LedgerPhase.Waiting, LedgerPhase.Sent, LedgerPhase.Accepted -> return payload.summary to true
-                LedgerPhase.Unknown, LedgerPhase.Unconfirmed -> return L10n.tr("{0}，未确认", payload.summary) to false
+            if (payload.runtimeId != runtimeId || payload.requestId in excluding) continue
+            val (text, pending) = when (op.phase) {
+                LedgerPhase.Waiting, LedgerPhase.Sent -> L10n.tr("正在发送…") to true
+                LedgerPhase.Accepted -> L10n.tr("已提交，等待处理结果…") to true
+                LedgerPhase.Unknown, LedgerPhase.Unconfirmed -> L10n.tr("回答结果未确认") to false
                 is LedgerPhase.Rejected -> continue
             }
+            return InteractionStatus(text, pending, payload.requestId)
         }
         return null
     }
@@ -399,8 +404,15 @@ internal fun RemoteState.withLedgerStep(step: LedgerStep<LedgerPayload>): Remote
     var sends = pendingSends
     var configurationFailures = configFailures
     var launch = launching
+    var background = backgroundLaunches
     var selected = selectedRuntimeId
-    var draftMove = launchDraftMove
+    var syncRequests = sessionSyncRequests
+    var draftMoves = launchDraftMoves
+    fun findLaunch(id: String) = launch?.takeIf { it.requestId == id } ?: background[id]
+    fun saveLaunch(value: LaunchState) {
+        if (launch?.requestId == value.requestId) launch = value
+        else background = background + (value.requestId to value)
+    }
     var activateRequests = sessionActivateRequests
     val archiveRejections = step.events.count { it is LedgerEvent.Rejected && it.operation.payload is LedgerPayload.Archive }
     for (event in step.events) when (event) {
@@ -427,9 +439,9 @@ internal fun RemoteState.withLedgerStep(step: LedgerStep<LedgerPayload>): Remote
             }
             // 启动失败：在聊天页原位显示原因及“重试”“返回”，草稿保留，不自动退回原页面。
             (event.operation.payload as? LedgerPayload.Launch)?.let { payload ->
-                if (launch?.requestId == payload.requestId) {
+                findLaunch(payload.requestId)?.let { current ->
                     val reason = (event.operation.phase as? LedgerPhase.Rejected)?.rejection?.reason.orEmpty().ifBlank { L10n.tr("启动失败") }
-                    launch = launch?.copy(failure = reason)?.takeIf { it.following }
+                    saveLaunch(current.copy(failure = reason))
                 }
                 activateRequests = activateRequests - payload.requestId
             }
@@ -455,28 +467,37 @@ internal fun RemoteState.withLedgerStep(step: LedgerStep<LedgerPayload>): Remote
             if (OperationKinds.removesOnRejection(event.operation)) nextLedger = nextLedger.remove(event.operation.opId)
         }
         is LedgerEvent.Verify -> verify = true
+        is LedgerEvent.Unknown -> (event.operation.payload as? LedgerPayload.Launch)?.let { payload ->
+            findLaunch(payload.requestId)?.let { saveLaunch(it.copy(unconfirmed = true)) }
+        }
         is LedgerEvent.Unconfirmed -> (event.operation.payload as? LedgerPayload.Launch)?.let { payload ->
-            if (launch?.requestId == payload.requestId) launch = launch?.copy(unconfirmed = true)
+            findLaunch(payload.requestId)?.let { saveLaunch(it.copy(unconfirmed = true)) }
             activateRequests = activateRequests - payload.requestId
         }
         is LedgerEvent.Landed -> (event.operation.payload as? LedgerPayload.Launch)?.let { payload ->
             // 启动成功：草稿迁到真实会话（V17），用户仍在启动页时切过去；离开了就不拉回，会话照常出现在首页。
-            val current = launch?.takeIf { it.requestId == payload.requestId } ?: return@let
-            val real = runtimes.values.firstOrNull { it.sessionId == current.sessionId }
-            if (real != null) draftMove = current.runtime() to real
-            if (current.following && selected == current.placeholder && real != null) selected = real.runtimeId
-            else if (selected == current.placeholder) selected = null
-            launch = null
+            val current = findLaunch(payload.requestId) ?: return@let
+            val real = current.sessionId?.let { runtimeForLaunch(current, it) }
+            if (real != null) draftMoves = draftMoves + (current.runtime() to real)
+            if (launch?.requestId == current.requestId) {
+                if (selected == current.placeholder) {
+                    selected = real?.runtimeId?.takeIf { current.following }
+                    if (selected != null && real?.sessionGraphSync == true && nextConversations[selected]?.hasLiveSnapshot != true) {
+                        syncRequests = syncRequests + selected
+                    }
+                }
+                launch = null
+            } else background = background - current.requestId
         } ?: (event.operation.payload as? LedgerPayload.Respond)?.let { respond ->
             // 回答已结算：原位短暂显示结果（约 2.5 秒，V16）。只因请求已不在而结算的显示“已处理”，不声称是本机回答生效。
             outcomes = outcomes + (respond.runtimeId to InteractionOutcome(event.operation.opId,
-                if (event.operation.succeeded) respond.summary else L10n.tr("已处理")))
+                if (event.operation.succeeded) respond.summary else L10n.tr("已处理"), requestId = respond.requestId))
         }
         else -> Unit
     }
     return copy(ledger = nextLedger, sessionOperationErrors = objectErrors, conversations = nextConversations, ledgerVerifyWanted = verify, interactionOutcomes = outcomes, pendingSends = sends,
         configFailures = configurationFailures,
-        launching = launch, selectedRuntimeId = selected, launchDraftMove = draftMove, sessionActivateRequests = activateRequests)
+        launching = launch, backgroundLaunches = background, selectedRuntimeId = selected, sessionSyncRequests = syncRequests, launchDraftMoves = draftMoves, sessionActivateRequests = activateRequests)
 }
 
 private val LedgerPhase.awaitsVerification get() = this == LedgerPhase.Unknown || this == LedgerPhase.Unconfirmed
@@ -506,13 +527,11 @@ internal fun RemoteState.ledgerBasis(domain: String): Map<String, Int> = mapOf(d
 private fun RemoteState.ledgerEvidence(domain: String): (LedgerOperation<LedgerPayload>) -> LedgerEvidence {
     if (domain == OperationKinds.RUNTIMES_DOMAIN) {
         val ids = runtimes.keys
-        val sessions = runtimes.values.mapNotNullTo(mutableSetOf()) { it.sessionId }
-        val launch = launching
         return { op ->
             // `launch`：Host 给出的 Session 的 Runtime 已上线即落地。
             val payload = op.payload as? LedgerPayload.Launch
             if (payload == null) OperationKinds.evidence(op, ids)
-            else if (launch?.requestId == payload.requestId && launch.sessionId != null && launch.sessionId in sessions) LedgerEvidence.LANDED
+            else if (launch(payload.requestId)?.let { launch -> launch.sessionId?.let { runtimeForLaunch(launch, it) } } != null) LedgerEvidence.LANDED
             else LedgerEvidence.NONE
         }
     }
@@ -569,8 +588,14 @@ private fun RemoteState.stampAuthority(domain: String, read: Int?, complete: Boo
 }
 
 /** 在线列表已应用。 */
-internal fun RemoteState.ledgerRuntimeList(read: Int?, complete: Boolean): RemoteState =
-    ledgerAuthority(OperationKinds.RUNTIMES_DOMAIN, read, complete)
+internal fun RemoteState.ledgerRuntimeList(read: Int?, complete: Boolean): RemoteState {
+    // A full device.ready inventory can also be the first observation of the exact runtime.
+    val bound = trackedLaunches.fold(this) { state, launch ->
+        val runtime = launch.sessionId?.let { state.runtimeForLaunch(launch, it) }
+        if (runtime == null) state else state.bindLaunchPendingSends(launch, runtime)
+    }
+    return bound.ledgerAuthority(OperationKinds.RUNTIMES_DOMAIN, read, complete)
+}
 
 /** 通知快照被接受后：该 Runtime 的通知清单作为权威状态交给账本。 */
 internal fun RemoteState.ledgerNotices(runtimeId: String): RemoteState =
@@ -689,7 +714,7 @@ internal fun RemoteState.ledgerQueue(runtimeId: String, delivered: Set<String>, 
 }
 
 /** 回答结算后显示约 2.5 秒（V16）。期限属于状态，重建页面不能重新计时。 */
-data class InteractionOutcome(val id: String, val text: String, val expiresAt: Long = System.currentTimeMillis() + 2_500)
+data class InteractionOutcome(val id: String, val text: String, val expiresAt: Long = System.currentTimeMillis() + 2_500, val requestId: String? = null)
 
 /** `respond` 先记入账本（尚未写入），opId 即命令的 commandId。同一请求的回答尚未结算时不重复创建（L9）。 */
 internal fun RemoteState.createRespond(commandId: String, runtimeId: String, requestId: String, summary: String, now: Long):
@@ -698,13 +723,29 @@ internal fun RemoteState.createRespond(commandId: String, runtimeId: String, req
         policy = OperationKinds.respondPolicy, basis = ledgerBasis(OperationKinds.interactionsDomain(runtimeId)),
         payload = LedgerPayload.Respond(runtimeId, requestId, summary), written = false, now = now)
     val created = copy(ledger = next)
-    return (if (creation is LedgerCreation.Created) created.clearInteractionOutcome(runtimeId) else created) to creation
+    return (if (creation is LedgerCreation.Created) created.clearInteractionOutcome(runtimeId)
+        .withInteractionResponseError(runtimeId, requestId, null) else created) to creation
 }
 
-/** 原位短状态：账本中未结算的回答，或尚未过期的结果（文案, 是否处理中, 结果标识）。 */
-internal fun RemoteState.interactionStatus(runtimeId: String, now: Long = System.currentTimeMillis()): Triple<String, Boolean, String?>? =
-    OperationKinds.respondStatus(ledger, runtimeId)?.let { Triple(it.first, it.second, null) }
-        ?: interactionOutcomes[runtimeId]?.takeIf { now < it.expiresAt }?.let { Triple(it.text, false, it.id) }
+/** Keep response feedback on its request; a removed request or a different composer never owns this error. */
+internal fun RemoteState.withInteractionResponseError(runtimeId: String, requestId: String, message: String?): RemoteState {
+    val conversation = conversations[runtimeId] ?: return this
+    val request = conversation.interactions[requestId] ?: return this
+    return copy(conversations = conversations + (runtimeId to conversation.copy(
+        interactions = conversation.interactions + (requestId to request.copy(responseError = message)),
+    )))
+}
+
+internal data class InteractionStatus(val text: String, val pending: Boolean, val requestId: String?)
+
+/** 原位短状态：账本中未结算的回答，或尚未过期的结果。 */
+internal fun RemoteState.interactionStatus(runtimeId: String, now: Long = System.currentTimeMillis()): InteractionStatus? {
+    val terminal = notificationProjections[runtimeId]?.takeIf { it.sessionId == runtimes[runtimeId]?.sessionId }
+        ?.interactionResultRequestIds().orEmpty()
+    return OperationKinds.respondStatus(ledger, runtimeId, excluding = terminal)
+        ?: interactionOutcomes[runtimeId]?.takeIf { now < it.expiresAt && it.requestId?.let(terminal::contains) != true }
+            ?.let { InteractionStatus(it.text, false, it.requestId) }
+}
 
 /**
  * ADR-0049 §6.2：气泡立即出现，输入框清空；附件上传完成且同会话前一条已写入后，按创建顺序写入通道。
@@ -715,7 +756,8 @@ internal fun RemoteState.createWaitingSend(
     uploadIds: List<String>, pendingUploads: List<UploadTask>, now: Long,
     configs: List<LedgerOperation<LedgerPayload>> = emptyList(),
 ): Pair<RemoteState, LedgerCreation<LedgerPayload>> {
-    val (next, creation) = ledger.create(commandId, OperationKinds.SEND, "message:$messageId", group = OperationKinds.sendGroup(sessionId),
+    val sendScope = runtimes[runtimeId]?.directorySessionId ?: sessionId
+    val (next, creation) = ledger.create(commandId, OperationKinds.SEND, "message:$messageId", group = OperationKinds.sendGroup(sendScope),
         conflicts = false, policy = OperationKinds.sendPolicy, basis = emptyMap(),
         prerequisites = pendingUploads.map { OperationKinds.uploadPrerequisite(it.taskId) }.toSet() + configs.map { it.opId },
         payload = LedgerPayload.Send(runtimeId, sessionId, messageId), written = false, now = now)
@@ -729,7 +771,7 @@ internal fun RemoteState.createWaitingSend(
     }
     val anchor = conversations[runtimeId]?.messages?.lastOrNull()?.messageId
     val send = PendingSend(messageId, commandId, sessionId, text, emptyList(), delivery, now, anchor,
-        state = PendingSendState.Waiting(label), uploadIds = uploadIds)
+        state = PendingSendState.Waiting(label), uploadIds = uploadIds, runtimeId = runtimeId)
     return copy(ledger = next, pendingSends = pendingSends + (messageId to send)) to creation
 }
 
@@ -783,40 +825,65 @@ data class LaunchState(
     val unconfirmed: Boolean = false,
     /** 用户仍停在这个启动页：成功后切到真实会话；离开后不再把用户拉回。 */
     val following: Boolean = true,
+    val spawnModeOverride: String? = null,
+    val codexLaunchMode: String? = null,
+    val endingWait: Boolean = false,
+    val configured: Boolean = false,
 ) {
-    val status: String get() = if (failure != null) "error" else if (unconfirmed) "launch_unconfirmed" else "starting"
+    val status: String get() = if (unconfirmed) "launch_unconfirmed" else if (failure != null) "error" else "starting"
     /** 启动期间聊天页的占位 Runtime：草稿与消息归属它。 */
-    fun runtime() = RuntimeSummary(placeholder, title, cwd, status, resumed ?: placeholder, agentKind = agentKind)
+    fun runtime() = RuntimeSummary(placeholder, title, cwd, status, resumed ?: placeholder, agentKind = agentKind,
+        codexCatalogId = resumed?.takeIf(::isCodexCatalogId))
 }
 
 /** 当前聊天页是不是启动中的会话。 */
 internal val RemoteState.launchPage: LaunchState? get() = launching?.takeIf { it.placeholder == selectedRuntimeId }
 
 /** `launch` 先记入账本（尚未写入），opId 即请求的 requestId；同时立即进入启动页。 */
-internal fun RemoteState.createLaunch(requestId: String, target: Map<String, String>, title: String, now: Long): Pair<RemoteState, LedgerCreation<LedgerPayload>> {
+internal val RemoteState.trackedLaunches: List<LaunchState> get() = listOfNotNull(launching) + backgroundLaunches.values
+internal fun RemoteState.launch(id: String): LaunchState? = launching?.takeIf { it.requestId == id } ?: backgroundLaunches[id]
+internal fun RemoteState.updateLaunch(launch: LaunchState): RemoteState =
+    if (launching?.requestId == launch.requestId) copy(launching = launch) else copy(backgroundLaunches = backgroundLaunches + (launch.requestId to launch))
+internal fun RemoteState.parkForegroundLaunch(): RemoteState = launching?.let {
+    copy(launching = null, backgroundLaunches = backgroundLaunches + (it.requestId to it.copy(following = false)), activatedSessionToOpen = null)
+} ?: this
+internal fun RemoteState.focusLaunch(id: String): RemoteState {
+    val launch = launch(id) ?: return this
+    val next = if (launching?.requestId == id) this else parkForegroundLaunch()
+    return next.copy(launching = launch.copy(following = true), backgroundLaunches = next.backgroundLaunches - id,
+        selectedRuntimeId = launch.placeholder, selectedOfflineSessionId = null, allowAutomaticLaunchSelection = false)
+}
+
+internal fun RemoteState.createLaunch(
+    requestId: String, target: Map<String, String>, title: String, now: Long, spawnModeOverride: String? = null, codexLaunchMode: String? = null, configured: Boolean = false,
+): Pair<RemoteState, LedgerCreation<LedgerPayload>> {
     val placeholder = "launch:$requestId"
     val (next, creation) = ledger.create(requestId, OperationKinds.LAUNCH, placeholder, policy = OperationKinds.launchPolicy,
         basis = ledgerBasis(OperationKinds.RUNTIMES_DOMAIN), payload = LedgerPayload.Launch(requestId, placeholder), written = false, now = now)
     if (creation !is LedgerCreation.Created) return this to creation
     val resumed = target["sessionId"]?.takeIf { target["type"] == "resume" }
     val launch = LaunchState(requestId, placeholder, target, title, target["cwd"] ?: resumed?.let { sessions[it]?.cwd }.orEmpty(),
-        target["agentKind"], resumed)
-    return copy(ledger = next, launching = launch, selectedRuntimeId = placeholder, selectedOfflineSessionId = null) to creation
+        target["agentKind"], resumed, spawnModeOverride = spawnModeOverride, codexLaunchMode = codexLaunchMode, configured = configured)
+    return parkForegroundLaunch().copy(ledger = next, launching = launch, selectedRuntimeId = placeholder, selectedOfflineSessionId = null,
+        allowAutomaticLaunchSelection = false) to creation
 }
 
 /** 同一 requestId 的 session.activated：记下 Host 给出的 Session，占位 Session 下的消息转到真实会话。 */
 internal fun RemoteState.launchActivated(requestId: String, sessionId: String, now: Long): RemoteState {
-    val launch = launching?.takeIf { it.requestId == requestId } ?: return this
+    val launch = launch(requestId) ?: return this
     val provisional = launch.resumed ?: launch.placeholder
-    val rebound = pendingSends.mapValues { (_, send) -> if (send.sessionId == provisional) send.copy(sessionId = sessionId) else send }
-    return copy(launching = launch.copy(sessionId = sessionId), launchSessions = launchSessions + (provisional to sessionId), pendingSends = rebound)
+    val acknowledged = updateLaunch(launch.copy(sessionId = sessionId, unconfirmed = false, failure = null)).copy(
+        launchSessions = launchSessions + (launch.placeholder to sessionId) + (provisional to sessionId))
+    val acknowledgedWithSends = acknowledged.bindLaunchSession(launch.copy(sessionId = sessionId), sessionId)
+    return acknowledgedWithSends
         .ledgerReceipt(requestId, LedgerReceipt.Succeeded, now)
         .ledgerRuntimeList(read = null, complete = false)
 }
 
 /** 用户离开了启动页：启动继续，成功后不把用户拉回；失败或未确认的启动随之收起。 */
 internal fun RemoteState.stopFollowingLaunch(): RemoteState {
-    val launch = launching ?: return this
-    return copy(launching = if (launch.failure != null || launch.unconfirmed) null else launch.copy(following = false),
-        activatedSessionToOpen = null)
+    val selected = if (allowAutomaticLaunchSelection) copy(allowAutomaticLaunchSelection = false) else this
+    val launch = launching ?: return selected
+    return if (launch.failure != null || launch.unconfirmed) selected.parkForegroundLaunch()
+    else selected.copy(launching = launch.copy(following = false), activatedSessionToOpen = null)
 }

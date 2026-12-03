@@ -22,6 +22,7 @@
  * 唯一性约定：codex 的 itemId 全局唯一（UUID），直接当 entryId / messageId 用，
  * 和 Pi 的会话 id 空间天然不撞（§7.5）。
  */
+import { agentPowerShellScript } from "./agent-command.js";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { open, readdir, readFile, stat } from "node:fs/promises";
@@ -29,7 +30,8 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { CodexOutputMedia, codexMediaPath } from "./codex-output-media.js";
-import { displayBatchFor, NotificationSource, SessionSyncPreparer, SESSION_SYNC_PAGE_BYTES, SESSION_SYNC_WRAPPER_BYTES, ToolInventorySource, WireTruncator, projectWireLive } from "@orbis/protocol";
+import { displayBatchFor, NotificationSource, SessionSyncPreparer, SESSION_SYNC_PAGE_BYTES, SESSION_SYNC_WRAPPER_BYTES, ToolInventorySource,
+  WireTruncator, projectWireLive, toolContentLocatorId } from "@orbis/protocol";
 import { orbisEnvironment, messageInputDecision, canDispatchMessage, inputMutationError, configurationMutationError, type RuntimeInputState } from "@orbis/protocol";
 import { ToolContentCapture, ToolContentReadError, type ToolContentReader, type ToolContentStore } from "@orbis/runtime-bridge";
 import { codexUserAttachmentEnvelope } from "./codex-user-attachment-envelope.js";
@@ -38,10 +40,10 @@ import { CodexAgentTasks, codexChildThread } from "./codex-agent-tasks.js";
 import { CodexTaskRegistry } from "./codex-task-registry.js";
 import { readCodexTurnConfiguration } from "./codex-turn-configuration.js";
 import { codexProjectId, readCodexDesktopProjects, readCodexProjectlessWorkspaceRoot } from "./codex-projects.js";
-import { codexToolContents, codexToolContentText, codexToolSummary, isCodexToolItem as isToolItem } from "./codex-tool-projection.js";
+import { codexToolContents, codexToolContentText, codexToolSummary, isCodexToolItem as isToolItem,
+  type CodexToolProjectionContext } from "./codex-tool-projection.js";
 
 import type {
-  AgentKind,
   AgentSessionSummary,
   ChatMessage,
   RemoteContent,
@@ -64,8 +66,10 @@ import type {
   SessionSourceEpoch,
   ToolSummary,
   ToolContentLocator,
+  ToolContentReadRequest,
   SessionConfigurationCatalog,
   SessionConfigurationValues,
+  SpawnMode,
   TurnConfiguration,
 } from "@orbis/protocol";
 
@@ -88,7 +92,7 @@ import { codexPermissionManagement } from "./permission-management.js";
 import { SessionArchiveError } from "./session-archive.js";
 import { CodexClientRefreshCoordinator, FileCodexRefreshJournal, type CodexRefreshResult } from "./codex-client-refresh.js";
 import { CodexDesktopRefreshDriver, desktopHistoryRevision, type CodexDesktopRefreshOptions } from "./codex-desktop-refresh.js";
-import { ActivationError } from "./spawner.js";
+import { ActivationError, hasDesktopSession } from "./spawner.js";
 import { CodexNotificationBuffer, type CodexBufferedNotification } from "./codex-notification-buffer.js";
 import { openMacCodexTerminal, listMacCodexTuisByEndpoint, closeMacCodexTuis } from "./codex-terminal-macos.js";
 import { codexTerminalEndpoints, codexTerminalRemotePattern, createCodexTerminalConnection, type CodexTerminalConnection, type CodexTerminalConnectionInput } from "./codex-terminal-connection.js";
@@ -141,8 +145,16 @@ const CODEX_SLASH_COMMANDS: readonly RuntimeSlashCommand[] = [
 
 export const CODEX_SOURCE_COALESCE_MS = 100;
 
+/** Codex refuses a second writer for one thread (`thread … already has an active writer`, -32600). */
+export function isCodexWriterConflict(error: unknown): boolean {
+  return error instanceof Error && /already has an active writer/iu.test(error.message);
+}
+export const CODEX_WRITER_BUSY = "这个会话正被另一个 Codex 进程使用（终端里的 codex、另一个 Codex 窗口或仍在运行的旧后端），暂时无法在这里继续。请先在那里结束或关闭它，再重试。";
+
 export type CodexRuntimeOptions = {
   server: CodexAppServer;
+  /** Run every phone-created Codex thread through app-server without opening a local TUI. */
+  headless?: boolean;
   /** Host-owned producer store shared by all this backend's sessions; explicit detail reads only. */
   toolContentStore?: ToolContentStore;
   /** ADR-0035 §15：完整 live patch 的发布窗口；0 保留同步发布。 */
@@ -176,6 +188,11 @@ export type CodexRuntimeOptions = {
   createTerminalConnection?: (input: CodexTerminalConnectionInput) => Promise<CodexTerminalConnection>;
   /** Windows wrapper evidence and the Host-owned durable recovery journal. */
   desktopRefresh?: CodexDesktopRefreshOptions;
+  /**
+   * ADR-0096: called once when resuming hits another native writer. Returns true when something that
+   * could hold it (an orphaned Desktop backend) was stopped, so the resume is worth one retry.
+   */
+  resolveWriterConflict?: () => Promise<boolean>;
 };
 
 /** 只读 rollout 文件头部找 meta 和第一条用户消息；指令前导很长，128KB 足够覆盖。 */
@@ -482,6 +499,8 @@ export class CodexRuntime implements AgentBackend {
   #desktopClientRecovering = false;
   /** Host 自己的 thread/start|resume|fork 在途计数：>0 时收到的广播先宽限，不当成 TUI 切换。 */
   #activating = 0;
+  // Unknown native homes are isolated per connection, including after a replacement.
+  #catalogConnection = randomUUID();
   #watcher: NodeJS.Timeout | undefined;
   /**
    * 元数据（cwd/状态/审批）变了就喊一声：Host 借它重播 runtime.online，
@@ -494,6 +513,7 @@ export class CodexRuntime implements AgentBackend {
   onFileChangeEvidence: ((runtimeId: string, evidence: import("./codex-turn-file-changes.js").CodexFileChangeEvidence) => void) | undefined;
   fileChangeTurnUnconfirmed: ((runtimeId: string) => Promise<void>) | undefined;
   onMetadataChange: (() => void) | undefined;
+  onCatalogChange: (() => void) | undefined;
   onArchiveChange: ((sessionId: string, archived: boolean) => void) | undefined;
   onDesktopThread: ((threadId: string) => void) | undefined;
   /**
@@ -506,7 +526,6 @@ export class CodexRuntime implements AgentBackend {
   #toolStore: ToolContentStore | undefined;
   #toolCapture: ToolContentCapture | undefined;
   #toolHostId = "local";
-  readonly #captureEpochs = new Map<string, string>();
   readonly #toolInventories = new Map<string, ToolInventorySource>();
 
   setToolContentStore(store: ToolContentStore, hostId: string): void {
@@ -520,30 +539,54 @@ export class CodexRuntime implements AgentBackend {
       sessionId: this.#publicSessionId(thread.id) }, toolCallId }, part };
   }
 
+  #toolCaptureFor(): ToolContentCapture | undefined { return this.#toolCapture; }
+
+  /** Current capture source watermark by tool part; kept separate from its stored content identity. */
+  readonly #toolCaptureReadEpochs = new Map<string, { epoch: string; expiresAt: number }>();
+  #toolCaptureReadKey(request: ToolContentReadRequest): string | undefined {
+    return request.read === null ? undefined : JSON.stringify([toolContentLocatorId(request.locator), request.read.readId]);
+  }
+  #toolCaptureReadEpoch(request: ToolContentReadRequest): string | undefined {
+    const now = Date.now();
+    for (const [key, record] of this.#toolCaptureReadEpochs) if (record.expiresAt <= now) this.#toolCaptureReadEpochs.delete(key);
+    const key = this.#toolCaptureReadKey(request);
+    return key === undefined ? undefined : this.#toolCaptureReadEpochs.get(key)?.epoch;
+  }
+  #rememberToolCaptureRead(request: ToolContentReadRequest, epoch: string, readId: string): void {
+    const now = Date.now(), key = JSON.stringify([toolContentLocatorId(request.locator), readId]);
+    for (const [entry, record] of this.#toolCaptureReadEpochs) if (record.expiresAt <= now) this.#toolCaptureReadEpochs.delete(entry);
+    this.#toolCaptureReadEpochs.delete(key); this.#toolCaptureReadEpochs.set(key, { epoch, expiresAt: now + 30_000 });
+    while (this.#toolCaptureReadEpochs.size > 128) this.#toolCaptureReadEpochs.delete(this.#toolCaptureReadEpochs.keys().next().value!);
+  }
+
   // ADR-0045 §1/§4：先采集到有界私有存储，再产生不含原文的 live、事件和历史投影。
   #projectToolItem(thread: ThreadState, item: Record<string, unknown>, phase: ToolSummary["phase"], turnId?: string,
-    capture = false): Record<string, unknown> {
+    captureNotification = false): Record<string, unknown> {
     if (!isToolItem(item) || item.orbisToolSummary !== undefined) return item;
     this.#noteItem(thread, item);
-    const agent = this.#toolLocator(thread, String(item.id), "arguments").tool.agent;
-    if (this.#captureEpochs.get(thread.id) !== thread.sourceEpoch) {
-      this.#toolCapture?.invalidate(agent.sessionId); this.#captureEpochs.set(thread.id, thread.sourceEpoch);
-    }
-    if (capture && this.#toolCapture && typeof item.id === "string") {
-      if (phase !== "finished" && phase !== "cancelled" && !this.#toolCapture.has(this.#toolLocator(thread, item.id, "output")))
-        this.#toolCapture.replace(this.#toolLocator(thread, item.id, "output"), "text", "", false);
-      for (const part of codexToolContents(item)) {
-        try { this.#toolCapture.replace(this.#toolLocator(thread, item.id, part.part), part.format,
-          codexToolContentText(part), phase === "finished" || phase === "cancelled"); }
+    const output = this.#toolLocator(thread, String(item.id), "output");
+    const final = phase === "finished" || phase === "cancelled";
+    const streamsOutput = item.type === "commandExecution" || item.type === "fileChange" || item.type === "mcpToolCall";
+    const parts = [...codexToolContents(item)];
+    const capture = captureNotification ? this.#toolCaptureFor() : undefined;
+    if (capture && typeof item.id === "string") {
+      if (streamsOutput && !final && !capture.has(output)) capture.replace(output, "text", "", false);
+      for (const part of parts) {
+        try { capture.replace(this.#toolLocator(thread, item.id, part.part), part.format, codexToolContentText(part), final); }
         catch { /* An unrepresentable part stays unavailable; it never becomes an empty successful result. */ }
       }
-      if (phase === "finished" || phase === "cancelled") this.#toolCapture.finish(this.#toolLocator(thread, item.id, "output"));
+      if (final) capture.finish(output);
     }
-    const contentSources = this.#toolStore ? Object.fromEntries([...codexToolContents(item)].map(part => [part.part,
-      { availability: "readable", readCapability: phase === "finished" ? "whole-source" : "range" }])) : undefined;
-    if (contentSources && !contentSources.output && this.#toolCapture?.has(this.#toolLocator(thread, String(item.id), "output")))
+    const contentSources: CodexToolProjectionContext["contentSources"] =
+      this.#toolStore ? Object.fromEntries(parts.map(part => [part.part,
+        { availability: "readable", readCapability: final ? "whole-source" : "range" }])) : undefined;
+    // A completed row describes the source's read capability, not the state of
+    // the temporary cache. For streamed-only output, the private read checks
+    // availability; cache expiry or retirement cannot rewrite canonical history.
+    if (contentSources && streamsOutput && !contentSources.output) {
       contentSources.output = { availability: "readable", readCapability: "range" };
-    const summary = codexToolSummary({ agent, phase, order: thread.itemOrder.indexOf(String(item.id)),
+    }
+    const summary = codexToolSummary({ agent: output.tool.agent, phase, order: thread.itemOrder.indexOf(String(item.id)),
       ...(turnId === undefined ? {} : { turnId }), entryId: String(item.id) + ":result",
       ...(contentSources === undefined ? {} : { contentSources }) }, item);
     const path = item.type === "imageView" ? codexMediaPath(item.path) : undefined;
@@ -566,14 +609,20 @@ export class CodexRuntime implements AgentBackend {
         throw new ToolContentReadError("scope_mismatch");
       }
       if (!thread.sourceReady) throw new ToolContentReadError("content_unavailable");
-      const committedEntry = thread.entries.find(entry => entry.entryId === request.locator.tool.toolCallId + ":result");
+      const toolCallId = request.locator.tool.toolCallId;
+      const committedEntry = thread.entries.find(entry => entry.entryId === toolCallId + ":result");
+      const knownTool = committedEntry !== undefined || thread.liveTools.has(toolCallId) || thread.completedItems.has(toolCallId);
+      if (!knownTool) throw new ToolContentReadError("content_unavailable");
       const committedSummary = object(object(committedEntry?.data.message).toolSummary) as unknown as ToolSummary | undefined;
       const capturedOutput = request.locator.part === "output" && committedSummary?.contents?.some(part => part.part === "output" && part.readCapability === "range");
-      if ((!committedEntry || capturedOutput) && this.#toolCapture?.has(request.locator) && this.#captureEpochs.get(thread.id) === thread.sourceEpoch) {
+      const pinnedCaptureEpoch = this.#toolCaptureReadEpoch(request);
+      if (pinnedCaptureEpoch !== undefined && pinnedCaptureEpoch !== thread.sourceEpoch) throw new ToolContentReadError("content_version_invalid");
+      if ((!committedEntry || capturedOutput) && this.#toolCapture?.has(request.locator)) {
         const epoch = thread.sourceEpoch;
         try {
           const page = await this.#toolCapture.read(owner, request, signal);
-          if (thread.sourceEpoch !== epoch || this.#threads.get(thread.id) !== thread) throw new ToolContentReadError("content_version_invalid");
+          if (!thread.sourceReady || thread.sourceEpoch !== epoch || this.#threads.get(thread.id) !== thread) throw new ToolContentReadError("content_version_invalid");
+          this.#rememberToolCaptureRead(request, epoch, page.read.readId);
           return page;
         } catch (error) {
           if (request.read !== null || !(error instanceof ToolContentReadError) ||
@@ -659,7 +708,7 @@ export class CodexRuntime implements AgentBackend {
         clearTimeout(approval.timer);
         this.#emit(approval.threadId, { type: "interaction.cancelled", requestId, reason: "disconnected" });
         for (const commandId of approval.submitted?.commandIds ?? []) {
-          this.#commandResult(approval.threadId, commandId, false, "Codex 已断开，无法确认批准结果");
+          this.#commandResult(approval.threadId, commandId, false, "Codex 已断开，回答结果未确认", "unconfirmed");
         }
       }
       this.#approvals.clear();
@@ -681,7 +730,7 @@ export class CodexRuntime implements AgentBackend {
       for (const reader of this.#toolContentReaders.values()) void reader.dispose();
       this.#toolContentReaders.clear();
       for (const thread of this.#threads.values()) this.#toolCapture?.invalidate(this.#publicSessionId(thread.id));
-      this.#captureEpochs.clear();
+      this.#toolCaptureReadEpochs.clear();
       this.#toolInventories.clear();
       this.#threads.clear();
       this.#generatedImages.clear();
@@ -712,21 +761,24 @@ export class CodexRuntime implements AgentBackend {
 
   assertProviderSwitchReady(): void {
     if (isDesktopAppServer(this.#server)) {
-      throw new Error("Codex 桌面版正在使用共享后端；请在桌面版结束连接后切换供应商，避免更改运行中的配置");
+      throw new Error("Codex Desktop 正在使用共享后端；请先结束 Desktop 连接，再切换供应商，避免更改运行中的配置");
     }
     if (this.#activating > 0 || this.#permissionUpdates.size > 0 || [...this.#threads.values()].some(thread => this.#statusOf(thread) !== "idle" || thread.queue.length > 0)) {
       throw new Error("Codex 正在工作或等待审批，请结束当前任务后切换供应商");
     }
   }
 
-  async reloadProviderConfiguration(): Promise<void> {
+  async reloadProviderConfiguration(current = (): boolean => true): Promise<void> {
     this.assertProviderSwitchReady();
     const old = this.#server;
     await old.stop();
     old.onExit?.(0);
     this.#modelListCache = undefined;
+    if (!current()) return;
     const server = await CodexAppServer.create({ ...(this.#options.log ? { log: this.#options.log } : {}) });
+    if (!current()) { await server.stop(); return; }
     this.#server = server;
+    this.#catalogConnection = randomUUID();
     this.#attachServer(server);
     this.markStarted();
   }
@@ -740,7 +792,7 @@ export class CodexRuntime implements AgentBackend {
     if (this.#desktopClientWatcher !== undefined) clearInterval(this.#desktopClientWatcher);
     this.#desktopClientWatcher = undefined;
     await this.#toolCapture?.dispose(); this.#toolCapture = undefined;
-    this.#toolInventories.clear(); this.#captureEpochs.clear();
+    this.#toolInventories.clear(); this.#toolCaptureReadEpochs.clear();
     await this.#server.stop();
     this.#server.onExit?.(0);
     await Promise.all(this.#terminalConnectionClosures);
@@ -778,6 +830,8 @@ export class CodexRuntime implements AgentBackend {
   #nativeSessionId(sessionId: string): string {
     return isDesktopAppServer(this.#server) ? sessionId.slice(CODEX_DESKTOP_RUNTIME_ID.length + 1) : sessionId;
   }
+
+  nativeHistoryId(sessionId: string): string { return this.#nativeSessionId(sessionId); }
 
   /** 新建 ThreadState（三处构造点共用，避免漏字段）。 */
   #newThreadState(id: string, cwd: string, overrides?: Partial<Pick<ThreadState, "name" | "model" | "effort">>): ThreadState {
@@ -1056,6 +1110,9 @@ export class CodexRuntime implements AgentBackend {
     }
     this.#desktopRefreshing = true;
     try {
+      // An App activation can finish while loaded/list is in flight. Do not
+      // detach a thread that did not exist when this snapshot was requested.
+      const previouslyAttached = new Map([...this.#desktopThreads].map(id => [id, this.#threads.get(id)]));
       const result = object(await this.#server.request("thread/loaded/list", {}));
       if (!this.#started) return;
       if (!Array.isArray(result.data)) throw new Error("thread/loaded/list 响应缺少 data");
@@ -1063,28 +1120,52 @@ export class CodexRuntime implements AgentBackend {
       for (const id of this.#desktopSuppressed.keys()) {
         if (!loaded.has(id)) this.#desktopSuppressed.delete(id);
       }
-      for (const id of this.#desktopThreads) {
-        if (!loaded.has(id) && !this.#desktopClientProtected.has(id)) this.#deactivateThread(id, "Codex 桌面会话已卸载");
+      for (const [id, thread] of previouslyAttached) {
+        if (this.#threads.get(id) === thread && !loaded.has(id) && !this.#desktopClientProtected.has(id)) {
+          this.#deactivateThread(id, "Codex 桌面会话已卸载");
+        }
       }
       const children: Record<string, unknown>[] = [];
+      const idleCandidates: Array<[string, Record<string, unknown>]> = [];
       for (const id of loaded) {
         if (this.#desktopClientProtected.has(id)) continue;
         if (this.#threads.has(id) && !this.#threads.get(id)?.tuiAttachPending) continue;
-        const result = object(await this.#server.request("thread/read", { threadId: id, includeTurns: false }));
-        if (!this.#started || !loaded.has(id)) return;
-        const snapshot = object(result.thread);
+        let snapshot: Record<string, unknown>;
+        try {
+          const result = object(await this.#server.request("thread/read", { threadId: id, includeTurns: false }, 5_000));
+          snapshot = object(result.thread);
+        } catch { continue; } // A thread may close between loaded/list and read.
+        if (!this.#started) return;
+        if (snapshot.id !== id) continue;
         if (isCodexSubagentSource(snapshot.source, snapshot.parentThreadId)) { children.push(snapshot); continue; }
         if (snapshot.ephemeral === true || typeof snapshot.cwd !== "string"
           || (typeof snapshot.path === "string" && snapshot.path.split(/[\\/]/).includes("archived_sessions"))) continue;
         const status = object(snapshot.status);
         if (status.type !== "active" && status.type !== "idle") continue;
+        // The explicit launch/resume/fork path owns its in-flight native thread.
+        if (this.#activating > 0) continue;
         const suppressed = this.#desktopSuppressed.get(id);
         if (suppressed !== undefined) {
           if (status.type === "idle") this.#desktopSuppressed.set(id, "idle");
           if (status.type !== "active" || suppressed !== "idle") continue;
           this.#desktopSuppressed.delete(id);
         }
-        await this.#adoptDesktopThread(id, snapshot);
+        if (status.type === "idle" && !this.#threads.has(id)) idleCandidates.push([id, snapshot]);
+        else await this.#adoptDesktopThread(id, snapshot);
+      }
+      if (idleCandidates.length > 0) {
+        const listed = await this.#listedDesktopThreads();
+        for (const [id, snapshot] of idleCandidates) {
+          if (!this.#started) return;
+          if (this.#threads.has(id) || this.#desktopSuppressed.has(id) || this.#desktopClientProtected.has(id)) continue;
+          // A loaded desktop draft (even one with a rollout path) is not yet a
+          // conversation. A catalog hit or a real turn qualifies the same ID,
+          // regardless of whether Desktop reuses it or creates a second thread.
+          if (!listed.has(id) && !await this.#desktopThreadHasTurn(id)) continue;
+          if (!this.#started) return;
+          if (this.#activating === 0 && !this.#threads.has(id) && !this.#desktopSuppressed.has(id)
+            && !this.#desktopClientProtected.has(id)) await this.#adoptDesktopThread(id, snapshot);
+        }
       }
       // loaded/list can place a nested child before its root. Adopt roots first, then
       // resolve only proven ancestry; missing/unloaded children never clear tasks.
@@ -1107,6 +1188,38 @@ export class CodexRuntime implements AgentBackend {
     }
   }
 
+  async #listedDesktopThreads(): Promise<Set<string>> {
+    try {
+      const page = object(await this.#server.request("thread/list", { limit: 200, modelProviders: [] }, 5_000));
+      return new Set(Array.isArray(page.data) ? page.data.flatMap(value => {
+        const thread = object(value);
+        return typeof thread.id === "string" && thread.ephemeral !== true
+          && !isCodexSubagentSource(thread.source, thread.parentThreadId) ? [thread.id] : [];
+      }) : []);
+    } catch {
+      // A failed or partial catalog is not proof that the thread is empty.
+      return new Set();
+    }
+  }
+
+  async #desktopThreadHasTurn(id: string): Promise<boolean> {
+    try {
+      const page = object(await this.#server.request("thread/turns/list", {
+        threadId: id, itemsView: "summary", sortDirection: "asc", limit: 1,
+      }, 5_000));
+      return Array.isArray(page.data) && page.data.some(turn => typeof object(turn).id === "string");
+    } catch (error) {
+      if (!/code=-32601|method not found|unknown (?:rpc )?method/iu.test(describeError(error))) return false;
+      // Older app-servers may only support thread/read with embedded turns.
+      try {
+        const result = object(await this.#server.request("thread/read", { threadId: id, includeTurns: true }, 5_000,
+          { maxResponseBytes: 4 * 1024 * 1024 }));
+        const thread = object(result.thread);
+        return thread.id === id && Array.isArray(thread.turns) && thread.turns.some(turn => typeof object(turn).id === "string");
+      } catch { return false; }
+    }
+  }
+
   async #adoptDesktopThread(id: string, snapshot: Record<string, unknown>): Promise<void> {
     if (isCodexSubagentSource(snapshot.source, snapshot.parentThreadId)) {
       this.#options.log?.(`忽略 Codex 子代理线程：${id}`);
@@ -1119,11 +1232,12 @@ export class CodexRuntime implements AgentBackend {
     }
     const cwd = snapshot.cwd;
     if (typeof cwd !== "string") return;
-    const thread = this.#newThreadState(id, cwd, { name: codexSessionName(snapshot.name) });
+    const thread = this.#newThreadState(id, cwd, { name: codexObservedThreadName(snapshot) });
     this.#threads.set(id, thread);
     this.#desktopThreads.add(id);
     this.#rememberDesktopThread(id);
     await this.#initializeTuiThread(thread, snapshot);
+    if (this.#threads.get(id) === thread) this.onCatalogChange?.();
     this.#options.log?.(`Codex 桌面会话已接入：thread=${id}`);
   }
 
@@ -1315,7 +1429,7 @@ export class CodexRuntime implements AgentBackend {
 
   // ── AgentBackend 统一端口（spec §7.4 的适配器收口） ─────────────────────────
 
-  get kind(): AgentKind {
+  get kind(): "codex" | "codexDesktop" {
     return isDesktopAppServer(this.#server) ? "codexDesktop" : "codex";
   }
 
@@ -1336,6 +1450,14 @@ export class CodexRuntime implements AgentBackend {
     return thread !== undefined && this.#publicSessionId(threadId) === sessionId && thread.sourceEpoch === epoch;
   }
 
+  /** Host-local authority check; never inferred from the snapshot's own source fields. */
+  conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
+    if (!this.#started || !this.ownsRuntime(runtimeId)) return;
+    const id = this.#threadIdOf(runtimeId), thread = id === undefined ? undefined : this.#threads.get(id);
+    if (!thread || thread.closing || thread.tuiAttachPending || this.#publicSessionId(thread.id) !== sessionId) return;
+    return { epoch: thread.sourceEpoch, seq: thread.sourceSeq, ready: thread.sourceReady };
+  }
+
   async readSessionEntry(runtimeId: string, sessionId: string, entryId: string): Promise<RemoteSessionEntry | undefined> {
     const id = this.#threadIdOf(runtimeId), thread = id === undefined ? undefined : this.#threads.get(id);
     return thread && this.#publicSessionId(thread.id) === sessionId ? thread.entries.find(entry => entry.entryId === entryId) : undefined;
@@ -1349,9 +1471,20 @@ export class CodexRuntime implements AgentBackend {
 
   dispatchCommand(runtimeId: string, commandId: string, command: RuntimeCommand): CommandDispatch {
     if (!this.ownsRuntime(runtimeId)) return "offline";
+    const id = this.#threadIdOf(runtimeId), thread = id === undefined ? undefined : this.#threads.get(id);
+    if (command.type === "session.sync" && command.range === "preview" && thread && !thread.sourceReady && thread.reconcilePromise) {
+      // A recovery request can arrive as soon as the unknown boundary is sent.
+      // Await the native reconciliation already in flight instead of returning
+      // an unusable preview of the old graph, or starting another read.
+      void this.#waitForReconcile(thread).then(() => {
+        if (this.#threads.get(thread.id) !== thread || thread.closing) throw new Error("session_not_found");
+        this.handleCommand(command, commandId, thread.id);
+      }).catch(error => this.#commandResult(thread.id, commandId, false, describeError(error)));
+      return "handled";
+    }
     // 没有任何活跃 thread 时仍要走 handleCommand：不认识的命令照样回
     // unsupported_command（后端在线但做不到 ≠ runtime 掉线）。
-    return this.handleCommand(command, commandId, this.#threadIdOf(runtimeId)) ? "handled" : "unsupported";
+    return this.handleCommand(command, commandId, id) ? "handled" : "unsupported";
   }
 
   // ── 会话目录与激活 ───────────────────────────────────────────────────────────
@@ -1471,44 +1604,57 @@ export class CodexRuntime implements AgentBackend {
 
   /** Persistent thread catalog, with a rollout fallback when app-server discovery fails. */
   async catalog(archived = false): Promise<AgentSessionSummary[]> {
-    if (isDesktopAppServer(this.#server)) {
-      const entries = await this.catalogNative(archived);
-      return entries.filter(entry => this.#desktopKnown.has(entry.sessionId)).map(entry => ({
-        ...entry, sessionId: this.#publicSessionId(entry.sessionId), agentKind: "codexDesktop",
-      }));
-    }
-    return (await this.catalogNative(archived)).filter(entry => !this.#desktopKnown.has(entry.sessionId));
+    return (await this.catalogViews(archived, false)).legacy;
   }
 
-  private async catalogNative(archived = false): Promise<AgentSessionSummary[]> {
-    const limit = 200;
-    const live: AgentSessionSummary[] = [];
+  get historyStore(): string {
+    const home = this.#server.historyHome;
+    return home === undefined ? `connection:${this.#catalogConnection}` : `local:${home}`;
+  }
+
+  get sharedHistoryVerified(): boolean { return this.#server.historyHome !== undefined; }
+
+  /** Same first native page for both clients; only legacy applies the ownership ledger. */
+  async catalogViews(archived: boolean, includeUnified: boolean): Promise<{
+    legacy: AgentSessionSummary[]; unified: { sessions: AgentSessionSummary[]; complete: boolean };
+  }> {
+    const server = this.#server;
+    const store = this.historyStore;
+    const limit = 200, maxPages = includeUnified ? 8 : 1;
+    const seen = new Set<string>();
+    const pages: AgentSessionSummary[][] = [];
     const projectIds = new Map<string, string>();
-    const cursors = new Set<string>();
+    let complete = false, malformed = false;
     let cursor: string | undefined;
     try {
-      do {
-        const result = await this.#server.request("thread/list", { limit, modelProviders: [],
-          ...(archived ? { archived: true } : {}), ...(cursor ? { cursor } : {}) }) as {
-          data?: Array<Record<string, unknown>>; nextCursor?: string | null;
-        };
-        for (const thread of result.data ?? []) {
-          if (isCodexSubagentSource(thread.source, thread.parentThreadId)) continue;
+      for (let page = 0; page < maxPages; page++) {
+        const params = { limit, modelProviders: [], ...(archived ? { archived: true } : {}), ...(cursor === undefined ? {} : { cursor }) };
+        const result = object(await (page === 0 ? server.request("thread/list", params)
+          : server.request("thread/list", params, 5_000, { maxResponseBytes: 4 * 1024 * 1024 })));
+        if (!Array.isArray(result.data)) throw new Error("thread/list 响应缺少 data");
+        pages.push(result.data.flatMap((raw): AgentSessionSummary[] => {
+          const thread = object(raw);
+          if (thread.ephemeral === true || isCodexSubagentSource(thread.source, thread.parentThreadId)) return [];
           const id = thread.id;
           const cwd = thread.cwd;
           const createdAt = toMillis(thread.createdAt);
           const modifiedAt = toMillis(thread.updatedAt);
-          // Native recency advances on turn start, unlike updatedAt (disk and tool writes).
-          // Older app-servers omit recencyAt, so the mobile client falls back safely.
-          const recencyAt = toMillis(thread.recencyAt);
-          const name = codexSessionName(thread.name);
+          let name = codexObservedThreadName(thread);
+          const attached = typeof id === "string" ? this.#threads.get(id) : undefined;
           const modelProvider = codexProviderId(thread.modelProvider);
-          if (typeof id !== "string" || typeof cwd !== "string" || createdAt === undefined || modifiedAt === undefined) {
-            continue;
+          if (typeof id !== "string" || id.length === 0 || id.length > 128 || id.includes(":") ||
+            typeof cwd !== "string" || cwd.length > 4096 || createdAt === undefined || modifiedAt === undefined) {
+            malformed = true;
+            return [];
           }
+          if (attached && name !== undefined && attached.name !== name) {
+            attached.name = name;
+            this.#publishMetadataEvent(attached);
+          } else if (name === undefined) name = attached?.name;
+          const recencyAt = toMillis(thread.recencyAt);
           const projectId = codexProjectId(thread.projectId);
           if (projectId !== undefined) projectIds.set(id, projectId);
-          live.push({
+          return [{
             sessionId: id,
             cwd,
             hostname: localHostname(),
@@ -1523,26 +1669,32 @@ export class CodexRuntime implements AgentBackend {
             agentKind: "codex",
             archived,
             ...(modelProvider === undefined ? {} : { modelProvider }),
-          });
+          }];
+        }));
+        if (typeof result.nextCursor !== "string" || !result.nextCursor) {
+          complete = !malformed && (result.nextCursor === null || (result.nextCursor === undefined && result.data.length < limit));
+          break;
         }
-        cursor = result.nextCursor || undefined;
-        if (!cursor || cursors.has(cursor)) break;
-        cursors.add(cursor);
-      } while (live.length < 2_000 && cursors.size < 20);
+        if (seen.has(result.nextCursor)) break;
+        seen.add(result.nextCursor); cursor = result.nextCursor;
+      }
     } catch (error) {
       this.#options.log?.(`Codex thread/list: ${describeError(error)}`);
     }
-    const disk = await this.#diskCatalog(archived);
+    const firstPage = pages[0] ?? [];
+    const disk = await this.#diskCatalog(archived, new Set(firstPage.map(entry => entry.sessionId)));
+    if (this.#server !== server || this.historyStore !== store) throw new Error("Codex 历史连接已变化");
     const diskById = new Map(disk.map((entry) => [entry.sessionId, entry]));
-    const liveIds = new Set(live.map((entry) => entry.sessionId));
-    const rows = [
+    const merge = (live: AgentSessionSummary[], useDisk: boolean) => {
+      const liveIds = new Set(live.map(row => row.sessionId));
+      return [
       ...live.map((entry) => {
-        const modelProvider = entry.modelProvider ?? diskById.get(entry.sessionId)?.modelProvider;
+        const modelProvider = entry.modelProvider ?? (useDisk ? diskById.get(entry.sessionId)?.modelProvider : undefined);
         return modelProvider === undefined ? entry : { ...entry, modelProvider };
       }),
-      ...disk.filter((entry) => !liveIds.has(entry.sessionId)),
-    ];
-    if (rows.length === 0) return rows;
+        ...(useDisk ? disk.filter(entry => !liveIds.has(entry.sessionId)) : []),
+      ];
+    };
     const [desktopProject, nativeRoots] = await Promise.all([
       readCodexDesktopProjects(this.#codexHome()),
       projectIds.size > 0 ? this.listProjects() : [],
@@ -1551,29 +1703,49 @@ export class CodexRuntime implements AgentBackend {
     for (const { projectId, name, cwd } of nativeRoots) {
       if (projectId !== undefined && !nativeProjects.has(projectId)) nativeProjects.set(projectId, { projectId, name, cwd });
     }
-    const catalog: AgentSessionSummary[] = [];
-    for (let offset = 0; offset < rows.length; offset += 32) {
-      catalog.push(...await Promise.all(rows.slice(offset, offset + 32).map(async (entry): Promise<AgentSessionSummary> => {
-        const id = projectIds.get(entry.sessionId);
-        const native = id === undefined ? undefined : nativeProjects.get(id);
-        if (native) return { ...entry, codexProject: native };
-        const placement = await desktopProject(entry.sessionId, entry.cwd);
-        if (id !== undefined && (!("codexProject" in placement) || placement.codexProject.projectId !== id)) {
-          return { ...entry, codexSection: "other" };
-        }
-        return { ...entry, ...placement };
-      })));
-    }
-    return catalog;
+    const place = async (rows: AgentSessionSummary[]) => {
+      const catalog: AgentSessionSummary[] = [];
+      for (let offset = 0; offset < rows.length; offset += 32) {
+        catalog.push(...await Promise.all(rows.slice(offset, offset + 32).map(async (entry): Promise<AgentSessionSummary> => {
+          const id = projectIds.get(entry.sessionId);
+          const native = id === undefined ? undefined : nativeProjects.get(id);
+          if (native) return { ...entry, codexProject: native };
+          const placement = await desktopProject(entry.sessionId, entry.cwd);
+          if (id !== undefined && (!("codexProject" in placement) || placement.codexProject.projectId !== id)) {
+            return { ...entry, codexSection: "other" };
+          }
+          return { ...entry, ...placement };
+        })));
+      }
+      return catalog;
+    };
+    const legacy = (await place(merge(firstPage, true))).flatMap(entry => isDesktopAppServer(server)
+      ? this.#desktopKnown.has(entry.sessionId) ? [{ ...entry, sessionId: this.#publicSessionId(entry.sessionId), agentKind: "codexDesktop" as const }] : []
+      : this.#desktopKnown.has(entry.sessionId) ? [] : [entry]);
+    // A local fallback must belong to this server. An old/remote server without
+    // handshake evidence can contribute its own RPC rows, but not the Host's disk.
+    const unified = includeUnified ? await place(merge(pages.flat(), !complete && this.sharedHistoryVerified)) : [];
+    if (this.#server !== server || this.historyStore !== store) throw new Error("Codex 历史连接已变化");
+    return { legacy, unified: { sessions: unified, complete } };
+  }
+
+  async unifiedCatalog(archived = false): Promise<{ sessions: AgentSessionSummary[]; complete: boolean }> {
+    return (await this.catalogViews(archived, true)).unified;
   }
 
   #codexHome(): string {
-    return this.#options.rolloutRoot === undefined ? process.env.CODEX_HOME || join(homedir(), ".codex") : dirname(this.#options.rolloutRoot);
+    return this.#options.rolloutRoot === undefined
+      ? this.#server.historyHome ?? process.env.CODEX_HOME ?? join(homedir(), ".codex")
+      : dirname(this.#options.rolloutRoot);
+  }
+
+  #rolloutRoot(): string {
+    return this.#options.rolloutRoot ?? join(this.#server.historyHome ?? join(homedir(), ".codex"), "sessions");
   }
 
   /** 扫磁盘 rollout 目录。同名会话（fork/重复）取 modifiedAt 最新的那份。 */
-  async #diskCatalog(archived = false): Promise<AgentSessionSummary[]> {
-    const sessionsRoot = this.#options.rolloutRoot ?? join(this.#codexHome(), "sessions");
+  async #diskCatalog(archived: boolean, liveIds: ReadonlySet<string>): Promise<AgentSessionSummary[]> {
+    const sessionsRoot = this.#rolloutRoot();
     const root = archived ? join(dirname(sessionsRoot), "archived_sessions") : sessionsRoot;
     let names: string[];
     try {
@@ -1584,11 +1756,18 @@ export class CodexRuntime implements AgentBackend {
       return []; // 没装 codex / 目录不存在：磁盘目录为空，不是错误。
     }
     const byId = new Map<string, AgentSessionSummary>();
-    await Promise.all(names.map(async (name) => {
-      const entry = await readRolloutSummary(join(root, name));
-      if (entry === undefined) return;
-      const existing = byId.get(entry.sessionId);
-      if (existing === undefined || existing.modifiedAt < entry.modifiedAt) byId.set(entry.sessionId, entry);
+    let index = 0;
+    await Promise.all(Array.from({ length: Math.min(names.length, 16) }, async () => {
+      for (let name = names[index++]; name !== undefined; name = names[index++]) {
+        const rollout = await readRolloutSummary(join(root, name));
+        if (rollout === undefined) continue;
+        const { entry, desktopMetadataOnly } = rollout;
+        // The terminal and desktop share rollouts. Do not reintroduce a desktop
+        // draft (including one in an old ownership ledger) via disk-only history.
+        if (desktopMetadataOnly && !liveIds.has(entry.sessionId) && !this.#threads.has(entry.sessionId)) continue;
+        const existing = byId.get(entry.sessionId);
+        if (existing === undefined || existing.modifiedAt < entry.modifiedAt) byId.set(entry.sessionId, entry);
+      }
     }));
     // 目录是发给手机的单条 E2E 消息：历史太久会把它撑到兆级（中继可能拒收大帧），
     // 只保留最近的 200 条（与 thread/list 的 limit 语义一致）。
@@ -1599,19 +1778,23 @@ export class CodexRuntime implements AgentBackend {
   async setArchived(sessionId: string, archived: boolean): Promise<void> {
     if (isDesktopAppServer(this.#server)) {
       if (!sessionId.startsWith(`${CODEX_DESKTOP_RUNTIME_ID}:`) || !this.#desktopKnown.has(this.#nativeSessionId(sessionId))) {
-        throw new SessionArchiveError("session_not_found", "不属于 Codex 桌面版的会话");
+        throw new SessionArchiveError("session_not_found", "不属于 Codex Desktop 的会话");
       }
     } else if (this.#desktopKnown.has(sessionId)) {
-      throw new SessionArchiveError("session_not_found", "此会话属于 Codex 桌面版");
+      throw new SessionArchiveError("session_not_found", "此会话属于 Codex Desktop");
     }
-    sessionId = this.#nativeSessionId(sessionId);
+    return this.setNativeArchived(this.#nativeSessionId(sessionId), archived);
+  }
+
+  async setNativeArchived(sessionId: string, archived: boolean, requireCurrent?: () => void): Promise<void> {
     const thread = this.#threads.get(sessionId);
     if (thread !== undefined && (this.#statusOf(thread) !== "idle" || thread.queue.length > 0)) {
       throw new SessionArchiveError("session_busy", "请等待 Codex 完成当前任务后再归档");
     }
     // Read the native path, including archived sessions, to make a repeated desired-state request safe.
-    const before = await this.#server.request("thread/read", { threadId: sessionId }) as {
-      thread?: { path?: string; status?: { type?: string } };
+    const server = this.#server;
+    const before = await server.request("thread/read", { threadId: sessionId }) as {
+      thread?: { id?: string; path?: string; status?: { type?: string } };
     };
     if (before.thread?.status?.type === "active") {
       throw new SessionArchiveError("session_busy", "请等待 Codex 完成当前任务后再归档");
@@ -1619,8 +1802,10 @@ export class CodexRuntime implements AgentBackend {
     const path = before.thread?.path;
     if (path === undefined) throw new SessionArchiveError("session_not_found", "会话尚未保存，无法归档");
     const wasArchived = path.split(/[\\/]/).includes("archived_sessions");
+    if (requireCurrent && before.thread?.id !== sessionId) throw new SessionArchiveError("session_not_found", "无法核对 Codex 原生会话");
+    requireCurrent?.();
     if (wasArchived !== archived) {
-      await this.#server.request(archived ? "thread/archive" : "thread/unarchive", { threadId: sessionId });
+      await server.request(archived ? "thread/archive" : "thread/unarchive", { threadId: sessionId });
     }
     if (archived) this.#deactivateThread(sessionId, "会话已归档");
   }
@@ -1638,32 +1823,87 @@ export class CodexRuntime implements AgentBackend {
       : target.sessionId.includes(":") || this.#desktopKnown.has(target.sessionId))) {
       throw new ActivationError("session_not_found", "不属于 Codex 的会话");
     }
+    return this.activateNative(target.type === "resume" ? { type: "resume", sessionId: this.#nativeSessionId(target.sessionId) } : target, context);
+  }
+
+  /** Called only after Host selects an authorized native catalog route. */
+  async activateNative(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {
     // 在途计数：activate 的 thread/start|resume 广播可能先于 RPC 响应到达，此刻
     // thread 还没进 #threads。计数 >0 时切换检测先宽限，避免把自家广播当 TUI 切换。
     this.#activating += 1;
     try {
-      return await this.#activateInner(target.type === "resume"
-        ? { type: "resume", sessionId: this.#nativeSessionId(target.sessionId) } : target, context);
+      return await this.#activateInner(target, context, this.#activationSpawnMode(context?.spawnMode, context?.legacyCodexSpawn === true));
     } finally {
       this.#activating -= 1;
     }
   }
 
-  async #activateInner(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {
+  servingActivation(threadId: string): BackendActivation | undefined {
+    const thread = this.#threads.get(threadId);
+    return this.#started && thread && !thread.closing && !thread.tuiAttachPending
+      ? { sessionId: this.#publicSessionId(threadId), spawnMode: this.#headWindows.has(threadId) ? "tui" : "headless" } : undefined;
+  }
+
+  legacySessionIdFor(threadId: string): string { return this.#publicSessionId(threadId); }
+
+  catalogIdentityFor(runtime: { runtimeId: string; sessionId?: string }): string | undefined {
+    if (!runtime.sessionId) return undefined;
+    const threadId = this.#nativeSessionId(runtime.sessionId);
+    return this.runtimeIdFor(threadId) === runtime.runtimeId && this.#threads.has(threadId) ? threadId : undefined;
+  }
+
+  /** Verify a saved session on the chosen server before any resume touches it. */
+  async assertResumableHistory(threadId: string): Promise<void> {
+    const result = object(await this.#server.request("thread/read", { threadId, includeTurns: false }, 5_000));
+    const snapshot = object(result.thread);
+    if (snapshot.id !== threadId || typeof snapshot.path !== "string" || snapshot.ephemeral === true ||
+      snapshot.path.split(/[\\/]/).includes("archived_sessions") || isCodexSubagentSource(snapshot.source, snapshot.parentThreadId)) {
+      throw new ActivationError("session_not_found", "无法核对未归档的 Codex 原生会话");
+    }
+  }
+
+  async confirmsNotLoaded(threadId: string): Promise<boolean> {
+    const server = this.#server;
+    try {
+      const result = object(await server.request("thread/loaded/list", {}, 5_000));
+      return this.#started && server === this.#server && Array.isArray(result.data) && result.data.every(id => typeof id === "string" && id !== threadId)
+        && (result.nextCursor === undefined || result.nextCursor === null);
+    } catch { return false; }
+  }
+
+  /** Resume through the native writer lock, turning a conflict into an actionable reason. */
+  async #requestWriter(method: string, params: Record<string, unknown>, resume: boolean, context: AgentActivateContext | undefined): Promise<unknown> {
+    try { return await this.#server.request(method, params); }
+    catch (error) {
+      if (!resume || !isCodexWriterConflict(error)) throw error;
+      this.#options.log?.(`Codex 会话被其他写入者占用：${error instanceof Error ? error.message : String(error)}`);
+      const cleared = await this.#options.resolveWriterConflict?.().catch(() => false) ?? false;
+      context?.requireCurrent?.();
+      if (cleared) {
+        try { return await this.#server.request(method, params); }
+        catch (retry) { if (!isCodexWriterConflict(retry)) throw retry; }
+      }
+      throw new ActivationError("session_busy", CODEX_WRITER_BUSY);
+    }
+  }
+
+  async #activateInner(target: AgentActivateTarget, context: AgentActivateContext | undefined,
+    spawnMode: "tui" | "headless"): Promise<BackendActivation> {
     const existing = target.type === "resume" ? this.#threads.get(target.sessionId) : undefined;
     if (existing?.reconcilePromise !== undefined) await this.#waitForReconcile(existing);
     const existingGeneration = existing === undefined ? undefined : ++existing.reconcileGeneration;
-    const needsTerminalTrust = !isDesktopAppServer(this.#server) && this.#server.endpoint !== undefined
-      && orbisEnvironment(process.env, "CODEX_HEAD") !== "0";
+    const needsTerminalTrust = !isDesktopAppServer(this.#server) && spawnMode === "tui" && this.#server.endpoint !== undefined;
     // Prepare before creating a new thread: a rejected config write must not leave
     // an unpublished session behind. Resume discovers cwd from the native reply.
+    context?.requireCurrent?.();
     if (needsTerminalTrust && target.type === "new") await prepareCodexWorkspace(this.#server, target.cwd);
     const method = target.type === "resume" ? "thread/resume" : "thread/start";
     const selection = context?.configuration;
     const initial = selection === undefined ? {} : this.#configurationStart(selection);
     const params = target.type === "resume" ? { threadId: target.sessionId }
       : { cwd: target.cwd, ...initial, config: { ...object(initial.config), [codexWorkspaceTrustKey(target.cwd)]: "trusted" } };
-    let result = (await this.#server.request(method, params)) as {
+    context?.requireCurrent?.();
+    let result = (await this.#requestWriter(method, params, target.type === "resume", context)) as {
       thread?: Record<string, unknown>;
       model?: unknown;
       modelProvider?: unknown;
@@ -1674,25 +1914,46 @@ export class CodexRuntime implements AgentBackend {
     if (typeof id !== "string" || typeof cwd !== "string") {
       throw new Error(`app-server 的 ${method} 响应缺少 thread.id/cwd`);
     }
-    await context?.onCreated?.({ sessionId: this.#publicSessionId(id), spawnMode: isDesktopAppServer(this.#server) ? "headless" : "tui" });
-    if (selection !== undefined) result = await this.#configureLaunch(id, selection, object(result));
+    if (target.type === "resume" && target.sessionId !== id) throw new ActivationError("session_not_found", "Codex 未恢复请求中的原生会话");
     if (isCodexSubagentSource(threadJson?.source, threadJson?.parentThreadId)) {
       throw new ActivationError("session_not_found", "不属于 Codex 的用户会话");
     }
+    // thread/resume is the first title authority. Some Desktop/app-server builds
+    // omit name from that snapshot; make one exact per-thread read before falling
+    // back to the last confirmed name or the first user message.
+    let nativeName = codexObservedThreadName(threadJson ?? {});
+    if (target.type === "resume" && nativeName === undefined && isDesktopAppServer(this.#server)) {
+      try {
+        const read = object(await this.#server.request("thread/read", { threadId: id, includeTurns: false }, 5_000));
+        const snapshot = object(read.thread);
+        if (snapshot.id === id) nativeName = codexObservedThreadName(snapshot);
+      } catch (error) {
+        this.#options.log?.(`Codex 会话标题补读失败：${describeError(error)}`);
+      }
+    }
+    const desktop = isDesktopAppServer(this.#server);
+    const actualSpawnMode = desktop ? "headless" : spawnMode;
+    // Record the exact App-created Desktop identity before configuring it. A
+    // failed configuration can then resume this ID without passive discovery.
+    if (desktop && target.type === "new") this.#rememberDesktopThread(id);
+    await context?.onCreated?.({ sessionId: this.#publicSessionId(id), spawnMode: actualSpawnMode });
+    if (selection !== undefined) result = await this.#configureLaunch(id, selection, object(result));
     if (existing !== undefined && !this.#isCurrentReconcile(existing, existingGeneration!)) {
       // A native turn/revert observed while resume was pending owns the newer projection.
       await this.#waitForReconcile(existing);
-      return { sessionId: this.#publicSessionId(id), spawnMode: isDesktopAppServer(this.#server) ? "headless" : "tui" };
+      return { sessionId: this.#publicSessionId(id), spawnMode: actualSpawnMode };
     }
     if (needsTerminalTrust && target.type === "resume") await prepareCodexWorkspace(this.#server, cwd);
     // Resuming an attached thread keeps its source sequence, pending interactions and queue.
     // Native replay announces a new epoch itself if the verified history was rewritten.
     const thread: ThreadState = existing ?? this.#newThreadState(id, cwd, {
-      name: codexSessionName(threadJson?.name),
+      name: codexObservedThreadName(threadJson ?? {}),
       model: typeof result.model === "string" ? result.model : undefined,
     });
     thread.cwd = cwd;
-    thread.name = codexSessionName(threadJson?.name);
+    // A missing name is not a rename-to-empty. Preserve the last native title
+    // until an explicit thread/name/updated clear notification arrives.
+    if (nativeName !== undefined) thread.name = nativeName;
     this.#applyNativeSettings(thread, result);
     thread.permissions = codexPermissions(result) ?? thread.permissions;
     if (codexPermissions(result)) this.#effectiveSettings.set(id, object(result));
@@ -1714,7 +1975,7 @@ export class CodexRuntime implements AgentBackend {
     this.#publishMetadataEvent(thread);
     if (existing !== undefined) this.#touchSource(thread);
     // 历史由设备的有界 session.sync 请求加载，metadata 不附带无人请求的整图。
-    try { await this.#openHeadWindow(id, cwd); }
+    try { await this.#openHeadWindow(id, cwd, actualSpawnMode, context?.requireCurrent); }
     catch (error) {
       // A failed local window must not leave a new idle subscription holding the writer lock.
       // Existing/running work keeps its native lifecycle and is never interrupted by this cleanup.
@@ -1724,7 +1985,27 @@ export class CodexRuntime implements AgentBackend {
       throw error;
     }
     this.#options.log?.(`Codex 会话已激活：${id}（cwd=${cwd}）`);
-    return { sessionId: this.#publicSessionId(id), spawnMode: isDesktopAppServer(this.#server) ? "headless" : "tui" };
+    return { sessionId: this.#publicSessionId(id), spawnMode: actualSpawnMode };
+  }
+
+  #activationSpawnMode(requested: SpawnMode | undefined, legacyCodexSpawn: boolean): "tui" | "headless" {
+    if (isDesktopAppServer(this.#server)) return "headless";
+    const canOpenWindow = (process.platform === "win32" || process.platform === "darwin") && hasDesktopSession();
+    if (requested === "tui" && !legacyCodexSpawn) {
+      if (this.#options.headless === true) {
+        throw new ActivationError("spawn_failed", "此 Linux CLI Host 仅支持无头 Codex 会话；请更新手机 App 使用自动启动模式");
+      }
+      if (orbisEnvironment(process.env, "CODEX_HEAD") === "0") {
+        throw new ActivationError("spawn_failed", "Codex TUI 已由 Host 配置关闭；请使用自动或无头启动模式");
+      }
+      if (!canOpenWindow) throw new ActivationError("spawn_failed", "此 Host 没有可用的 Codex 终端窗口；请使用自动或无头启动模式");
+      return "tui";
+    }
+    if (requested === "headless" || this.#options.headless === true
+      || orbisEnvironment(process.env, "CODEX_HEAD") === "0") return "headless";
+    if (requested === "auto" || legacyCodexSpawn) return canOpenWindow ? "tui" : "headless";
+    // Keep the legacy default for callers that do not send spawnMode.
+    return "tui";
   }
 
   /**
@@ -1733,11 +2014,12 @@ export class CodexRuntime implements AgentBackend {
    * 所以窗口先开、内嵌等待循环轮询 rollout，一落盘立即自动 attach。
    * endpoint 未知（测试桩 / app-server 未就绪）时静默跳过；`ORBIS_CODEX_HEAD=0` 关掉。
    */
-  async #openHeadWindow(sessionId: string, cwd: string): Promise<void> {
-    // 桌面版那条后端自己就是「有头」：Codex 桌面版 GUI 就是它的窗口。再开一个终端 TUI
+  async #openHeadWindow(sessionId: string, cwd: string, spawnMode?: "tui" | "headless", requireCurrent?: () => void): Promise<void> {
+    // 桌面版那条后端自己就是「有头」：Codex Desktop GUI 就是它的窗口。再开一个终端 TUI
     // 会在用户那里凭空多出一个客户端，而且存活检测靠轮询 `--remote <端点>` 的 TUI 进程
     // ——GUI 永远不会出现在那份名单里，窗口“消失”后还会把会话误标成离线。
     if (isDesktopAppServer(this.#server)) return;
+    if (this.#options.headless === true || spawnMode === "headless") return;
     if (orbisEnvironment(process.env, "CODEX_HEAD") === "0") return;
     const endpoint = this.#server.endpoint;
     if (endpoint === undefined) return;
@@ -1746,6 +2028,7 @@ export class CodexRuntime implements AgentBackend {
     let window: { key: string; connection: CodexTerminalConnection } | undefined;
     try {
       window = await this.#createTerminalConnection(sessionId);
+      requireCurrent?.();
       await opener({ sessionId, cwd, endpoint: window.connection.endpoint, ...(codexCommand === undefined ? {} : { codexCommand }) });
     }
     catch (error) {
@@ -1865,7 +2148,7 @@ export class CodexRuntime implements AgentBackend {
     thread.pendingStops.clear();
     this.#cancelSourcePublish(thread);
     this.#toolCapture?.invalidate(this.#publicSessionId(threadId));
-    this.#toolInventories.delete(threadId); this.#captureEpochs.delete(threadId);
+    this.#toolInventories.delete(threadId);
     const toolReader = this.#toolContentReaders.get(threadId);
     this.#toolContentReaders.delete(threadId); if (toolReader) void toolReader.dispose();
     const metadata = this.threadMetadata(thread);
@@ -1879,7 +2162,7 @@ export class CodexRuntime implements AgentBackend {
       clearTimeout(approval.timer);
       if (approval.submitted === undefined && !preserveApproval) approval.serverRequest.respond(approval.interaction.decline);
       this.#emit(threadId, { type: "interaction.cancelled", requestId, reason: "owner_closed" });
-      for (const commandId of approval.submitted?.commandIds ?? []) this.#commandResult(threadId, commandId, false, reason);
+      for (const commandId of approval.submitted?.commandIds ?? []) this.#commandResult(threadId, commandId, false, reason, "unconfirmed");
       this.#approvals.delete(requestId);
     }
     this.#threads.delete(threadId);
@@ -2113,8 +2396,27 @@ export class CodexRuntime implements AgentBackend {
       thread.persistedMessageMappings = prior.persistedMessageMappings;
       return false;
     }
-    const rewritten = prior.entries.some((old, index) =>
-      !isDeepStrictEqual(thread.entries[index], old));
+    const rewritten = prior.entries.some((old, index) => !isDeepStrictEqual(thread.entries[index], old));
+    const normalizeToolSummary = (message: unknown): unknown => {
+      if (message === null || typeof message !== "object") return message;
+      const value = structuredClone(message) as Record<string, unknown>;
+      const normalize = (summary: unknown): void => {
+        if (summary === null || typeof summary !== "object") return;
+        delete (summary as Record<string, unknown>).order;
+      };
+      for (const part of (Array.isArray(value.content) ? value.content : [])) {
+        if (part && typeof part === "object") normalize((part as Record<string, unknown>).summary);
+      }
+      normalize(value.toolSummary);
+      return value;
+    };
+    const priorById = new Map(prior.entries.map(entry => [entry.entryId, entry]));
+    const nativeContentChanged = thread.entries.some(entry => {
+      const old = priorById.get(entry.entryId);
+      if (!old) return false;
+      return !isDeepStrictEqual(normalizeToolSummary(object(old.data).message), normalizeToolSummary(object(entry.data).message));
+    });
+    if (rewritten && nativeContentChanged) this.#toolCapture?.invalidate(this.#publicSessionId(thread.id));
     if (rewritten && !epochStarted) {
       // A missed revert or corrected native item invalidates the old cache generation.
       // Announce the boundary before ready; delayed pages/patches cannot restore old edges.
@@ -2173,7 +2475,7 @@ export class CodexRuntime implements AgentBackend {
    */
   async #replayFromRollout(thread: ThreadState, retainedTurns: Set<string>): Promise<void> {
     const generation = thread.reconcileGeneration;
-    const root = this.#options.rolloutRoot ?? join(this.#codexHome(), "sessions");
+    const root = this.#rolloutRoot();
     let paths: string[];
     try {
       paths = thread.rolloutPath === undefined
@@ -3072,6 +3374,10 @@ export class CodexRuntime implements AgentBackend {
       if (epochStarted) this.#beginSourceReconcile(thread);
       const turns = await this.#listAllTurns(thread.id);
       if (!this.#isCurrentReconcile(thread, generation)) return;
+      if (!epochStarted && this.#nativeReadLagsStream(thread, turns)) {
+        await this.#drainReconcileNotifications(thread);
+        return;
+      }
       // Lost notifications invalidate the read, not the committed graph. Compare the
       // fresh projection with that graph so a pure append keeps its epoch.
       thread.sourceReady = false;
@@ -3104,19 +3410,21 @@ export class CodexRuntime implements AgentBackend {
     });
   }
 
-  /** A running turn's persisted view can lag observed message and compaction starts. */
+  /** A running turn's persisted view can lag observed items, including completions. */
   #nativeReadLagsStream(thread: ThreadState, turns: unknown[]): boolean {
-    if (!thread.sourceReady) return false;
+    if (!thread.sourceReady || thread.turnId === undefined) return false;
     const activeTurn = turns.map(object).find(turn => turn.id === thread.turnId);
     if ((activeTurn?.status !== "inProgress" && activeTurn?.status !== "in_progress") || !Array.isArray(activeTurn.items)) return false;
-    const items = activeTurn.items.map(object);
+    const itemIds = new Set(activeTurn.items.map(item => object(item).id));
+    if (thread.itemOrder.some(id => !itemIds.has(id) && (thread.entryTurns.get(id) === thread.turnId ||
+      thread.completedItems.get(id)?.turnId === thread.turnId))) return true;
     const streamingId = thread.streamingMessageId;
-    if (streamingId !== undefined && thread.liveMessages.has(streamingId) && !items.some(item => item.id === streamingId)) return true;
+    if (streamingId !== undefined && thread.liveMessages.has(streamingId) && !itemIds.has(streamingId)) return true;
     // Codex 0.167 emits item/started for contextCompaction before persisting it. Replaying
     // that active snapshot would clear its running fact and retire its id, dropping the
     // eventual completion too. A terminal turn or explicit revert still replaces it.
     const owner = thread.compactionOwner;
-    return owner?.turnId === activeTurn.id && owner?.itemId !== undefined && !items.some(item => item.id === owner.itemId);
+    return owner?.turnId === activeTurn.id && owner?.itemId !== undefined && !itemIds.has(owner.itemId);
   }
 
   /** One native read per thread repairs notifications missing before the Host transport. */
@@ -3139,7 +3447,7 @@ export class CodexRuntime implements AgentBackend {
         if (!this.#isCurrentReconcile(thread, generation)) return;
         if (this.#nativeReadLagsStream(thread, turns)) {
           // turns/list can lag the notification stream while this same turn is running.
-          // A missing live item is not a deletion: replay would erase its observed state
+          // A missing observed item is not a deletion: replay would erase its state
           // and retire the id, dropping subsequent deltas or completion. Defer this read and
           // consume buffered notifications against the verified source. A terminal/new turn
           // or an explicit revert still replaces it through the normal authoritative replay.
@@ -3174,6 +3482,7 @@ export class CodexRuntime implements AgentBackend {
           thread.sourceReady = true;
           this.#touchSource(thread);
           this.#publishMetadataEvent(thread);
+          this.onCatalogChange?.();
         } else {
           // Activity can be stale even when the canonical history signature has not changed.
           this.#reconcileCompaction(thread, turns);
@@ -3243,6 +3552,7 @@ export class CodexRuntime implements AgentBackend {
         thread.sourceReady = true;
         this.#touchSource(thread);
         this.#publishMetadataEvent(thread);
+        this.onCatalogChange?.();
       }, true);
       await this.#waitForReconcile(thread);
       if (isDesktopAppServer(this.#server)) await this.#refreshDesktopClient(thread);
@@ -3309,9 +3619,9 @@ export class CodexRuntime implements AgentBackend {
       // wait for that response must not tell the phone that the completed rewind failed.
       const awaitingConfirmation = result.status === "awaiting_confirmation";
       const hint = result.reason === "desktop_refresh_wrapper_upgrade_required"
-        ? "请更新 Host，并关闭后重新打开 Codex 桌面版以加载新包装器"
+        ? "请更新 Host，并关闭后重新打开 Codex Desktop 以加载新包装器"
         : result.reason === "desktop_refresh_client_version_unverified"
-          ? "当前 Host 尚未支持此 Codex 桌面版本的自动刷新；请更新 Host，或手动归档、撤销归档并重新打开该会话"
+          ? "当前 Host 尚未支持此 Codex Desktop 版本的自动刷新；请更新 Host，或手动归档、撤销归档并重新打开该会话"
           : "请手动归档、撤销归档并重新打开该会话";
       thread.notifications.upsert({ code: "codex.refresh", occurrenceId: result.operationId,
         scope: { operationId: result.operationId }, severity: awaitingConfirmation ? "info" : "warning", lifecycle: "condition",
@@ -3363,7 +3673,7 @@ export class CodexRuntime implements AgentBackend {
       throw new Error("Codex did not fork at the selected turn");
     }
     const forked: ThreadState = this.#newThreadState(id, cwd, {
-      name: codexSessionName(result.thread?.name),
+      name: codexObservedThreadName(result.thread ?? {}),
       model: typeof result.model === "string" ? result.model : thread.model,
       effort: thread.effort,
     });
@@ -3381,8 +3691,10 @@ export class CodexRuntime implements AgentBackend {
     forked.sourceReady = forked.historyError === undefined;
     this.#publishMetadataEvent(forked);
 
-    await this.#openHeadWindow(id, cwd);
-    return { sessionId: this.#publicSessionId(id), spawnMode: isDesktopAppServer(this.#server) ? "headless" : "tui" };
+    const spawnMode = this.#options.headless === true || isDesktopAppServer(this.#server)
+      || orbisEnvironment(process.env, "CODEX_HEAD") === "0" ? "headless" : "tui";
+    await this.#openHeadWindow(id, cwd, spawnMode);
+    return { sessionId: this.#publicSessionId(id), spawnMode };
   }
 
   #slashNoSession(threadId: string | undefined, commandId: string | undefined): boolean {
@@ -3592,7 +3904,7 @@ export class CodexRuntime implements AgentBackend {
       && object(record.status).type === "idle" && this.#desktopSuppressed.has(threadId)) {
       this.#desktopSuppressed.set(threadId, "idle");
     }
-    if (method === "thread/started" || method === "thread/status/changed") {
+    if (method === "thread/started" || method === "thread/status/changed" || method === "turn/started") {
       void this.#refreshDesktopThreads().catch(error => this.#options.log?.(`Codex 桌面会话发现失败：${describeError(error)}`));
     }
   }
@@ -3611,13 +3923,13 @@ export class CodexRuntime implements AgentBackend {
     if (oldThreadId !== undefined && oldThreadId !== threadId) {
       this.#deactivateThread(oldThreadId, "Codex TUI 已切换到其他会话", false, true);
     }
-    if (this.#desktopKnown.has(threadId)) return;
+    if (this.#desktopKnown.has(threadId) && !this.#threads.has(threadId)) return;
     const existing = this.#threads.get(threadId);
     const otherKey = this.#windowKeyByThread.get(threadId);
     // The same native thread can be displayed in two TUIs. Do not take another
     // live window's close target away from its card.
     if (otherKey !== undefined && otherKey !== key) return;
-    const thread = existing ?? this.#newThreadState(threadId, cwd, { name: codexSessionName(snapshot.name) });
+    const thread = existing ?? this.#newThreadState(threadId, cwd, { name: codexObservedThreadName(snapshot) });
     this.#threads.set(threadId, thread);
     this.#trackHeadWindow(threadId, key, false);
     this.#headWindowSeen.add(key);
@@ -3656,7 +3968,8 @@ export class CodexRuntime implements AgentBackend {
         const snapshot = object(result.thread);
         if (snapshot.id !== thread.id) throw new Error("app-server 的 thread/resume 响应缺少匹配的 thread.id");
         if (typeof snapshot.cwd === "string") thread.cwd = snapshot.cwd;
-        thread.name = codexSessionName(snapshot.name) ?? thread.name;
+        const nativeName = codexObservedThreadName(snapshot);
+        if (nativeName !== undefined) thread.name = nativeName;
         this.#applyNativeSettings(thread, result);
         thread.permissions = codexPermissions(result) ?? thread.permissions;
         if (codexPermissions(result)) this.#effectiveSettings.set(thread.id, result);
@@ -3826,7 +4139,12 @@ export class CodexRuntime implements AgentBackend {
         return;
       }
       const archived = method === "thread/archived";
-      if (archived) this.#deactivateThread(threadId, "会话已归档");
+      if (archived) {
+        if (isDesktopAppServer(this.#server)) this.#desktopSuppressed.set(threadId, "active");
+        this.#deactivateThread(threadId, "会话已归档");
+      } else {
+        this.#desktopSuppressed.delete(threadId);
+      }
       this.onArchiveChange?.(this.#publicSessionId(threadId), archived);
       return;
     }
@@ -3913,17 +4231,25 @@ export class CodexRuntime implements AgentBackend {
         this.#reconcileNativeHistory(thread, "revert");
         return;
       case "thread/name/updated": {
-        if (record.threadName !== undefined && record.threadName !== null && typeof record.threadName !== "string") return;
-        thread.name = codexSessionName(record.threadName);
+        if (!Object.hasOwn(record, "threadName") || record.threadName !== null && typeof record.threadName !== "string") return;
+        // This named notification is an explicit title update. Null/blank means
+        // the native title was cleared; snapshot omission remains unknown.
+        const nextName = record.threadName === null ? "" : codexSessionName(record.threadName) ?? "";
+        const changed = nextName !== thread.name;
+        thread.name = nextName;
         this.#publishMetadataEvent(thread);
+        if (changed) this.onCatalogChange?.();
         return;
       }
       case "thread/settings/updated": {
+        const previousCwd = thread.cwd;
+        const previousProvider = thread.modelProvider;
         const settings = object(record.threadSettings ?? record);
         this.#applyNativeSettings(thread, settings);
         if (typeof settings.cwd === "string") thread.cwd = settings.cwd;
         thread.permissions = codexPermissions(settings) ?? thread.permissions;
         this.#publishMetadataEvent(thread);
+        if (thread.cwd !== previousCwd || thread.modelProvider !== previousProvider) this.onCatalogChange?.();
         return;
       }
       case "thread/status/changed": {
@@ -4006,13 +4332,13 @@ export class CodexRuntime implements AgentBackend {
       case "item/commandExecution/outputDelta":
       case "item/fileChange/outputDelta": {
         if (typeof record.itemId !== "string" || typeof record.delta !== "string") return;
-        this.#toolCapture?.append(this.#toolLocator(thread, record.itemId, "output"), record.delta);
+        this.#toolCaptureFor()?.append(this.#toolLocator(thread, record.itemId, "output"), record.delta);
         return;
       }
       case "item/mcpToolCall/progress":
       {
         if (typeof record.itemId !== "string" || typeof record.message !== "string") return;
-        this.#toolCapture?.append(this.#toolLocator(thread, record.itemId, "output"), record.message);
+        this.#toolCaptureFor()?.append(this.#toolLocator(thread, record.itemId, "output"), record.message);
         return;
       }
       case "item/reasoning/textDelta":
@@ -4090,7 +4416,10 @@ export class CodexRuntime implements AgentBackend {
         }
         // item 通知自带 turnId（`ItemCompletedNotification` 的 required 字段），条目归属由此确定。
         data = this.#completeItem(thread, data, typeof record.turnId === "string" ? record.turnId : undefined);
-        if (data.type === "userMessage") this.#confirmQueuedMessage(thread, data.clientId);
+        if (data.type === "userMessage") {
+          this.#confirmQueuedMessage(thread, data.clientId);
+          this.onCatalogChange?.();
+        }
         this.#pruneCanonicalLive(thread);
         const raw = toolCallMessage(data) ?? itemToMessage(data);
         if (raw !== undefined) {
@@ -4250,6 +4579,7 @@ export class CodexRuntime implements AgentBackend {
         this.#pruneCanonicalLive(thread);
         this.#touchSource(thread);
         this.#publishMetadataEvent(thread);
+        this.onCatalogChange?.();
         // turn 结束（含被 steer/interrupt 打断）：补跑排队的下一条消息。
         this.#drainQueue(thread);
         return;
@@ -4315,8 +4645,9 @@ export class CodexRuntime implements AgentBackend {
           try { request.respond(interaction.decline); } catch (error) { this.#options.log?.(describeError(error)); }
         }
         this.#approvals.delete(requestId);
-        for (const commandId of pending.submitted?.commandIds ?? []) this.#commandResult(thread.id, commandId, false, "未收到 Codex 的处理确认，请在电脑端检查结果");
+        // The request expired; that does not prove that an already submitted answer failed.
         this.#emit(thread.id, { type: "interaction.cancelled", requestId, reason: "timeout" });
+        for (const commandId of pending.submitted?.commandIds ?? []) this.#commandResult(thread.id, commandId, false, "未收到 Codex 的处理确认", "unconfirmed");
         this.#publishMetadataEvent(thread);
       }, timeoutMs);
       timer.unref();
@@ -4331,7 +4662,8 @@ export class CodexRuntime implements AgentBackend {
       else request.respond(decline);
       this.#options.log?.(`Codex 交互 ${request.method} 未受理：${describeError(error)}`);
       if (thread !== undefined) thread.notifications.outcome({ code: "codex.interaction.rejected", occurrenceId: String(request.id),
-        scope: { requestId: String(request.id) }, severity: "error", message: `交互未受理：${describeError(error)}` });
+        scope: { requestId: String(request.id) }, severity: "warning",
+        message: decline === undefined ? "当前版本不支持此交互" : "交互请求已失效或不可用" });
     }
   }
 
@@ -4368,7 +4700,7 @@ export class CodexRuntime implements AgentBackend {
       ? { type: "interaction.resolved", requestId, source: approval.submitted ? "remote" : "local" }
       : { type: "interaction.cancelled", requestId, reason: "cancelled" });
     for (const commandId of approval.submitted?.commandIds ?? []) this.#commandResult(approval.threadId, commandId,
-      confirmed, confirmed ? undefined : "本轮已结束，但未收到 Codex 的处理确认，请在电脑端检查结果");
+      confirmed, confirmed ? undefined : "本轮已结束，回答结果未确认", confirmed ? undefined : "unconfirmed");
     const thread = this.#threads.get(approval.threadId);
     if (thread !== undefined) this.#publishMetadataEvent(thread);
   }
@@ -5054,6 +5386,15 @@ function codexSessionName(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim().slice(0, 256) || undefined : undefined;
 }
 
+/** Missing is unknown; null/empty in an authoritative thread snapshot is an explicit clear. */
+function codexObservedThreadName(thread: Record<string, unknown>): string | undefined {
+  if (!Object.hasOwn(thread, "name")) return undefined;
+  if (thread.name === null) return "";
+  if (typeof thread.name !== "string") return undefined;
+  const name = thread.name.trim().slice(0, 256);
+  return name || (thread.name === "" ? "" : undefined);
+}
+
 /**
  * 当前 thread 的条目图 → 手机历史树要的选项列表（契约与 Pi 的 `sessionTreeOptions` 一致，
  * 所以 APP 不需要按 agentKind 分支）。
@@ -5278,18 +5619,21 @@ function toMillis(value: unknown): number | undefined {
  * `{"type":"event_msg","payload":{"type":"user_message","message":"…"}}`。
  * 只读头部 128KB：前面是长篇 developer/permissions 指令，用户消息紧随其后。
  */
-async function readRolloutSummary(file: string): Promise<AgentSessionSummary | undefined> {
+async function readRolloutSummary(file: string): Promise<{ entry: AgentSessionSummary; desktopMetadataOnly: boolean } | undefined> {
   let head: string;
+  let complete: boolean;
   let modifiedAt: number;
   try {
-    const [statInfo, handle] = await Promise.all([stat(file), open(file, "r")]);
+    const handle = await open(file, "r");
     try {
       const { buffer, bytesRead } = await handle.read(Buffer.alloc(ROLLOUT_HEAD_BYTES), 0, ROLLOUT_HEAD_BYTES, 0);
+      const statInfo = await handle.stat();
       head = buffer.toString("utf8", 0, bytesRead);
+      complete = statInfo.size === bytesRead;
+      modifiedAt = Math.round(statInfo.mtimeMs); // 协议要求 int；mtimeMs 在 Windows 上常带小数。
     } finally {
       await handle.close();
     }
-    modifiedAt = Math.round(statInfo.mtimeMs); // 协议要求 int；mtimeMs 在 Windows 上常带小数。
   } catch {
     return undefined; // 并发删除/权限问题：跳过这份文件，不拖垮整个目录。
   }
@@ -5300,6 +5644,7 @@ async function readRolloutSummary(file: string): Promise<AgentSessionSummary | u
     timestamp?: unknown;
     model_provider?: unknown;
     source?: unknown;
+    originator?: unknown;
   } | undefined;
   let firstMessage: string | undefined;
   for (const line of lines) {
@@ -5312,6 +5657,7 @@ async function readRolloutSummary(file: string): Promise<AgentSessionSummary | u
             timestamp?: unknown;
             model_provider?: unknown;
             source?: unknown;
+            originator?: unknown;
           })
         : undefined;
       if (payload !== undefined) meta = payload;
@@ -5334,18 +5680,25 @@ async function readRolloutSummary(file: string): Promise<AgentSessionSummary | u
   const parsedCreatedAt = typeof meta?.timestamp === "string" ? Date.parse(meta.timestamp) : NaN;
   const createdAt = Number.isFinite(parsedCreatedAt) && parsedCreatedAt >= 0 ? parsedCreatedAt : modifiedAt;
   const modelProvider = codexProviderId(meta?.model_provider);
+  // A missing text preview alone says nothing about history (attachments, a
+  // long prefix, etc.). Only a complete, metadata-only Desktop file is a draft.
+  const desktopMetadataOnly = meta?.originator === "Codex Desktop" && complete && firstMessage === undefined
+    && lines.every(line => line.trim() === "" || parseJsonLine(line)?.type === "session_meta");
   return {
-    sessionId: id,
-    cwd,
-    hostname: localHostname(),
-    // 目录预览只当「这条会话是干嘛的」的提示：200 字符足够，整段 firstMessage
-    // 会把 session.list 响应撑大（见 #diskCatalog 的尺寸注释）。
-    ...(firstMessage === undefined ? {} : { firstMessage: firstMessage.slice(0, 200) }),
-    createdAt,
-    modifiedAt,
-    messageCount: 0,
-    agentKind: "codex",
-    ...(modelProvider === undefined ? {} : { modelProvider }),
+    desktopMetadataOnly,
+    entry: {
+      sessionId: id,
+      cwd,
+      hostname: localHostname(),
+      // 目录预览只当「这条会话是干嘛的」的提示：200 字符足够，整段 firstMessage
+      // 会把 session.list 响应撑大（见 #diskCatalog 的尺寸注释）。
+      ...(firstMessage === undefined ? {} : { firstMessage: firstMessage.slice(0, 200) }),
+      createdAt,
+      modifiedAt,
+      messageCount: 0,
+      agentKind: "codex",
+      ...(modelProvider === undefined ? {} : { modelProvider }),
+    },
   };
 }
 
@@ -5428,9 +5781,12 @@ export function codexHeadWindowLaunch(input: {
   codexCommand?: CodexCommand;
 }): WindowsConsoleRequest {
   const quote = (value: string): string => `'${value.replace(/'/g, "''")}'`;
+  const args = [...CODEX_STARTUP_ARGS, "resume", input.sessionId, "--remote", input.endpoint];
   const codexInvocation = input.codexCommand === undefined
-    ? "codex"
-    : `& ${[input.codexCommand.command, ...input.codexCommand.prefixArgs].map(quote).join(" ")}`;
+    ? `codex ${CODEX_STARTUP_ARGS.map(quote).join(" ")} resume ${quote(input.sessionId)} --remote ${quote(input.endpoint)}`
+    : /\.(?:cmd|bat|ps1)$/iu.test(input.codexCommand.command)
+      ? agentPowerShellScript(input.codexCommand, args)
+      : `& ${[input.codexCommand.command, ...input.codexCommand.prefixArgs, ...CODEX_STARTUP_ARGS].map(quote).join(" ")} resume ${quote(input.sessionId)} --remote ${quote(input.endpoint)}`;
   const script = [
     "$env:CODEX_INTERNAL_ORIGINATOR_OVERRIDE = $null;",
     `if (${input.codexCommand === undefined ? "-not (Get-Command codex -ErrorAction SilentlyContinue)" : "$false"}) {`,
@@ -5440,7 +5796,7 @@ export function codexHeadWindowLaunch(input: {
     `};`,
     `do { Start-Sleep -Milliseconds 500 }`,
     `until (Get-ChildItem "$env:USERPROFILE\\.codex\\sessions" -Recurse -Filter '*${input.sessionId}*' -ErrorAction SilentlyContinue)`,
-    `; ${codexInvocation} ${CODEX_STARTUP_ARGS.map(quote).join(" ")} resume ${quote(input.sessionId)} --remote ${quote(input.endpoint)}`,
+    `; ${codexInvocation}`,
     // codex 退出（正常退出 / 崩 / 连接断）= 这条会话不在电脑上了，窗口不该留。
     // 必须显式 `exit 0`：默认终端是 Windows Terminal 时，closeOnExit 缺省只在退出码为 0
     // 时关窗格，拿 codex 的退出码（`exit` 不带参数会沿用 $LASTEXITCODE）会留下一个死窗格。

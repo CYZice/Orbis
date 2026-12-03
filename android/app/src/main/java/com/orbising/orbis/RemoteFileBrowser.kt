@@ -1,6 +1,7 @@
 package com.orbising.orbis
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,17 +13,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -35,15 +30,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.dp
@@ -56,7 +57,7 @@ internal fun remoteBrowsePath(parent: String?, name: String): String = when {
     else -> "$parent\\$name"
 }
 
-/** The same navigation and loading/error states serve session folders and downloadable files. */
+/** FILE-BROWSER-01: path entry and navigation are shared by session-folder and file-download pickers. */
 @Composable
 internal fun RemoteDirectoryBrowser(
     browse: SessionBrowseState?,
@@ -66,30 +67,50 @@ internal fun RemoteDirectoryBrowser(
     onBrowseUp: () -> Unit,
     modifier: Modifier = Modifier,
     showFiles: Boolean = false,
-    selectedFile: String? = null,
+    selectedFiles: Set<String> = emptySet(),
+    selectedDirectories: Set<String> = emptySet(),
     onSelectFile: (String) -> Unit = {},
+    onSelectDirectory: ((String) -> Unit)? = null,
 ) {
     val loading = browse?.isLoading == true
     val enabled = connected && !loading
     val entries = browse?.entries.orEmpty().filter { showFiles || it.isDir }
+    var pathInput by rememberSaveable(browse?.path) { mutableStateOf(browse?.path.orEmpty()) }
+    val focusManager = LocalFocusManager.current
+    val jumpToPath = {
+        val path = pathInput.trim()
+        if (path.isNotEmpty() && enabled) {
+            focusManager.clearFocus()
+            onBrowse(path)
+        }
+    }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // FILE-BROWSER-01: one row for where the browser is and where to go next. The field shows the current
+        // folder (empty at the root); its button refreshes it, or opens the typed path once the text differs.
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(OrbisSymbols.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            Text(
-                browse?.path?.takeIf(String::isNotBlank) ?: L10n.tr("电脑根目录"),
-                fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.labelMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+            NeumorphTextField(
+                value = pathInput,
+                onValueChange = { pathInput = it },
+                modifier = Modifier.weight(1f).testTag("remote-directory-path"),
+                placeholder = { Text(if (browse?.path.isNullOrBlank()) L10n.tr("电脑根目录") else L10n.tr("电脑路径")) },
+                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go, autoCorrectEnabled = false),
+                keyboardActions = KeyboardActions(onGo = { jumpToPath() }),
             )
-            if (loading) {
-                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            } else {
-                NeumorphIconButton(
-                    onClick = { onBrowse(browse?.path) }, icon = OrbisSymbols.Refresh,
-                    contentDescription = L10n.tr("刷新目录"), enabled = connected,
-                )
+            // Spinner and actions share one fixed slot so the field never reflows while loading.
+            Box(Modifier.size(RemoteUi.IconButtonSize + 8.dp), contentAlignment = Alignment.Center) {
+                when {
+                    loading -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    pathInput.trim() != browse?.path.orEmpty() -> NeumorphIconButton(
+                        onClick = jumpToPath, icon = OrbisSymbols.Search, contentDescription = L10n.tr("跳转"),
+                        enabled = enabled && pathInput.isNotBlank(), modifier = Modifier.testTag("remote-directory-jump"),
+                    )
+                    else -> NeumorphIconButton(
+                        onClick = { onBrowse(browse?.path) }, icon = OrbisSymbols.Refresh,
+                        contentDescription = L10n.tr("刷新目录"), enabled = connected,
+                    )
+                }
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -114,7 +135,7 @@ internal fun RemoteDirectoryBrowser(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             items(entries, key = SessionBrowseEntry::name) { entry ->
-                val selected = !entry.isDir && selectedFile == entry.name
+                val selected = if (entry.isDir) entry.name in selectedDirectories else entry.name in selectedFiles
                 NeumorphSurface(
                     onClick = { if (entry.isDir) onBrowseInto(entry.name) else onSelectFile(entry.name) },
                     enabled = enabled && browse?.error == null,
@@ -137,10 +158,24 @@ internal fun RemoteDirectoryBrowser(
                         if (entry.isDir && entry.hasSessions) {
                             Text(L10n.tr("有历史"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                         }
-                        if (entry.isDir || selected) {
-                            Icon(if (selected) OrbisSymbols.CheckCircle else OrbisSymbols.ChevronRight,
-                                contentDescription = null, modifier = Modifier.size(20.dp),
-                                tint = MaterialTheme.colorScheme.primary)
+                        if (entry.isDir && onSelectDirectory != null) {
+                            // CHAT-PATH-02: reference a folder without changing the row's tap-to-enter behavior.
+                            NeumorphIconButton(
+                                onClick = { onSelectDirectory?.invoke(entry.name) },
+                                icon = if (selected) OrbisSymbols.CheckCircle else OrbisSymbols.Add,
+                                contentDescription = L10n.tr("引用目录 {0}", entry.name),
+                                modifier = Modifier.testTag("remote-directory-reference-${entry.name}")
+                                    .semantics { this.selected = selected },
+                                compact = true,
+                            )
+                        }
+                        if (entry.isDir || showFiles) {
+                            Icon(
+                                if (entry.isDir) OrbisSymbols.ChevronRight else OrbisSymbols.CheckCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp).alpha(if (entry.isDir || selected) 1f else 0f),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
                         }
                     }
                 }
@@ -158,13 +193,20 @@ internal fun DownloadFileSheet(
     onBrowseInto: (String) -> Unit,
     onBrowseUp: () -> Unit,
     onDownload: (String) -> Unit,
+    onOpen: () -> Unit = { onBrowse(null) },
+    onSelectPath: ((String) -> Unit)? = null,
 ) {
-    val browse = state.sessionBrowse
+    val browse = state.sessionBrowse?.takeIf { it.forDownload }
     val connected = state.connection == RelayConnection.ONLINE && state.e2eReady
-    var selectedFile by rememberSaveable(browse?.path) { mutableStateOf<String?>(null) }
-    val selected = browse?.entries?.firstOrNull { !it.isDir && it.name == selectedFile }
-    LaunchedEffect(connected) {
-        if (connected) onBrowse(browse?.path)
+    var selectedFiles by remember(browse?.path) { mutableStateOf(emptySet<String>()) }
+    var selectedDirectory by remember(browse?.path) { mutableStateOf<String?>(null) }
+    val selected = browse?.entries.orEmpty().filter { !it.isDir && it.name in selectedFiles }
+    val selectedFolder = browse?.entries?.firstOrNull { it.isDir && it.name == selectedDirectory }
+    val selectedName = selectedFolder?.name ?: selected.singleOrNull()?.name
+    val selectedPath = selectedName?.let { remoteBrowsePath(browse?.path, it) }
+    // FILE-BROWSER-02: the opening (or reconnection), not a changed saved path, triggers a read.
+    LaunchedEffect(connected, state.hostId) {
+        if (connected) onOpen()
     }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -177,8 +219,27 @@ internal fun DownloadFileSheet(
         },
     ) {
         val confirmDownload = sheetCloseAction {
-            selected?.let { onDownload(remoteBrowsePath(browse?.path, it.name)); onDismiss() }
+            if (onSelectPath != null) {
+                selectedPath?.let(onSelectPath)
+                if (selectedPath != null) onDismiss()
+            } else if (selected.isNotEmpty()) {
+                selected.forEach { onDownload(remoteBrowsePath(browse?.path, it.name)) }
+                onDismiss()
+            }
         }
+        val toggleFile = { name: String ->
+            selectedDirectory = null
+            selectedFiles = when {
+                name in selectedFiles -> selectedFiles - name
+                onSelectPath != null -> setOf(name)
+                else -> selectedFiles + name
+            }
+        }
+        val toggleDirectory = { name: String ->
+            selectedFiles = emptySet()
+            selectedDirectory = if (selectedDirectory == name) null else name
+        }
+        val canCommitSelection = if (onSelectPath != null) selectedPath != null else selected.isNotEmpty()
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f, fill = false)) {
             // A compact window cannot fit browser chrome plus a fixed footer. Keep them in one
             // scroll range and retain the browser's bounded lazy list within it.
@@ -186,17 +247,20 @@ internal fun DownloadFileSheet(
             Column(Modifier.fillMaxWidth().then(if (scrollAll) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = RemoteUi.PagePadding).padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(L10n.tr("选择电脑上的文件"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(L10n.tr(if (onSelectPath != null) "选择电脑上的文件或目录" else "选择电脑上的文件"),
+                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 RemoteDirectoryBrowser(
                     browse, connected, onBrowse, onBrowseInto, onBrowseUp,
                     modifier = Modifier.fillMaxWidth().then(if (scrollAll) Modifier.heightIn(max = 320.dp) else Modifier.weight(1f, fill = false)),
-                    showFiles = true, selectedFile = selectedFile, onSelectFile = { selectedFile = it },
+                    showFiles = true, selectedFiles = selectedFiles, selectedDirectories = setOfNotNull(selectedFolder?.name),
+                    onSelectFile = toggleFile, onSelectDirectory = toggleDirectory.takeIf { onSelectPath != null },
                 )
-                FileNameText(selected?.name.orEmpty(), Modifier.fillMaxWidth().height(24.dp),
+                FileNameText(selectedName.orEmpty(), Modifier.fillMaxWidth().height(24.dp),
                     style = MaterialTheme.typography.labelSmall)
                 NeumorphActionButton(
-                    text = L10n.tr("下载到手机"), icon = OrbisSymbols.Download, modifier = Modifier.fillMaxWidth(),
-                    enabled = connected && browse?.isLoading == false && browse.error == null && selected != null,
+                    text = if (onSelectPath != null) L10n.tr("引用到输入框") else if (selected.size <= 1) L10n.tr("下载到手机") else L10n.tr("下载所选 {0} 个文件", selected.size),
+                    icon = if (onSelectPath != null) OrbisSymbols.Check else OrbisSymbols.Download, modifier = Modifier.fillMaxWidth(),
+                    enabled = connected && browse?.isLoading == false && browse.error == null && canCommitSelection,
                     onClick = confirmDownload,
                 )
             }

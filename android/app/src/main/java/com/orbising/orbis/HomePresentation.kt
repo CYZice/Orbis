@@ -80,7 +80,7 @@ internal fun RemoteState.commitHomePresentation(titles: SessionTitleCache? = nul
 }
 
 private fun RemoteState.prepareHomeCards(titles: SessionTitleCache?, language: AppLanguage) = runtimes.values.map {
-        HomeRuntimeCard(it, titles?.resolve(this, it.sessionId, it, language) ?: runtimeDisplayName(it), hasPendingInteraction(it.runtimeId), sessionOperationErrors[it.runtimeId])
+        HomeRuntimeCard(it, titles?.resolve(this, it.directorySessionId ?: it.sessionId, it, language) ?: runtimeDisplayName(it), hasPendingInteraction(it.runtimeId), sessionOperationErrors[it.runtimeId])
     }
 
 /** Short project label for compact cards; full paths remain available to accessibility. */

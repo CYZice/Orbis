@@ -5,6 +5,7 @@
 #include <QCommandLineParser>
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
@@ -19,11 +20,17 @@
 #include <QQuickStyle>
 #include <QQmlProperty>
 #include "MotionPreferences.h"
+#ifdef Q_OS_MACOS
+#include "HostRendering.h"
+#endif
 #include <QQuickWindow>
 #include <QTcpServer>
 #include <QTcpSocket>
 #ifdef ORBIS_SMOKE_INTERACTION
 #include <QQuickItem>
+#include <QQuickItemGrabResult>
+#include <QMouseEvent>
+#include <QEnterEvent>
 #include <QTest>
 static QQuickItem *findVisualItem(QQuickItem *root, const QString &name) {
     if (root->objectName() == name) return root;
@@ -67,8 +74,6 @@ int main(int argc, char *argv[]) {
     app.setWindowIcon(QIcon(":/src/assets/orbis.png"));
 #endif
     QQuickStyle::setStyle("Basic");
-    // Reliable scaling and soft surfaces on integrated graphics and Windows Remote Desktop.
-    QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
     QCommandLineParser parser; parser.addHelpOption(); parser.addVersionOption();
     parser.addOption({"runtime-root", "Host runtime directory (development only)", "path"});
     parser.addOption({"data-dir", "Isolated desktop settings directory", "path"});
@@ -82,9 +87,15 @@ int main(int argc, char *argv[]) {
     parser.addOption({"smoke-compact", "Run the smoke test at the minimum window size"});
     parser.addOption({"screenshot", "Save the smoke-test window image", "path"});
     parser.addOption({"smoke-providers", "Also render provider list and editor using isolated smoke-test data"});
+    parser.addOption({"smoke-codex-desktop", "Check Codex Desktop recovery status in overview and Agent page with isolated data"});
+    parser.addOption({"smoke-agent-entry", "Check overview CLI recovery status, hover hint, and path dialog with isolated data"});
     parser.addOption({"smoke-agents", "Also render Agent installation dialogs without starting downloads"});
     parser.addOption({"smoke-exit", "Verify exit and update confirmation cancellation in the isolated smoke window"});
     parser.addOption({"smoke-exit-entry", "Quit entry used by the isolated exit regression (native or tray)", "entry", "native"});
+    parser.addOption({"smoke-kimi", "Check Kimi settings with an isolated fixture bridge"});
+#ifdef ORBIS_SMOKE_INTERACTION
+    parser.addOption({"smoke-modal-lighting", "Check a provider menu and stacked confirmation using a fixture bridge"});
+#endif
     parser.addOption({"smoke-guide", "Walk the overview through activation, connection, pairing and open steps with synthetic bridge events"});
     parser.process(app);
     QString runtimeRoot = parser.value("runtime-root");
@@ -116,6 +127,7 @@ int main(int argc, char *argv[]) {
 #else
         parser.isSet("smoke-test") ? dataDir : sharedDataDir;
 #endif
+    if (parser.isSet("smoke-test")) qputenv("ORBIS_NO_KEYCHAIN", "1");
     if (parser.isSet("smoke-test") && parser.isSet("smoke-providers")) qputenv("ORBIS_PROVIDER_TEST_ROOT", (dataDir + "/test-agents").toUtf8());
     const auto serverName = "OrbisHost-" + QString::fromLatin1(QCryptographicHash::hash(dataDir.toUtf8(), QCryptographicHash::Sha256).toHex().left(24));
     const auto installerServerName = "OrbisSetup-" + serverName.right(24);
@@ -154,6 +166,14 @@ int main(int argc, char *argv[]) {
         return app.exec();
     }
     if (parser.isSet("prepare-update")) controller.deferStartup();
+    // HOST-PERF-01: let Metal composite the scene on macOS. Headless Qt,
+    // Macs without a usable device, and Windows/RDP retain the software path.
+    auto graphicsApi = QSGRendererInterface::Software;
+#ifdef Q_OS_MACOS
+    if (QGuiApplication::platformName() == "cocoa" && qgetenv("QT_QUICK_BACKEND") != "software" && macMetalAvailable())
+        graphicsApi = QSGRendererInterface::Metal;
+#endif
+    QQuickWindow::setGraphicsApi(graphicsApi);
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("host", &controller);
     engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
@@ -209,14 +229,24 @@ int main(int argc, char *argv[]) {
     QMenu menu;
     menu.addAction("打开 Orbis", &app, show);
     menu.addAction("添加手机", &controller, [&controller, show] { show(); controller.pair(); });
+    auto *updateAction = menu.addAction("升级新版 Host", &controller, [&controller, show] { show(); controller.updateHost(); });
     menu.addSeparator();
     menu.addAction("开始连接", &controller, &HostController::startHost);
     menu.addAction("暂停连接", &controller, &HostController::stopHost);
     menu.addSeparator();
     auto *exitAction = menu.addAction("退出 Orbis", &controller, &HostController::requestExit);
-    tray.setContextMenu(&menu); tray.setToolTip(app.applicationName());
+    tray.setContextMenu(&menu);
+    const auto syncTrayUpdate = [&] {
+        const bool hasUpdate = controller.hostUpdateAvailable();
+        updateAction->setVisible(hasUpdate);
+        if (hasUpdate) updateAction->setText("升级到 v" + controller.hostUpdateVersion());
+        tray.setToolTip(hasUpdate ? app.applicationName() + " · 可升级 v" + controller.hostUpdateVersion() : app.applicationName());
+    };
+    syncTrayUpdate();
+    QObject::connect(&controller, &HostController::changed, &app, syncTrayUpdate);
     if (QSystemTrayIcon::isSystemTrayAvailable()) { app.setQuitOnLastWindowClosed(false); tray.show(); }
     QObject::connect(&tray, &QSystemTrayIcon::activated, &app, [show](QSystemTrayIcon::ActivationReason reason) { if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) show(); });
+    QObject::connect(&tray, &QSystemTrayIcon::messageClicked, &app, [&controller, show] { show(); if (controller.hostUpdateAvailable()) controller.updateHost(); });
     QObject::connect(&controller, &HostController::notification, &tray, [&tray](const QString &title, const QString &body) { tray.showMessage(title, body, QSystemTrayIcon::Information, 4000); });
     QObject::connect(&app, &QApplication::aboutToQuit, &controller, &HostController::shutdown);
     ExitGuard exitGuard([&] { return controller.exitApproved(); }, [&] { controller.requestExit(); });
@@ -257,13 +287,156 @@ int main(int argc, char *argv[]) {
             });
         }
         if (parser.isSet("smoke-compact")) window->resize(window->minimumSize());
-        QTimer::singleShot(8000, Qt::PreciseTimer, &app, [&] {
+        auto *smokeCheck = new QTimer(&app);
+        smokeCheck->setSingleShot(true);
+        smokeCheck->setTimerType(Qt::PreciseTimer);
+        QObject::connect(smokeCheck, &QTimer::timeout, &app, [&, smokeCheck, readyDeadline = QDeadlineTimer(30000, Qt::PreciseTimer)] {
+            // A cold signed runtime (notably Intel CI) can initialize after the first frame settles.
+            // Keep the actual bridge-ready and screenshot gates; retry without blocking the event loop.
+            if (!controller.bridgeReady() && !readyDeadline.hasExpired()) {
+                smokeCheck->start(250);
+                return;
+            }
             bool imageOk = true;
-            if (parser.isSet("screenshot")) imageOk = window->grabWindow().save(parser.value("screenshot"));
+            if (parser.isSet("screenshot") && !parser.isSet("smoke-kimi")) imageOk = window->grabWindow().save(parser.value("screenshot"));
+            const auto api = window->rendererInterface()->graphicsApi();
+            const auto renderer = api == QSGRendererInterface::Metal ? "metal" : api == QSGRendererInterface::Software ? "software" : "other";
             QFile report(dataDir + "/smoke-result.json");
-            if (report.open(QIODevice::WriteOnly)) report.write(QJsonDocument(QJsonObject{{"bridgeReady", controller.bridgeReady()}, {"windowVisible", window->isVisible()}, {"screenshotSaved", imageOk}, {"message", controller.message()}, {"claudeInstalled", controller.claudeInstalled()}, {"agents", QJsonArray::fromVariantList(controller.agents())}}).toJson());
+            if (report.open(QIODevice::WriteOnly)) report.write(QJsonDocument(QJsonObject{{"bridgeReady", controller.bridgeReady()}, {"windowVisible", window->isVisible()}, {"graphicsApi", renderer}, {"screenshotSaved", imageOk}, {"message", controller.message()}, {"claudeInstalled", controller.claudeInstalled()}, {"agents", QJsonArray::fromVariantList(controller.agents())}}).toJson());
             if (!controller.bridgeReady() || !imageOk) { app.exit(5); return; }
 #ifdef ORBIS_SMOKE_INTERACTION
+            if (parser.isSet("smoke-codex-desktop")) {
+                // CODEX-DESKTOP-MAC-RECOVERY-01: never claim phone availability from a launchable
+                // backend alone. A native fallback leaves local opening available and explains why.
+                auto snapshot = QJsonObject::fromVariantMap(controller.agentEnablement());
+                snapshot.insert("revision", snapshot.value("revision").toInt() + 1);
+                snapshot.insert("agents", QJsonArray{QJsonObject{{"kind", "codexDesktop"}, {"label", "Codex Desktop"}, {"enabled", true}}});
+                controller.smokeReceive({{"event", "agentEnablement"}, {"snapshot", snapshot}});
+                for (int i = 0; i < 100 && (controller.busy() || controller.activityKinds().contains("agents")); ++i) QTest::qWait(50);
+                controller.smokeAgents({QVariantMap{{"kind", "codex"}, {"installed", true}, {"desktopInstalled", true}}});
+                const auto publish = [&](const QString &state, const QString &reason) {
+                    controller.smokeReceive({{"event", "codexDesktop"}, {"status", QJsonObject{{"state", state}, {"reason", reason}}}});
+                    QTest::qWait(100);
+                };
+                const auto item = [&](const QString &name) { return findVisualItem(window->contentItem(), name); };
+                const QString reason = "Codex 已改用原生连接，未接入 Orbis；请完全退出后从 Orbis 打开。";
+                publish("closed", reason);
+                auto *notice = item("overviewCodexDesktopNotice");
+                auto *dot = item("overviewAgentState-codexDesktop");
+                auto *open = item("overviewAgent-codexDesktop");
+                const auto screenshot = parser.value("screenshot");
+                if (!screenshot.isEmpty() && !window->grabWindow().save(screenshot + ".unattached.png")) { app.exit(102); return; }
+                if (!notice || !notice->isVisible() || notice->property("text").toString() != "未接入"
+                    || !dot || dot->property("detail").toString() != reason || dot->property("canEdit").toBool()
+                    || !open || !open->isEnabled()) {
+                    qWarning() << "Codex desktop overview validation failed"
+                        << (notice && notice->isVisible()) << (notice ? notice->property("text") : QVariant())
+                        << (dot ? dot->property("detail") : QVariant()) << (dot && dot->property("canEdit").toBool())
+                        << (open && open->isEnabled()) << controller.busy() << controller.codexDesktop();
+                    app.exit(101); return;
+                }
+                if (!QMetaObject::invokeMethod(dot, "activate")) { app.exit(103); return; }
+                QTest::qWait(400);
+                const auto visibleText = [&](const QString &name) {
+                    auto *label = item(name);
+                    return label && label->isVisible() ? label->property("text").toString() : QString();
+                };
+                if (window->property("page").toInt() != 2 || window->property("selectedAgent").toString() != "codexDesktop"
+                    || visibleText("codexDesktopIntegrationStatus") != "未接入"
+                    || visibleText("codexDesktopIntegrationReason") != reason) { app.exit(104); return; }
+                if (!screenshot.isEmpty() && !window->grabWindow().save(screenshot + ".agent.png")) { app.exit(105); return; }
+                const QString error = "Orbis 未找到可运行的匹配 CLI";
+                publish("error", error);
+                if (visibleText("codexDesktopIntegrationStatus") != "接入失败"
+                    || visibleText("codexDesktopIntegrationReason") != error) { app.exit(106); return; }
+                QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 4));
+                QTest::qWait(400);
+                if (item("codexDesktopAttach") || item("dshDesktopAttach")) { app.exit(109); return; }
+                QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 0));
+                QTest::qWait(400);
+                if (visibleText("overviewCodexDesktopNotice") != "接入失败") { app.exit(107); return; }
+                publish("attached", "已接入 Codex Desktop");
+                if (!visibleText("overviewCodexDesktopNotice").isEmpty()) { app.exit(108); return; }
+                app.exit(0);
+                return;
+            }
+            if (parser.isSet("smoke-agent-entry")) {
+                // HOST-CLI-DISCOVERY-01: the help belongs to the settled status dot,
+                // never a pending detection or a healthy CLI on a stopped Host.
+                controller.smokeReceive({{"event", "claudeStatus"}, {"detecting", true}});
+                QTest::qWait(80);
+                auto *pending = findVisualItem(window->contentItem(), "overviewAgentState-claude");
+                if (pending && pending->isVisible()) { app.exit(93); return; }
+                controller.smokeReceive({{"event", "claudeStatus"}, {"installed", false}, {"cliIssue", "missing"}});
+                controller.smokeAgents({QVariantMap{{"kind", "pi"}, {"installed", true}},
+                    QVariantMap{{"kind", "codex"}, {"installed", false}, {"installedButBroken", true}, {"cliIssue", "unrunnable"}}});
+                QTest::qWait(100);
+                auto *healthy = findVisualItem(window->contentItem(), "overviewAgentState-pi");
+                auto *missing = findVisualItem(window->contentItem(), "overviewAgentState-claude");
+                auto *broken = findVisualItem(window->contentItem(), "overviewAgentState-codex");
+                if (!healthy || healthy->property("canEdit").toBool() || !missing || !missing->isVisible() ||
+                    !missing->property("detail").toString().contains("未在终端") || !broken || !broken->isVisible() ||
+                    !broken->property("detail").toString().contains("无法运行")) { app.exit(94); return; }
+                auto *scroll = window->findChild<QObject *>("pageScroll");
+                auto *viewport = scroll ? qobject_cast<QQuickItem *>(scroll->property("contentItem").value<QObject *>()) : nullptr;
+                if (!viewport) { app.exit(95); return; }
+                const auto y = viewport->property("contentY").toReal() + broken->mapToItem(viewport, QPointF()).y() - viewport->height() / 2;
+                viewport->setProperty("contentY", qBound(0.0, y, qMax(0.0, viewport->property("contentHeight").toReal() - viewport->height())));
+                QTest::qWait(100);
+                const auto target = broken->mapToScene(QPointF(broken->width() - 6, broken->height() / 2)).toPoint();
+                // Offscreen Qt can omit the platform mouse-enter packet. Deliver
+                // the scene-positioned move through Qt's normal window dispatch.
+                QEnterEvent enter(target, target, window->mapToGlobal(target));
+                QCoreApplication::sendEvent(window, &enter);
+                QMouseEvent move(QEvent::MouseMove, target, window->mapToGlobal(target), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                QCoreApplication::sendEvent(window, &move);
+                QTest::qWait(420);
+                if (!broken->property("hintVisible").toBool()) {
+                    qWarning() << "Agent status hover failed" << target << window->size();
+                    app.exit(96); return;
+                }
+                if (!clickSmokeItem(window, "overviewAgentState-codex")) { app.exit(97); return; }
+                QTest::qWait(250);
+                auto *dialog = window->findChild<QObject *>("agentEntryDialog");
+                if (!dialog || !dialog->property("visible").toBool() || dialog->property("kind").toString() != "codex" ||
+                    !findVisualItem(window->contentItem(), "agentEntryPath")) { app.exit(98); return; }
+                app.exit(0);
+                return;
+            }
+            if (parser.isSet("smoke-kimi")) {
+                // KIMI-10: the fixture advertises an inherited opt-in; render observed status on the Agent page.
+                controller.smokeActivation(true);
+                controller.smokeReceive({{"event", "status"}, {"kimiCodeState", "connected"}});
+                QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, "kimiCode"));
+                QTimer::singleShot(400, &app, [&] {
+                    auto *toggle = findVisualItem(window->contentItem(), "enableAgent-kimiCode");
+                    auto *status = findVisualItem(window->contentItem(), "kimiCodeStatus");
+                    auto *scroll = findVisualItem(window->contentItem(), "pageScroll");
+                    auto *viewport = scroll ? qobject_cast<QQuickItem *>(scroll->property("contentItem").value<QObject *>()) : nullptr;
+                    if (!toggle || !toggle->isVisible() || !toggle->property("powered").toBool() ||
+                        !status || !status->isVisible() || status->property("text").toString() != "已接入" || !viewport) { app.exit(86); return; }
+                    const auto y = toggle->mapToItem(viewport, QPointF()).y() + viewport->property("contentY").toReal();
+                    viewport->setProperty("contentY", qBound(0.0, y - viewport->height() / 3, qMax(0.0, viewport->property("contentHeight").toReal() - viewport->height())));
+                    QTimer::singleShot(120, &app, [&, toggle, status, viewport] {
+                        const auto bounds = toggle->mapRectToScene(toggle->boundingRect()).united(status->mapRectToScene(status->boundingRect()));
+                        const auto viewportBounds = viewport->mapRectToScene(viewport->boundingRect());
+                        if (!viewportBounds.contains(bounds)) { app.exit(87); return; }
+                        const auto finish = [&, status] {
+                            controller.smokeActivation(false);
+                            app.exit(status->property("text").toString() == "未连接" ? 0 : 89);
+                        };
+                        if (!parser.isSet("screenshot")) { finish(); return; }
+                        const auto grab = toggle->parentItem()->grabToImage();
+                        if (!grab) { app.exit(88); return; }
+                        QObject::connect(grab.data(), &QQuickItemGrabResult::ready, &app, [&, grab, finish] {
+                            if (!grab->saveToFile(parser.value("screenshot"))) { app.exit(88); return; }
+                            finish();
+                        });
+                        QTimer::singleShot(2500, &app, [&] { app.exit(88); });
+                    });
+                });
+                return;
+            }
             if (parser.isSet("smoke-motion")) {
                 auto *metric = findVisualItem(window->contentItem(), "home-metric-0");
                 if (!metric) { app.exit(47); return; }
@@ -281,15 +454,43 @@ int main(int argc, char *argv[]) {
                     if (parser.isSet("screenshot")) window->grabWindow().save(parser.value("screenshot") + ".metric-settled.png");
                 });
             }
-            QList<QRectF> launchBounds;
+            // The clean smoke profile has opt-in agents disabled. Exercise the
+            // geometry of enabled rows with an in-memory snapshot, not a change
+            // to real defaults or to the on-disk activation policy.
+            auto enablement = QJsonObject::fromVariantMap(controller.agentEnablement());
+            auto agents = enablement.value("agents").toArray();
+            for (qsizetype i = 0; i < agents.size(); ++i) {
+                auto row = agents.at(i).toObject();
+                row.insert("enabled", true);
+                agents.replace(i, row);
+            }
+            enablement.insert("revision", enablement.value("revision").toInt() + 1);
+            enablement.insert("agents", agents);
+            controller.smokeReceive({{"event", "agentEnablement"}, {"snapshot", enablement}});
+            // Start-Process can leave the Windows smoke window unexposed. A
+            // software grab runs the pending Qt Quick layout pass even then;
+            // a sleep alone does not lay out the newly created agent rows.
+            if (window->grabWindow().isNull()) {
+                qWarning() << "Could not render the enabled overview fixture" << window->size() << window->isExposed();
+                app.exit(5); return;
+            }
+            QList<QPair<QString, QRectF>> launchBounds;
             for (const auto &name : {"overviewAgent-pi", "overviewAgent-codex", "overviewAgent-codexDesktop", "overviewAgent-claude", "overviewAgent-dsh", "overviewAgent-dshDesktop"}) {
                 auto *button = findVisualItem(window->contentItem(), name);
-                if (!button || !button->isVisible()) { app.exit(44); return; }
+                if (!button || !button->isVisible()) { qWarning() << "Missing smoke overview action:" << name; app.exit(44); return; }
                 const auto bounds = button->mapRectToScene(button->boundingRect());
                 // Rows may scroll below the fold at the minimum height; they must never overflow sideways.
-                if (bounds.left() < 0 || bounds.right() > window->width()) { app.exit(45); return; }
-                for (const auto &other : launchBounds) if (bounds.intersects(other)) { app.exit(46); return; }
-                launchBounds.append(bounds);
+                if (bounds.left() < 0 || bounds.right() > window->width()) {
+                    qWarning() << "Overview action outside window:" << name << bounds << window->size();
+                    app.exit(45); return;
+                }
+                for (const auto &[otherName, otherBounds] : launchBounds) {
+                    if (!bounds.intersects(otherBounds)) continue;
+                    qWarning() << "Overlapping overview actions:" << name << bounds << otherName << otherBounds
+                               << "window:" << window->size() << "DPR:" << window->devicePixelRatio();
+                    app.exit(46); return;
+                }
+                launchBounds.append({QString::fromLatin1(name), bounds});
             }
             // A caption keeps the button's optical center whether or not a glyph sits beside it:
             // a reserved slot without an icon would push the text right by half of its width.
@@ -304,15 +505,58 @@ int main(int argc, char *argv[]) {
             };
             for (const auto &name : {"overviewAgent-pi", "overviewAgent-codex", "overviewAgent-codexDesktop", "overviewAgent-claude", "overviewAgent-dsh", "overviewAgent-dshDesktop"})
                 if (!contentIsCentered(findVisualItem(window->contentItem(), name))) { app.exit(56); return; }
+            // These rows were created by the fixture above, and their data-URL SVGs
+            // load asynchronously. A hidden Windows window renders only on grab, so
+            // give every expected mark a bounded chance to finish before judging it.
+            const auto markImage = [&](const QString &name) -> QQuickItem * {
+                auto *mark = findVisualItem(window->contentItem(), "overviewAgentMark-" + name);
+                return mark ? findVisualItem(mark, "agentMarkImage") : nullptr;
+            };
+            for (const auto &name : {QString("codex"), QString("codexDesktop"), QString("dsh"), QString("dshDesktop"),
+                                     QString("kimiCode"), QString("hermes"), QString("opencode")}) {
+                for (int attempt = 0; attempt < 100; ++attempt) {
+                    auto *image = markImage(name);
+                    const int status = image ? image->property("status").toInt() : 0;
+                    if (!image || status == 1 || status == 3) break;
+                    QTest::qWait(20);
+                }
+            }
             // HOST-AGENT-MARK-02: desktop variants retain the vendor identity.
             // Verify the rendered image as well as the model so a missing SVG cannot pass.
             for (const auto &kind : {QString("codex"), QString("dsh")}) {
-                auto *mark = findVisualItem(window->contentItem(), "overviewAgentMark-" + kind + "Desktop");
-                if (!mark || !mark->isVisible() || mark->property("kind").toString() != kind) { app.exit(84); return; }
-                bool loaded = false;
-                for (auto *child : mark->childItems()) if (child->property("source").toUrl().toString().startsWith("data:image/svg+xml,"))
-                    loaded = child->property("status").toInt() == 1;
-                if (!loaded) { app.exit(85); return; }
+                const auto desktopKind = kind + "Desktop";
+                auto *desktop = findVisualItem(window->contentItem(), "overviewAgentMark-" + desktopKind);
+                auto *terminal = findVisualItem(window->contentItem(), "overviewAgentMark-" + kind);
+                if (!desktop || !terminal || !desktop->isVisible() || desktop->property("kind").toString() != desktopKind) {
+                    qWarning() << "Desktop mark missing or mislabelled:" << desktopKind << window->size();
+                    app.exit(84); return;
+                }
+                auto *desktopImage = findVisualItem(desktop, "agentMarkImage");
+                auto *terminalImage = findVisualItem(terminal, "agentMarkImage");
+                if (!desktopImage || !terminalImage || desktopImage->property("status").toInt() != 1
+                    || desktopImage->property("source").toUrl() != terminalImage->property("source").toUrl()) {
+                    qWarning() << "Desktop mark image mismatch:" << desktopKind
+                               << (desktopImage ? desktopImage->property("status") : QVariant())
+                               << (terminalImage ? terminalImage->property("status") : QVariant())
+                               << (desktopImage ? desktopImage->property("source") : QVariant())
+                               << (terminalImage ? terminalImage->property("source") : QVariant());
+                    app.exit(85); return;
+                }
+            }
+            // AGENT-MARK-01: when the bridge advertises these agents, the overview
+            // must actually load their marks rather than going through the fallback.
+            for (const auto &item : controller.agentEnablement().value("agents").toList()) {
+                const auto row = item.toMap();
+                const auto kind = row.value("kind").toString();
+                if (!row.value("enabled").toBool() || (kind != "kimiCode" && kind != "hermes" && kind != "opencode")) continue;
+                auto *mark = findVisualItem(window->contentItem(), "overviewAgentMark-" + kind);
+                auto *image = mark ? findVisualItem(mark, "agentMarkImage") : nullptr;
+                if (!mark || !mark->isVisible() || !image || image->property("status").toInt() != 1 ||
+                    !image->property("source").toUrl().toString().startsWith("qrc:/agent-marks/")) {
+                    qWarning() << "Agent mark not loaded:" << kind << (image ? image->property("status") : QVariant())
+                               << (image ? image->property("source") : QVariant());
+                    app.exit(85); return;
+                }
             }
             if (auto *plain = findVisualItem(window->contentItem(), "overviewActivate"); !plain || !contentIsCentered(plain)) { app.exit(57); return; }
 #endif
@@ -341,7 +585,7 @@ int main(int argc, char *argv[]) {
             }
             if (parser.isSet("smoke-providers")) {
                 QTimer::singleShot(1800, &app, [&] {
-                    QMetaObject::invokeMethod(window, "openProviders", Q_ARG(QVariant, "codex"));
+                    QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, "codex"));
                 });
                 QTimer::singleShot(2500, &app, [&] {
                     if (parser.isSet("screenshot") && !window->grabWindow().save(parser.value("screenshot") + ".providers.png")) app.exit(7);
@@ -350,7 +594,7 @@ int main(int argc, char *argv[]) {
                 QTimer::singleShot(3200, &app, [&] {
                     if (parser.isSet("screenshot") && !window->grabWindow().save(parser.value("screenshot") + ".provider-editor.png")) app.exit(7);
                     QMetaObject::invokeMethod(window, "closeProviderEditor");
-                    QMetaObject::invokeMethod(window, "openProviders", Q_ARG(QVariant, "pi"));
+                    QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, "pi"));
                 });
                 QTimer::singleShot(3800, &app, [&] { controller.presetProvider("pi-0"); });
                 QTimer::singleShot(4600, &app, [&] {
@@ -398,7 +642,7 @@ int main(int argc, char *argv[]) {
                 QTimer::singleShot(9300, &app, [&] {
                     const auto providers = controller.providers();
                     if (!providers.first().toMap().value("id").toString().endsWith("-copy") || providers.first().toMap().value("enabled").toBool()) { app.exit(14); return; }
-                    QMetaObject::invokeMethod(window, "openProviders", Q_ARG(QVariant, "codex"));
+                    QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, "codex"));
                 });
                 QTimer::singleShot(10000, Qt::PreciseTimer, &app, [&] { controller.presetProvider("codex-0"); });
                 QTimer::singleShot(10800, Qt::PreciseTimer, &app, [&] {
@@ -473,7 +717,7 @@ int main(int argc, char *argv[]) {
                 QTimer::singleShot(17200, Qt::PreciseTimer, &app, [&] {
                     const auto providers = controller.providers();
                     if (providers.size() != 2 || providers.first().toMap().value("enabled").toBool() || !providers.last().toMap().value("enabled").toBool()) { app.exit(21); return; }
-                    QMetaObject::invokeMethod(window, "openProviders", Q_ARG(QVariant, "pi"));
+                    QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, "pi"));
                 });
                 QTimer::singleShot(18000, Qt::PreciseTimer, &app, [&] { controller.editProvider(controller.providers().last().toMap().value("id").toString()); });
                 QTimer::singleShot(18800, Qt::PreciseTimer, &app, [&] {
@@ -504,7 +748,7 @@ int main(int argc, char *argv[]) {
                     const auto last = models.last().toMap();
                     if (models.size() != smokePiModelCount + 2 || !last.value("contextWindow").toString().isEmpty() || !last.value("maxTokens").toString().isEmpty()) { app.exit(33); return; }
                     QMetaObject::invokeMethod(window, "closeProviderEditor");
-                    QMetaObject::invokeMethod(window, "openProviders", Q_ARG(QVariant, "dsh"));
+                    QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, "dsh"));
                 });
                 QTimer::singleShot(22000, Qt::PreciseTimer, &app, [&] { controller.editProvider(""); });
                 QTimer::singleShot(22800, Qt::PreciseTimer, &app, [&] {
@@ -569,7 +813,7 @@ int main(int argc, char *argv[]) {
                     const auto models = window->property("providerModels").toList();
                     if (models.size() != 2 || models.first().toMap().value("id").toString() != "smoke-b" || models.last().toMap().value("id").toString() != "smoke-a") { app.exit(43); return; }
                     QMetaObject::invokeMethod(window, "closeProviderEditor");
-                    QMetaObject::invokeMethod(window, "openProviders", Q_ARG(QVariant, "pi"));
+                    QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, "pi"));
                 });
                 QTimer::singleShot(28800, Qt::PreciseTimer, &app, [&] { controller.editProvider(controller.providers().last().toMap().value("id").toString()); });
                 QTimer::singleShot(29600, Qt::PreciseTimer, &app, [&] {
@@ -619,41 +863,35 @@ int main(int argc, char *argv[]) {
                         if (parser.isSet("screenshot") && !window->grabWindow().save(parser.value("screenshot") + ".agent-batch.png")) app.exit(7);
                         QMetaObject::invokeMethod(window, "closeAgentDialogs");
 #ifdef ORBIS_SMOKE_INTERACTION
-                        // HOST-CLAUDE-UPDATE-02: show current/latest, and offer an update for an old CLI.
+                        // HOST-CLAUDE-UPDATE-02: show current version under the Agent title and offer a single update action.
                         // Only open and cancel the real dialog; never update the machine in smoke.
+                        QMetaObject::invokeMethod(window, "chooseAgent", Q_ARG(QVariant, "claude"), Q_ARG(QVariant, 0));
                         controller.smokeReceive({{"event", "claudeStatus"}, {"installed", true}, {"compatible", false}, {"version", "2.1.286"}, {"minimumVersion", "2.1.287"}, {"latestVersion", "2.1.325"}, {"updateAvailable", true}});
                         QTimer::singleShot(250, &app, [&] {
-                            auto *button = findVisualItem(window->contentItem(), "updateClaude");
+                            auto *button = findVisualItem(window->contentItem(), "agentDetailInstall");
+                            auto *versionLabel = findVisualItem(window->contentItem(), "agentDetailVersion");
+                            auto *versionState = findVisualItem(window->contentItem(), "agentDetailVersionState");
                             auto *scroll = window->findChild<QObject *>("pageScroll");
                             auto *viewport = scroll ? scroll->property("contentItem").value<QObject *>() : nullptr;
-                            if (!button || !button->isEnabled() || !viewport) { app.exit(86); return; }
-                            auto *versions = findVisualItem(window->contentItem(), "claudeVersions");
-                            const auto versionText = versions ? versions->property("text").toString() : QStringLiteral("<missing>");
-                            if (versionText != "当前 2.1.286，最新 2.1.325，有可用更新") {
-                                qWarning() << "Unexpected Claude version text in Agent smoke test:" << versionText;
-                                app.exit(89);
-                                return;
-                            }
-                            viewport->setProperty("contentY", qMax(0.0, viewport->property("contentHeight").toReal() - viewport->property("height").toReal()));
-                            QTest::qWait(80);
-                            if (parser.isSet("screenshot") && !window->grabWindow().save(parser.value("screenshot") + ".claude-card.png")) { app.exit(7); return; }
-                            if (!clickSmokeItem(window, "updateClaude")) { app.exit(86); return; }
-                            QTimer::singleShot(200, &app, [&] {
+                            if (!button || !button->isVisible() || !button->isEnabled() || button->property("text").toString() != "更新到 v2.1.325" || !viewport) { app.exit(86); return; }
+                            if (!versionLabel || !versionLabel->isVisible() || versionLabel->property("text").toString() != "· v2.1.286") { app.exit(89); return; }
+                            if (!clickSmokeItem(window, "agentDetailInstall")) { app.exit(86); return; }
+                            QTimer::singleShot(200, &app, [&, button, versionLabel, versionState] {
                                 auto *dialog = window->findChild<QObject *>("agentInstallDialog");
                                 if (!dialog || !dialog->property("visible").toBool() || dialog->property("title").toString() != "更新 Claude Code 到最新版本" || window->property("installKind").toString() != "claude") { app.exit(87); return; }
                                 if (parser.isSet("screenshot") && !window->grabWindow().save(parser.value("screenshot") + ".claude-update.png")) { app.exit(7); return; }
                                 QMetaObject::invokeMethod(window, "closeAgentDialogs");
                                 controller.smokeReceive({{"event", "claudeStatus"}, {"installed", true}, {"compatible", true}, {"version", "2.1.325"}, {"latestVersion", "2.1.325"}});
                                 QTest::qWait(40);
-                                auto *currentButton = findVisualItem(window->contentItem(), "updateClaude");
-                                if (!currentButton || currentButton->isEnabled() || currentButton->property("text").toString() != "已是最新版本") { app.exit(90); return; }
+                                if (button->isVisible() || versionLabel->property("text").toString() != "· v2.1.325" ||
+                                    !versionState || !versionState->isVisible() || versionState->property("text").toString() != "· 已是最新") { app.exit(90); return; }
+                                if (parser.isSet("screenshot") && !window->grabWindow().save(parser.value("screenshot") + ".claude-card.png")) { app.exit(7); return; }
                                 controller.smokeReceive({{"event", "claudeStatus"}, {"installed", true}, {"compatible", true}, {"version", "2.1.325"}, {"latestError", "Claude Code 最新版本查询失败，请检查网络后重试"}});
                                 QTest::qWait(40);
-                                if (!currentButton->isEnabled() || currentButton->property("text").toString() != "更新到最新版本") { app.exit(91); return; }
+                                if (!button->isVisible() || !button->isEnabled() || button->property("text").toString() != "更新到最新版本") { app.exit(91); return; }
                                 controller.smokeReceive({{"event", "claudeStatus"}, {"installed", false}, {"compatible", false}});
-                                QTimer::singleShot(100, &app, [&] {
-                                    auto *button = findVisualItem(window->contentItem(), "updateClaude");
-                                    app.exit(button && !button->isEnabled() ? 0 : 88);
+                                QTimer::singleShot(100, &app, [&, button] {
+                                    app.exit(!button->isVisible() ? 0 : 88);
                                 });
                             });
                         });
@@ -698,7 +936,42 @@ int main(int argc, char *argv[]) {
                 });
             }
 #ifdef ORBIS_SMOKE_INTERACTION
-            else if (parser.isSet("smoke-guide")) {
+            else if (parser.isSet("smoke-modal-lighting")) {
+                // S67: supplier dropdowns and nested dialogs use cast shadows, and Esc cancels
+                // only the active layer without undoing edits or changing the parent surface.
+                QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, "codex"));
+                controller.editProvider("");
+                QTimer::singleShot(500, &app, [&] {
+                    auto *combo = window->findChild<QObject *>("codexReasoning");
+                    auto *name = window->findChild<QObject *>("providerName");
+                    if (!combo || !name || !name->property("visible").toBool()) { app.exit(93); return; }
+                    auto *popup = combo->property("popup").value<QObject *>();
+                    auto *bg = popup ? popup->property("background").value<QObject *>() : nullptr;
+                    auto *visual = qobject_cast<QQuickItem *>(combo);
+                    if (!visual || !popup) { app.exit(93); return; }
+                    visual->forceActiveFocus(Qt::TabFocusReason);
+                    QMetaObject::invokeMethod(popup, "open");
+                    QTest::qWait(250);
+                    if (!bg || !popup->property("visible").toBool() || bg->property("outerHighlightEnabled").toBool()) { app.exit(94); return; }
+                    const auto shot = [&](const QString &suffix) {
+                        return !parser.isSet("screenshot") || window->grabWindow().save(parser.value("screenshot") + suffix + ".png");
+                    };
+                    if (!shot(".provider-combo")) { app.exit(7); return; }
+                    QTest::keyClick(window, Qt::Key_Escape);
+                    if (popup->property("visible").toBool() || !name->property("visible").toBool()) { app.exit(95); return; }
+                    window->setProperty("providerFormDirty", true);
+                    QMetaObject::invokeMethod(window, "changePreset", Q_ARG(QVariant, "different-fixture-preset"));
+                    auto *confirm = window->findChild<QObject *>("providerChangePresetDialog");
+                    QTest::qWait(250);
+                    bg = confirm ? confirm->property("background").value<QObject *>() : nullptr;
+                    if (!bg || !confirm->property("visible").toBool() || bg->property("outerHighlightEnabled").toBool()) { app.exit(96); return; }
+                    if (!shot(".provider-confirm")) { app.exit(7); return; }
+                    QTest::keyClick(window, Qt::Key_Escape);
+                    QTest::qWait(200);
+                    app.exit(!confirm->property("visible").toBool() && name->property("visible").toBool()
+                            && window->property("providerFormDirty").toBool() ? 0 : 97);
+                });
+            } else if (parser.isSet("smoke-guide")) {
                 // HOST-GUIDE-01: in every overview step only that step's controls carry the accent.
                 // Bridge events are synthetic and pass through the real reducer; nothing is activated or paired.
                 static const QStringList kinds{"pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop"};
@@ -763,14 +1036,14 @@ int main(int argc, char *argv[]) {
                         // DSH-DESKTOP-09: a DeepSeek Desktop opened elsewhere keeps opening it from Orbis as the accented
                         // step, and the wait for the user to quit it shows on that button, without explanatory text.
                         if (!agentAccented("dshDesktop")) { app.exit(78); return; }
-                        controller.smokeReceive({{"event", "dshDesktop"}, {"status", QJsonObject{{"state", "running"}, {"reason", "DeepSeek 桌面版需由 Orbis 打开"}, {"version", "0.2.2-rc.2"}}}});
+                        controller.smokeReceive({{"event", "dshDesktop"}, {"status", QJsonObject{{"state", "running"}, {"reason", "DeepSeek Desktop 需由 Orbis 打开"}, {"version", "0.2.2-rc.2"}}}});
                         auto *desktop = item("overviewAgent-dshDesktop");
                         if (!agentAccented("dshDesktop") || !desktop || desktop->property("loading").toBool() || desktop->property("text").toString() != "打开") { app.exit(79); return; }
                         controller.smokeReceive({{"event", "dshDesktopOpen"}, {"state", "waiting"}});
                         if (!item("overviewAgent-dshDesktop")->property("loading").toBool()) { app.exit(80); return; }
                         shot("4-dsh-desktop-waiting");
                         controller.smokeReceive({{"event", "dshDesktopOpen"}, {"state", "idle"}});
-                        controller.smokeReceive({{"event", "dshDesktop"}, {"status", QJsonObject{{"state", "attached"}, {"reason", "已接入 DeepSeek 桌面版 0.2.2-rc.2"}, {"version", "0.2.2-rc.2"}}}});
+                        controller.smokeReceive({{"event", "dshDesktop"}, {"status", QJsonObject{{"state", "attached"}, {"reason", "已接入 DeepSeek Desktop 0.2.2-rc.2"}, {"version", "0.2.2-rc.2"}}}});
                         if (item("overviewAgent-dshDesktop")->property("loading").toBool() || !agentAccented("dshDesktop")) { app.exit(81); return; }
                         controller.smokePauseForChange();
                     });
@@ -788,6 +1061,7 @@ int main(int argc, char *argv[]) {
 #endif
             else QTimer::singleShot(parser.isSet("smoke-motion") ? 2300 : 1800, &app, [&] { app.exit(0); });
         });
+        smokeCheck->start(8000);
     }
     const int result = app.exec();
     // A successful smoke run must reach verified cleanup, not leave via a test-only Quit bypass.

@@ -90,6 +90,20 @@ android {
         }
     }
 
+    // Release builds emit both an arm64-v8a primary APK (orbis.apk) and a universal
+    // compatibility APK (orbis-universal.apk) with identical versionCode/versionName/signing.
+    // Keep debug builds single-APK so existing local debug/smoke scripts keep app-debug.apk.
+    val enableAbiSplits = providers.gradleProperty("orbisAbiSplits").orNull == "true" ||
+        gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+    splits {
+        abi {
+            isEnable = enableAbiSplits
+            reset()
+            include("arm64-v8a")
+            isUniversalApk = true
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -102,6 +116,7 @@ android {
         getByName("test").resources.srcDir("../../shared")
         getByName("test").java.srcDir("src/sharedTest/java")
         getByName("androidTest").java.srcDir("src/sharedTest/java")
+        getByName("androidTest").assets.srcDir("../../shared/file-preview-tests")
     }
 
     // 单测跑在桌面上，`android.util.Log` 这类平台静态方法默认会抛“not mocked”。APP 里
@@ -111,18 +126,7 @@ android {
     testOptions { unitTests.isReturnDefaultValues = true }
 }
 
-val relayQuicAar = layout.buildDirectory.file("generated/relayquic/relayquic.aar")
-val buildRelayQuic by tasks.registering(Exec::class) {
-    val root = rootProject.projectDir.parentFile
-    inputs.dir(root.resolve("native/relayquic"))
-    inputs.file(root.resolve("scripts/build-relay-quic.py"))
-    outputs.file(relayQuicAar)
-    val python = if (System.getProperty("os.name").contains("Windows", ignoreCase = true)) "python" else "python3"
-    commandLine(python, root.resolve("scripts/build-relay-quic.py"), relayQuicAar.get().asFile, android.sdkDirectory)
-}
-
 dependencies {
-    implementation(files(relayQuicAar).builtBy(buildRelayQuic))
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation("androidx.camera:camera-camera2:1.4.2")

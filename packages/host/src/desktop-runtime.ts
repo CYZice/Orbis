@@ -2,23 +2,57 @@ import { execFile } from "node:child_process";
 import { mkdir, readFile, writeFile, rename, rm, stat } from "node:fs/promises";
 import { Socket } from "node:net";
 import { homedir } from "node:os";
-import { join, delimiter, isAbsolute } from "node:path";
+import { join, delimiter, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { DEVICE_STORE_FILE, HOST_IDENTITY_FILE, X25519_KEY_BYTES, deriveSharedSecret, fromBase64UrlFixed, loadDeviceStore, loadOrCreateHostIdentity, encodePairingQrText, privateKeyFromRaw, resolveStateDir, revokeDeviceRecord, saveDeviceStore, toBase64Url } from "@orbis/e2e";
 import QRCode from "qrcode";
-import { hostRecoveryProof, type AgentStateRangeRequest } from "@orbis/protocol";
+import {
+  AgentEnablementChoiceSchema,
+  AgentKindSchema,
+  HostResourceActionSchema,
+  ManagedExtensionTargetSchema,
+  SkillDeployModeSchema,
+  hostRecoveryProof,
+  type AgentDisableReview,
+  type AgentExtensionsSnapshot,
+  type AgentKind,
+  type AgentStateRangeRequest,
+  type HostResourceSnapshot,
+  type HostResourcesActionResultMessage,
+} from "@orbis/protocol";
+import { AgentBatchConfirmationRequired, AgentDisableConfirmationRequired, AgentEnablementController, AgentEnablementStore, type AgentEnablementResult, type AgentEnablementSnapshot } from "./agent-enablement.js";
+import { ExtensionError, ExtensionManager, type DesktopMcpServerDetail, type ExtensionMutationResult, type ImportExtensionsResult } from "./extension-manager.js";
+import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
+import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
+import { readOpenClawDesktopSettings, saveOpenClawDesktopSettings } from "./openclaw-gateway.js";
+import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
+import { AGY_VERSION, findAgy, openAgyProfile, verifyAgyConnection } from "./agy-client.js";
+import { agyAuthIssue, agyUsesGoogle, DEFAULT_AGY_AUTH, parseAgyAuthConfig, type AgyAuthConfig } from "./agy-auth.js";
+import { signInAgyEnterprise, signOutAgyGoogle, startAgyPersonalLogin, type AgyCodeLogin } from "./agy-login.js";
+import { agyEnvironmentKey } from "./agy-credential.js";
+import { AgyRuntime } from "./agy-runtime.js";
+import { agySubmissionFence } from "./agy-submission-fence.js";
+import { OpenClawNativeSettings } from "./openclaw-native-settings.js";
+import { createOpenCodeLocalLauncher, OPENCODE_TUI_ENV_KEYS, prepareOpenCodeTerminalLaunch } from "./opencode-local-launch.js";
+import { OpenCodeServiceConnection } from "./opencode-service-connection.js";
+import { configureOpenCodeTuiTabs, openCodeTuiTabsInstalled } from "./opencode-tui-tabs-install.js";
+import { loadHermesRemoteGatewayConfig, readHermesRemoteGatewaySettings, saveHermesRemoteGatewaySettings } from "./hermes-remote-gateway.js";
 import { RelayAuthenticationError } from "./relay-client.js";
 import { CodexAppServer, codexCommandForEntry, resolveCodexCommand } from "./codex-daemon.js";
-import { readCodexSelection, saveCodexSelection } from "./codex-selection.js";
-import { CodexDesktopLifecycle, launchCodexDesktopApp } from "./codex-desktop-lifecycle.js";
-import { codexDesktopEndpointPath, launchCodexDesktopThroughWrapper, readCodexDesktopEndpoint, resolveCodexWrapper } from "./codex-desktop-launcher.js";
-import { readDesktopRecoveryReason } from "./codex-desktop-recovery.js";
+import { clearCodexSelection, readCodexSelection, saveCodexSelection } from "./codex-selection.js";
+import { CodexDesktopLifecycle } from "./codex-desktop-lifecycle.js";
+import { codexDesktopEndpointPath } from "./codex-desktop-endpoint.js";
+import { createCodexDesktopLifecycle, openCodexDesktop } from "./codex-desktop-integration.js";
+import { readDesktopRecoveryStatus } from "./codex-desktop-recovery.js";
 import { codexShimStatus, ensureCodexShimWinsPath, installCodexShim, type CodexTerminalIntegration } from "./codex-shim-install.js";
 import { CODEX_SOURCE_COALESCE_MS, CodexRuntime } from "./codex-runtime.js";
 import { loadKimiCodeConfig } from "./config.js";
-import { KimiRuntime } from "./kimi-runtime.js";
+import type { KimiSource } from "./kimi-web-client.js";
+import { KIMI_DESKTOP_KIND, KIMI_KIND, type KimiKind } from "./kimi-sessions.js";
+import { supportsKimiDesktop } from "./kimi-desktop-owner.js";
+import { createLocalKimiRuntime, type KimiRuntime } from "./kimi-runtime.js";
 import { DshRuntime } from "./dsh-runtime.js";
 import { DshDesktopLifecycle, openDshDesktopFromHost } from "./dsh-desktop-lifecycle.js";
 import { DSH_VERSION, resolveDshCommand } from "./dsh-client.js";
@@ -39,7 +73,9 @@ import { adoptLoginShellEnvironment, adoptWindowsEnvironment } from "./login-she
 import { agentInstallRoot } from "./agent-root.js";
 import { PiCommandCancelledError, installMacPiCommand, piCommandStatus, refreshMacPiCommand, removeMacPiCommand, syncWindowsPiCommand } from "./pi-command.js";
 import { existsSync } from "node:fs";
-import { ProviderManager, ProviderError, agentKind, providerMetadata, type ProviderPaths, type ProviderProfile, type ProviderSummary } from "./provider-manager.js";
+import { ProviderManager, ProviderError, agentKind, providerKind, providerMetadata, type ProviderPaths, type ProviderProfile, type ProviderSummary } from "./provider-manager.js";
+import { isNativeProviderKind, kimiOfficial, openCodeV2 } from "./provider-native.js";
+import { nativeProviderPresets } from "./provider-native-presets.js";
 import { installAgentPackage, activateManagedAgent, activeManagedEntry, findAgentCopies, fetchNpmLatestVersion, agentPackages, queryAgentStatus, recommendedAgentVersion, extractAgentVersion, compareAgentVersions, installationSource, type AgentInstallProgress, type AgentInstallStatus, type LocalAgent } from "./agent-installation.js";
 import { randomUUID } from "node:crypto";
 import { newProviderConfig, providerFields, applyProviderFields, type ProviderFields } from "./provider-form.js";
@@ -50,7 +86,7 @@ import { codexOfficial, type CodexPreferences } from "./provider-codex.js";
 import { checkProviderEndpoint, fetchProviderModels } from "./provider-network.js";
 import { ProviderUsageCache, type UsageSnapshot } from "./provider-usage-cache.js";
 import { usageTemplate } from "./provider-usage-templates.js";
-import { agentCommandForEntry, agentInvocation, agentPowerShellScript, resolveAgentPackage } from "./agent-command.js";
+import { agentCommandForEntry, agentInvocation, agentPowerShellScript, findExternalAgentEntries, isAgentForwarder, resolveAgentPackage } from "./agent-command.js";
 import type { DesktopQaConfiguration } from "./desktop-qa.js";
 
 const execute = promisify(execFile);
@@ -72,10 +108,14 @@ async function loopbackPortAlive(value: unknown): Promise<boolean> {
   });
 }
 
-const providerPresets = [...existingProviderPresets, ...claudeProviderPresets];
+const providerPresets = [...existingProviderPresets, ...claudeProviderPresets, ...nativeProviderPresets];
 
 export type DesktopSettings = {
   relayUrl: string; credential: string; codexEnabled?: boolean; piEntry?: string; codexEntry?: string;
+  agentEntryOverrides?: Partial<Record<DesktopCliKind, string>>;
+  /** Legacy preference imported once. Subsequent writes use the shared policy. */
+  kimiCodeEnabled?: boolean;
+  kimiCodeSource?: KimiSource;
   dshEnabled?: boolean; dshEntry?: string; dshWebUrl?: string;
   /** macOS：让用户自己在终端里运行的 Pi 也加载 Orbis 扩展（缺省开启）。 */
   piIntegrationEnabled?: boolean;
@@ -84,6 +124,9 @@ export type DesktopSettings = {
   lanPort?: number;
 };
 export type DesktopEvent = { event: string; [key: string]: unknown };
+type DesktopCliKind = "pi" | "codex" | "dsh" | "claude" | "hermes";
+const desktopCliKinds = ["pi", "codex", "dsh", "claude", "hermes"] as const;
+
 type AgentInstallResult = { entry: string; version: string; restarted?: boolean; restartWarning?: string };
 
 export function validateDesktopRelay(value: unknown): string {
@@ -123,6 +166,8 @@ async function terminalWorkspace(cwd: string | undefined): Promise<string> {
   return cwd;
 }
 
+type AgyLoginAttempt = { auth: AgyAuthConfig; abort: AbortController; code?: AgyCodeLogin; completing?: boolean };
+
 /** Owns only the Host process started by the desktop app. No TCP management endpoint is exposed. */
 export class DesktopRuntime {
   readonly #stateDir: string;
@@ -136,6 +181,7 @@ export class DesktopRuntime {
   #claudeIntegrationAbort: AbortController | undefined;
   /** HOST-PREP-06：本地路由在后台启动；会读取 Codex 配置的入口先等它。从不 reject。 */
   #routing: Promise<void> = Promise.resolve();
+  #routingWanted = false;
   /** HOST-LANE-01：每次暂停加一。暂停可以越过在途的 start，start 在挂上 #desired 之前据此放弃。 */
   #lifecycleGeneration = 0;
   #claudeDetection: Promise<void> | undefined;
@@ -144,12 +190,20 @@ export class DesktopRuntime {
   #claudeStatus: DesktopEvent = { event: "claudeStatus", installed: false, compatible: false, minimumVersion: CLAUDE_MIN_VERSION };
   readonly #emit: (event: DesktopEvent) => void;
   #service: HostService | undefined;
+  #agyAuth: AgyAuthConfig = { ...DEFAULT_AGY_AUTH };
+  #agyVerified = false;
+  #agyLogin: AgyLoginAttempt | undefined;
+  readonly #agySetupAbort = new AbortController();
+  #agySetupCleanup: Promise<void> | undefined;
+  readonly #openClawNative = new OpenClawNativeSettings(() => this.#qa ? undefined : this.#service?.openClawSettingsConnection);
   #disposing: Promise<void> | undefined;
   #codex: CodexAppServer | undefined;
   #codexRuntime: CodexRuntime | undefined;
   /** 终端接入的准备（可能是一次上百 MB 的下载）：与中继连接和手机可用性无关，可随时取消。 */
   #codexPrepare: AbortController | undefined;
+  #codexPending: Promise<CodexRuntime | undefined> | undefined;
   #codexDesktopLifecycle: CodexDesktopLifecycle | undefined;
+  #lastCodexDesktopRecovery: string | undefined;
   #dshRuntime: DshRuntime | undefined;
   /** DeepSeek Harness Desktop entry (ADR-0076); its app and backend stay owned by Desktop. */
   #dshDesktopLifecycle: DshDesktopLifecycle | undefined;
@@ -173,14 +227,65 @@ export class DesktopRuntime {
   #installationCommitted = false;
   #batchCancelled = false;
   #selectionError = false;
+  #manualEntries: Partial<Record<DesktopCliKind, string>> = {};
+  #entrySettings: Partial<Record<"piEntry" | "codexEntry" | "dshEntry", string>> = {};
+  #hermesDetection = 0;
   #detected = new Map<string, AgentInstallStatus>();
   readonly #providers: ProviderManager;
   readonly #usage: ProviderUsageCache;
+  readonly #pausedResources: HostResourceManager;
 
-  constructor(emit: (event: DesktopEvent) => void, stateDir?: string, providerPaths?: ProviderPaths, qa?: DesktopQaConfiguration) {
+  readonly #agentEnablement: AgentEnablementController;
+  readonly #extensions: ExtensionManager;
+  #legacyDshEnabled = false;
+  #legacyCodexEnabled = false;
+  #legacyPiEnabled = false;
+  #legacyClaudeEnabled = false;
+  #legacyKimiEnabled: boolean | undefined;
+  #claudeIntegrationPreference: Pick<DesktopSettings, "claudeIntegrationEnabled"> = {};
+
+  constructor(emit: (event: DesktopEvent) => void, stateDir?: string, providerPaths?: ProviderPaths, qa?: DesktopQaConfiguration,
+    private readonly agyCredentialVerifier: typeof verifyAgyConnection = verifyAgyConnection) {
     this.#emit = emit;
     this.#qa = qa;
     this.#stateDir = resolveStateDir(stateDir);
+    this.#pausedResources = new HostResourceManager({
+      stateDir: this.#stateDir,
+      desktopUiPid: process.ppid,
+      sharedServices: () => this.#sharedResourceServices(),
+      restartService: serviceId => this.#restartResourceService(serviceId),
+      terminateService: serviceId => this.#terminateResourceService(serviceId),
+    });
+    this.#agentEnablement = new AgentEnablementController(new AgentEnablementStore(this.#stateDir, async () => {
+      if (this.#qa) return {};
+      const openClaw = await readOpenClawDesktopSettings(this.#stateDir);
+      const kimi = await loadKimiCodeConfig(this.#stateDir).catch(() => undefined);
+      const keepKimi = this.#legacyKimiEnabled ?? kimi?.kimiCodeEnabled;
+      const legacyKimiKind = kimi?.kimiCodeSource === "desktop" ? KIMI_DESKTOP_KIND : KIMI_KIND;
+      return { ...(openClaw.url ? { openclaw: true } : {}), ...(keepKimi === undefined ? {} : { [legacyKimiKind]: keepKimi }), ...(this.#legacyDshEnabled ? { dsh: true } : {}), ...(this.#legacyCodexEnabled ? { codex: true } : {}), ...(this.#legacyPiEnabled ? { pi: true } : {}), ...(this.#legacyClaudeEnabled ? { claude: true } : {}) };
+    }, kind => kind !== "agy" || !this.#qa), snapshot => {
+      if (!snapshot.agents.some(row => row.kind === "dshDesktop" && row.enabled)) this.#cancelDshDesktopOpen();
+      if (!this.#agentEnablement.allows("claude")) this.#claudeIntegrationAbort?.abort();
+      if (this.#poll) this.#prepareClaudeIntegration();
+      this.#reconcileCodexRouting(snapshot.agents.some(row => (row.kind === "codex" || row.kind === "codexDesktop") && row.enabled));
+      this.#emit({ event: "agentEnablement", snapshot });
+    });
+    this.#extensions = new ExtensionManager(this.#stateDir, {
+      ...(this.#qa ? { homeDir: this.#qa.home } : {}),
+      ...(providerPaths?.codex ? { codexDir: providerPaths.codex } : {}),
+      ...(providerPaths?.pi ? { piAgentDir: providerPaths.pi } : {}),
+      ...(providerPaths?.dsh ? { dshDir: providerPaths.dsh } : {}),
+      ...(providerPaths?.claude ? { claudeDir: providerPaths.claude, claudeMcpPath: join(providerPaths.claude, "..", ".claude.json") } : {}),
+      isHermesRemote: async () => !this.#qa && (await loadHermesRemoteGatewayConfig(this.#stateDir).catch(() => undefined)) !== undefined,
+      isOpenClawRemote: async () => {
+        if (this.#qa) return false;
+        const openClaw = await readOpenClawDesktopSettings(this.#stateDir).catch(() => undefined);
+        if (!openClaw?.url) return false;
+        const parsed = URL.parse(openClaw.url);
+        return !!parsed && !["127.0.0.1", "[::1]", "localhost"].includes(parsed.hostname);
+      },
+    });
+    this.#extensions.subscribe(snapshot => this.#emit({ event: "agentExtensions", snapshot }));
     // DeepSeek Web 热加载配置文件，只有它能在有会话运行时应用配置变更；
     // 其他 Agent 的 apply 会重载自己的运行时，所以仍然要求空闲。
     const liveApply = (kind: string, liveEdit: boolean): boolean => liveEdit && kind === "dsh";
@@ -199,86 +304,337 @@ export class DesktopRuntime {
     this.#usage = new ProviderUsageCache(() => this.#providers.usageProfiles(), (profile, usage) => {
       this.#emit({ event: "providerUsageChanged", kind: profile.kind, providerId: profile.id, usage });
       void this.#service?.refreshProviderFacts();
-    });
+    }, undefined, undefined, profile => this.#providerCurrent(profile.kind));
   }
 
-  async initialize(settings: Pick<DesktopSettings, "claudeIntegrationEnabled"> = {}): Promise<unknown> {
+  async initialize(settings: Pick<DesktopSettings, "claudeIntegrationEnabled" | "dshEnabled" | "codexEnabled" | "piIntegrationEnabled" | "kimiCodeEnabled" | "agentEntryOverrides"> & { legacyClaudeEnabled?: boolean; agyAuth?: unknown } = {}): Promise<unknown> {
+    this.#legacyDshEnabled ||= settings.dshEnabled === true;
+    this.#legacyCodexEnabled ||= settings.codexEnabled === true;
+    this.#legacyPiEnabled ||= settings.piIntegrationEnabled === true;
+    this.#legacyClaudeEnabled ||= settings.legacyClaudeEnabled === true;
+    this.#legacyKimiEnabled = settings.kimiCodeEnabled;
+    const savedAgy = parseAgyAuthConfig(settings.agyAuth);
+    if (savedAgy && !this.#qa) this.#agyAuth = { ...savedAgy, apiKey: "" };
+    this.#claudeIntegrationPreference = settings;
     // 先于一切 Agent 检测：从程序坞打开的 Host 只有 launchd 的最小 PATH。
     // 登录环境是例外：之后的每一次 Agent 检测和启动都依赖它，必须先就位。
     if (!this.#qa) {
       await adoptLoginShellEnvironment(line => this.log(line));
       await adoptWindowsEnvironment();
+      this.#providers.kimiHome = (await loadKimiCodeConfig(this.#stateDir).catch(() => undefined))?.kimiCodeHome;
     }
+    this.#applyAgentOverrides(settings.agentEntryOverrides);
     // DMG / portable installs have no installer hook. Registration runs in the background (HOST-PREP-04):
     // it may run four `claude` commands, and the desktop must not look frozen meanwhile.
+    const enablement = await this.readAgentEnablement().catch(() => { this.log("无法读取 Agent 启用设置"); return null; });
+    const agentExtensions = await this.readExtensions().catch(() => { this.log("无法读取扩展设置"); return null; });
     this.#ensureClaudeIntegration(settings);
     this.#scheduleClaudeDetection();
     const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
-    // HOST-PREP-06: routing binds a port and rewrites Codex configuration; it has no time limit, so it
-    // no longer holds initialization. Codex launches wait for it; a failure stays visible in the log.
-    this.#routing = this.#providers.startRouting()
-      .catch(error => { this.log(error instanceof ProviderError ? error.message : "Codex local routing could not start; check its port and settings"); });
     this.#poll = setInterval(() => this.status(), 2_000);
     this.#poll.unref();
     this.#usage.start();
     const devices = (await loadDeviceStore(this.#stateDir)).devices.filter(d => !d.revoked).map(d => ({ deviceId: d.deviceId, label: d.label, createdAt: d.createdAt }));
-    return { hostId: identity.hostId, hostName: identity.hostName, hostPub: toBase64Url(identity.publicRaw), stateDir: this.#stateDir, devices, nodeVersion: process.version,
+    const kimi = await this.#kimiCodeConfig();
+    return { kimiCodeSupported: !this.#qa, kimiCodeDefaultSource: kimi?.kimiCodeSource ?? "web",
+      kimiDesktopSupported: !this.#qa && supportsKimiDesktop, hostId: identity.hostId, hostName: identity.hostName, hostPub: toBase64Url(identity.publicRaw), stateDir: resolve(this.#stateDir), devices, nodeVersion: process.version,
+      agentEnablement: enablement, ...(agentExtensions ? { agentExtensions } : {}), agentVersionRequirements,
+      ...(!this.#qa && (process.platform === "darwin" || process.platform === "win32")
+        ? { openCodeTuiTabsEnabled: await openCodeTuiTabsInstalled().catch(() => false) } : {}),
+      agySetup: await this.agySetupInfo(),
+      ...(this.#qa ? {} : { openClaw: await readOpenClawDesktopSettings(this.#stateDir) }),
+      ...(this.#qa ? {} : { hermesRemote: await readHermesRemoteGatewaySettings(this.#stateDir) }),
       appDownloadQr: await QRCode.toDataURL(APP_DOWNLOAD_URL, { width: 320, margin: 2 }),
       iosAppDownloadQr: await QRCode.toDataURL(IOS_APP_DOWNLOAD_URL, { width: 320, margin: 2 }) };
   }
 
+  #reconcileCodexRouting(wanted: boolean): void {
+    if (this.#qa || this.#routingWanted === wanted) return;
+    this.#routingWanted = wanted;
+    this.#routing = this.#routing.then(() => wanted ? this.#providers.startRouting() : this.#providers.closeRouting())
+      .catch(error => { this.log(error instanceof ProviderError ? error.message : "无法更新 Codex 本地路由"); });
+  }
+
+  #agyEnvironmentKey(): string | undefined { return this.#qa ? undefined : agyEnvironmentKey(); }
+  #agyAuthConfig(): AgyAuthConfig {
+    const key = this.#agyEnvironmentKey();
+    return key ? { ...DEFAULT_AGY_AUTH, authMethod: "gemini-api-key", apiKey: key } : this.#agyAuth;
+  }
+  #agyHasCredential(): boolean {
+    return !this.#qa && (!!this.#agyEnvironmentKey() || this.#agyVerified);
+  }
+  #agyAuthenticationMethod(): "native_oauth" | "api_key" | "none" | "unknown" {
+    if (!this.#agyHasCredential()) return "none";
+    const auth = this.#agyAuthConfig();
+    if (agyUsesGoogle(auth.authMethod)) return "native_oauth";
+    if (auth.apiKey) return "api_key";
+    return "unknown"; // ADC is not an API key and its source is not inspected.
+  }
+
+  async agySetupInfo() {
+    const { authMethod, gcpProject, gcpLocation } = this.#agyAuthConfig();
+    const source = this.#qa ? "unsupported" : this.#agyEnvironmentKey() ? "environment" : this.#agyVerified ? "saved" : "none";
+    return { source, authMethod, gcpProject, gcpLocation, requiredVersion: AGY_VERSION, installed: !this.#qa && await findAgy() };
+  }
+
+  #assertAgySetupEditable(): void {
+    this.#agySetupAbort.signal.throwIfAborted();
+    if (this.#qa || this.#agyEnvironmentKey()) throw new Error("当前无法更改 Antigravity CLI 认证");
+  }
+
+  // Qt commits the API key to its OS vault only after this probe, then applies it over private stdio.
+  async checkAgyCredential(candidate: unknown) {
+    this.#assertAgySetupEditable();
+    const auth = parseAgyAuthConfig(candidate);
+    if (!auth || agyUsesGoogle(auth.authMethod) || agyAuthIssue(auth)) return { verification: "invalid" };
+    return { verification: await this.agyCredentialVerifier(auth, { signal: this.#agySetupAbort.signal }) };
+  }
+
+  async applyAgyCredential(value: unknown) {
+    this.#assertAgySetupEditable();
+    const auth = value === null ? { ...DEFAULT_AGY_AUTH } : parseAgyAuthConfig(value);
+    if (!auth || (value !== null && (agyUsesGoogle(auth.authMethod) || agyAuthIssue(auth)))) throw new Error("Antigravity CLI 认证设置无效");
+    await this.cancelAgyLogin();
+    const previous = this.#agyAuth;
+    this.#agyAuth = auth;
+    this.#agyVerified = value !== null;
+    if (previous.authMethod !== auth.authMethod || previous.apiKey !== auth.apiKey ||
+        previous.gcpProject !== auth.gcpProject || previous.gcpLocation !== auth.gcpLocation) await this.#service?.refreshAgyConnection();
+    await this.#service?.refreshProviderFacts();
+    return this.agySetupInfo();
+  }
+
+  async #requireAgyDisabled(): Promise<void> {
+    if ((await this.readAgentEnablement()).agents.some(row => row.kind === "agy" && row.enabled)) {
+      throw new Error("请先在 Host 本机停用 Antigravity CLI");
+    }
+  }
+
+  async startAgyLogin(value?: unknown) {
+    this.#assertAgySetupEditable();
+    if (this.#agyLogin) throw new Error("Antigravity 登录流程已在进行");
+    const auth = value === undefined ? this.#agyAuth : parseAgyAuthConfig(value);
+    if (!auth || !agyUsesGoogle(auth.authMethod) || agyAuthIssue(auth)) throw new Error("Google 登录设置无效");
+    const login: AgyLoginAttempt = { auth, abort: new AbortController() };
+    this.#agyLogin = login;
+    const signal = AbortSignal.any([login.abort.signal, this.#agySetupAbort.signal]);
+    try {
+      await this.#requireAgyDisabled();
+      signal.throwIfAborted();
+      if (auth.authMethod === "oauth-business") {
+        await signInAgyEnterprise(this.#stateDir, auth, { signal, onAuthorizationUrl: authorizationUrl => {
+          signal.throwIfAborted();
+          if (this.#agyLogin === login) this.#emit({ event: "agyLoginUrl", authorizationUrl, authMethod: auth.authMethod });
+        } });
+        return this.#finishAgyLogin(auth, signal);
+      }
+      login.code = await startAgyPersonalLogin(this.#stateDir, auth, { signal });
+      signal.throwIfAborted();
+      return { authorizationUrl: login.code.authorizationUrl };
+    } finally {
+      if (this.#agyLogin === login && (!login.code || signal.aborted)) this.#agyLogin = undefined;
+    }
+  }
+
+  async #finishAgyLogin(auth: AgyAuthConfig, signal: AbortSignal) {
+    signal.throwIfAborted();
+    this.#agyAuth = auth;
+    this.#agyVerified = true;
+    await this.#service?.refreshProviderFacts();
+    return { ...(await this.agySetupInfo()), verification: "verified" };
+  }
+
+  async completeAgyLogin(code: unknown) {
+    const login = this.#agyLogin;
+    if (!login?.code || login.completing) throw new Error("没有待完成的 Antigravity 登录");
+    login.completing = true;
+    const signal = AbortSignal.any([login.abort.signal, this.#agySetupAbort.signal]);
+    try {
+      await login.code.complete(code);
+      if (await this.agyCredentialVerifier(login.auth, { signal, stateDir: this.#stateDir }) !== "verified") {
+        throw new Error("Antigravity CLI 未确认已登录，请重新检测");
+      }
+      return await this.#finishAgyLogin(login.auth, signal);
+    } finally { if (this.#agyLogin === login) this.#agyLogin = undefined; }
+  }
+
+  async cancelAgyLogin() {
+    const login = this.#agyLogin;
+    if (!login) return;
+    login.abort.abort();
+    try { await login.code?.cancel(); }
+    finally { if (this.#agyLogin === login) this.#agyLogin = undefined; }
+  }
+
+  async logoutAgyGoogle() {
+    this.#assertAgySetupEditable();
+    if (this.#agyLogin) throw new Error("请先取消进行中的登录");
+    await this.#requireAgyDisabled();
+    const auth = this.#agyAuth;
+    await signOutAgyGoogle(this.#stateDir, auth, { signal: this.#agySetupAbort.signal });
+    this.#agyVerified = false;
+    await this.#service?.refreshProviderFacts();
+    return this.agySetupInfo();
+  }
+
+  async retryAgyCredential() {
+    if (this.#qa || this.#agyLogin) throw new Error("Antigravity CLI 设置不可用");
+    const auth = this.#agyAuthConfig();
+    const live = agyUsesGoogle(auth.authMethod) ? await this.#service?.retryAgyConnection() : undefined;
+    const verification = live === undefined
+      ? await this.agyCredentialVerifier(auth, { signal: this.#agySetupAbort.signal, stateDir: this.#stateDir })
+      : live ? "verified" : "unavailable";
+    this.#agySetupAbort.signal.throwIfAborted();
+    if (agyUsesGoogle(auth.authMethod)) this.#agyVerified = verification === "verified";
+    if (verification === "verified" && !agyUsesGoogle(auth.authMethod)) void this.#service?.retryAgyConnection();
+    else if (verification === "rejected") await this.#service?.refreshAgyConnection();
+    await this.#service?.refreshProviderFacts();
+    return { ...(await this.agySetupInfo()), verification };
+  }
+
+  cancelAgySetup(): void {
+    this.#agySetupAbort.abort();
+    this.#agySetupCleanup ??= this.cancelAgyLogin().catch(() => this.log("Antigravity 登录清理失败"));
+  }
+
+  async readAgentEnablement(): Promise<AgentEnablementSnapshot> {
+    if (!this.#qa) {
+      const config = await this.#kimiCodeConfig();
+      await this.#agentEnablement.migrateChoices(choices => {
+        // Only rewrite the old single-toggle Desktop selection. A no-op read must not
+        // advance the shared Agent revision or turn an otherwise-off Host into a write.
+        if (config?.kimiCodeSource !== "desktop" || choices[KIMI_KIND] !== true || Object.hasOwn(choices, KIMI_DESKTOP_KIND)) return { ...choices };
+        return { ...choices, [KIMI_KIND]: false, [KIMI_DESKTOP_KIND]: true };
+      });
+    }
+    return await this.#agentEnablement.read();
+  }
+
+  async setAgentEnablement(input: unknown, scoped = false): Promise<AgentEnablementResult | { status: "review"; review: AgentDisableReview }> {
+    const choice = AgentEnablementChoiceSchema.extend({ kind: AgentKindSchema }).safeParse(input);
+    if (!choice.success) throw new Error("此 Agent 暂不支持启用设置");
+    try {
+      if (choice.data.review !== undefined && !scoped) throw new Error("Unnegotiated Agent review");
+      const credentialAvailable = () => choice.data.kind !== "agy" || !choice.data.enabled || this.#agyHasCredential();
+      if (!credentialAvailable()) throw new Error("请先在 Host 本机完成 Antigravity CLI 设置");
+      return await this.#agentEnablement.set(choice.data, credentialAvailable,
+        (kind, revision, review) => this.#service?.verifyAgentDisable(kind, revision, review), scoped);
+    } catch (error) {
+      if (error instanceof Error && error.message === "请先在 Host 本机完成 Antigravity CLI 设置") throw error;
+      if (error instanceof AgentDisableConfirmationRequired) {
+        if (scoped) return { status: "review", review: error.review };
+        throw error;
+      }
+      throw new Error("无法保存 Agent 设置，请检查 Host 状态目录权限");
+    }
+  }
+
+  async setAgentEnablementBatch(input: unknown): Promise<AgentEnablementResult | { status: "review"; reviews: AgentDisableReview[] }> {
+    try {
+      const batch = input && typeof input === "object" ? input as { kinds?: unknown; enabled?: unknown } : {};
+      const includesAgy = Array.isArray(batch.kinds) && batch.kinds.includes("agy");
+      const credentialAvailable = () => !includesAgy || batch.enabled !== true || this.#agyHasCredential();
+      if (!credentialAvailable()) throw new Error("请先在 Host 本机完成 Antigravity CLI 设置");
+      return await this.#agentEnablement.setBatch(input,
+        (kind, revision, scope) => this.#service?.reviewAgentDisable(kind, revision, scope), credentialAvailable);
+    } catch (error) {
+      if (error instanceof Error && error.message === "请先在 Host 本机完成 Antigravity CLI 设置") throw error;
+      if (error instanceof AgentBatchConfirmationRequired) return { status: "review", reviews: error.reviews };
+      throw new Error("无法保存 Agent 设置，请检查 Host 状态目录权限");
+    }
+  }
+
+  async saveOpenClaw(url: unknown, token: unknown, access?: unknown, clearToken?: unknown, auth?: unknown): Promise<Awaited<ReturnType<typeof saveOpenClawDesktopSettings>>> {
+    if (this.#qa) throw new Error("QA Host 不修改 OpenClaw 配置");
+    try { return await saveOpenClawDesktopSettings(this.#stateDir, url, token, process.env, { access, clearToken, auth }); }
+    catch (error) {
+      // Filesystem diagnostics can contain paths; expose only the safe validation messages.
+      if (error instanceof Error && !("code" in error)) throw error;
+      throw new Error("无法保存 OpenClaw 配置，请检查 Host 状态目录权限");
+    }
+  }
+
+  async readOpenClawNativeSettings() { return this.#openClawNative.read(); }
+  async applyOpenClawNativeSettings(ticket: unknown, changes: unknown) { return this.#openClawNative.apply(ticket, changes); }
+
+  async saveHermesRemote(host: unknown, port: unknown, profile: unknown): Promise<Awaited<ReturnType<typeof saveHermesRemoteGatewaySettings>>> {
+    if (this.#qa) throw new Error("QA Host 不修改 Hermes Gateway 配置");
+    try { return await saveHermesRemoteGatewaySettings(this.#stateDir, host, port, profile); }
+    catch (error) {
+      if (error instanceof Error && !("code" in error)) throw error;
+      throw new Error("无法保存 Hermes SSH 配置，请检查 Host 状态目录权限");
+    }
+  }
+
+  async #kimiCodeConfig() {
+    if (this.#qa) return undefined;
+    return await loadKimiCodeConfig(this.#stateDir).catch(() => {
+      this.log("Kimi Code Web: 无法读取本地接入配置");
+      return undefined;
+    });
+  }
+
   #managedRoot(): string { return agentInstallRoot(); }
-  async #environment(settings?: Partial<DesktopSettings>): Promise<void> {
-    if (!this.#qa && settings?.dshWebUrl?.trim()) process.env.ORBIS_DSH_WEB_URL = validateDshWebUrl(settings.dshWebUrl.trim()); else delete process.env.ORBIS_DSH_WEB_URL;
+  #applyAgentOverrides(overrides?: DesktopSettings["agentEntryOverrides"]): void {
+    if (overrides === undefined || overrides === null || typeof overrides !== "object") return;
+    for (const kind of desktopCliKinds) {
+      const entry = overrides[kind];
+      if (typeof entry !== "string") continue;
+      if (entry) this.#manualEntries[kind] = entry; else delete this.#manualEntries[kind];
+      if (kind === "claude" || kind === "hermes") {
+        const key = `ORBIS_${kind.toUpperCase()}_ENTRY`;
+        if (entry) process.env[key] = entry; else delete process.env[key];
+      }
+    }
+  }
+
+  async #environment(settings?: Partial<DesktopSettings>, only?: "pi" | "codex" | "dsh") {
+    if (only === undefined || only === "dsh") {
+      if (!this.#qa && settings?.dshWebUrl?.trim()) process.env.ORBIS_DSH_WEB_URL = validateDshWebUrl(settings.dshWebUrl.trim());
+      else if (this.#qa || settings !== undefined) delete process.env.ORBIS_DSH_WEB_URL;
+    }
+    this.#applyAgentOverrides(settings?.agentEntryOverrides);
     const managed = this.#managedRoot();
+    const leases = new Map((["pi", "codex", "dsh"] as const).map(kind => [kind, this.#agentEnablement.lease(kind)]));
+    const current = (kind: "pi" | "codex" | "dsh") => (only === undefined || only === kind) && leases.get(kind)?.isCurrent() === true;
     let selectedCodex: string | undefined;
-    try { selectedCodex = await readCodexSelection(); this.#selectionError = false; }
-    catch { this.#selectionError = true; this.log("Codex 版本选择记录不可读，请在 Agent 页修复终端接入"); }
-    for (const kind of ["pi", "codex", "dsh"] as const) {
-      const configured = settings?.[`${kind}Entry`];
+    try { if (current("codex")) { selectedCodex = await readCodexSelection(); if (current("codex")) this.#selectionError = false; } }
+    catch { if (current("codex")) { this.#selectionError = true; this.log("Codex 版本选择记录不可读，请在 Agent 页修复终端接入"); } }
+    const kinds = ["pi", "codex", "dsh"] as const;
+    // Check user launchers before appending the private installation directory to PATH.
+    const discoveryEnv = { ...process.env, PATH: (process.env.PATH ?? process.env.Path ?? "").split(delimiter).filter(dir => dir !== managed).join(delimiter) };
+    const copiesByKind = await Promise.all(kinds.map(async kind => {
+      const key = `${kind}Entry` as const;
+      if (typeof settings?.[key] === "string") this.#entrySettings[key] = settings[key];
+      const isCurrent = () => current(kind);
+      if (!isCurrent()) return { kind, entry: undefined, userCopies: [], isCurrent };
+      const configured = this.#entrySettings[key];
+      const userCopies = await findAgentCopies(kind, discoveryEnv);
       let active: string | undefined;
       try { active = await activeManagedEntry(kind, managed); }
       catch { this.log(`${kind} 安装记录不可读，请检查文件权限和 installations.json`); }
-      // 入口由 Orbis 自己维护（安装、激活和终端共享记录写回），不再由用户指定；
-      // 记录随时可能先于目录失效，所以按优先级挑第一个仍然存在的入口，
-      // 全部失效时交给下面的自动检测，而不是把一个死路径当成“已安装但无法运行”。
-      const shared = kind === "codex" ? selectedCodex : undefined;
-      const ordered = configured && installationSource(configured, managed) !== "managed"
-        ? [configured, active, shared]
-        : [active, shared, configured];
-      // 用户自己装的 Pi 优先：终端里敲 `pi` 跑的是它，扩展登记的也是它的配置，Host 不能另用一份。
-      // Host 自己的安装只在用户没有 Pi 时才派上用场。
-      if (kind === "pi") {
-        const userEntry = (await findAgentCopies("pi", process.env))[0]?.entry;
-        if (configured && installationSource(configured, managed) !== "managed") ordered.splice(1, 0, userEntry);
-        else ordered.unshift(userEntry);
-      }
-      // An explicit external choice must report its own failure, not silently
-      // select another installation. Managed records may still expire after cleanup.
-      const entry = kind !== "codex" && configured && installationSource(configured, managed) !== "managed" ? configured : await firstExisting(ordered);
+      // Explicit external paths remain authoritative even if broken. Otherwise prefer
+      // the user's launcher, then fall back to a managed or legacy selected copy.
+      const entry = this.#manualEntries[kind] || (configured && installationSource(configured, managed) !== "managed" ? configured
+        : userCopies[0]?.entry ?? await firstExisting([active, configured, kind === "codex" ? selectedCodex : undefined]));
+      return { kind, entry, userCopies, isCurrent };
+    }));
+    for (const { kind, entry, isCurrent } of copiesByKind) {
+      if (!isCurrent()) continue;
       const key = `ORBIS_${kind.toUpperCase()}_ENTRY`;
       if (entry) process.env[key] = entry; else delete process.env[key];
-      if (kind === "codex" && entry && entry !== selectedCodex) await this.#syncCodexSelection(entry);
+      if (kind === "codex" && entry && entry !== selectedCodex && !this.#selectionError) await this.#syncCodexSelection(entry);
     }
-    const searchPath = process.env.PATH ?? process.env.Path ?? "";
-    const legacyNpm = process.env.APPDATA ? join(process.env.APPDATA, "npm") : "";
-    const roots = searchPath.split(delimiter);
-    if (legacyNpm && !roots.includes(legacyNpm)) roots.push(legacyNpm);
-    if (!roots.includes(managed)) roots.push(managed);
-    // Host 的运行时目录不是 Agent 安装位置：只认用户自己装的和用户在 Host 里主动安装的副本。
-    process.env.PATH = roots.join(delimiter);
-    // Detection, updates and session startup must target the same copy, including a broken default.
-    for (const kind of ["pi", "codex", "dsh"] as const) {
-      const key = `ORBIS_${kind.toUpperCase()}_ENTRY`;
-      if (!process.env[key]) {
-        const entry = (await findAgentCopies(kind, process.env))[0]?.entry;
-        if (entry) process.env[key] = entry;
-      }
+    const roots = discoveryEnv.PATH.split(delimiter);
+    if (process.env.APPDATA) {
+      const legacyNpm = join(process.env.APPDATA, "npm");
+      if (!roots.includes(legacyNpm)) roots.push(legacyNpm);
     }
-    if (process.env.ORBIS_CODEX_ENTRY && !selectedCodex && !this.#selectionError) await this.#syncCodexSelection(process.env.ORBIS_CODEX_ENTRY);
+    process.env.PATH = [...roots, managed].join(delimiter);
     process.env.ORBIS_ENABLED = "true";
     process.env.ORBIS_RELAY_URL = "ws://127.0.0.1";
     process.env.ORBIS_RUNTIME_CREDENTIAL = "loopback-only";
+    return copiesByKind;
   }
 
   async #syncCodexSelection(entry: string): Promise<void> {
@@ -300,31 +656,40 @@ export class DesktopRuntime {
 
   async detect(settings?: Partial<DesktopSettings>, checkLatest = false): Promise<AgentInstallStatus[]> {
     if (!this.#qa) await adoptWindowsEnvironment();
-    await this.#environment(settings);
+    await this.readAgentEnablement();
+    const resolved = await this.#environment(settings);
+    this.#publishCodexDesktopRecovery();
     this.#scheduleClaudeDetection();
+    void this.#detectHermes().catch(() => this.log("检测 Hermes Agent 失败"));
     if (checkLatest) this.#scheduleClaudeLatestCheck();
     const managed = this.#managedRoot();
-    return Promise.all((["pi", "codex", "dsh"] as const).map(async (kind) => {
-      const copies = await findAgentCopies(kind, process.env);
-      const entry = process.env[`ORBIS_${kind.toUpperCase()}_ENTRY`] ?? copies[0]?.entry;
+    return Promise.all(resolved.map(async ({ kind, entry, userCopies, isCurrent }): Promise<AgentInstallStatus & { path?: string; connected?: boolean; cliIssue?: string }> => {
+      const disabledStatus = async (): Promise<AgentInstallStatus> => {
+        if (!this.#agentEnablement.allows(kind)) this.#detected.delete(kind);
+        const desktopKind = kind === "dsh" ? "dshDesktop" : kind === "codex" ? "codexDesktop" : undefined;
+        const desktopLease = desktopKind === undefined ? undefined : this.#agentEnablement.lease(desktopKind);
+        const desktopInstalled = !this.#qa && desktopLease !== undefined && (kind === "dsh"
+          ? await new DshDesktopLifecycle({ stateDir: this.#stateDir }).isInstalled()
+          : await new CodexDesktopLifecycle().isInstalled()) && desktopLease.isCurrent();
+        return { kind, package: agentPackages[kind], installed: false, installedButBroken: false, updateAvailable: false,
+          installationSource: "unknown", installations: [], copies: [], desktopInstalled };
+      };
+      if (!isCurrent()) return disabledStatus();
       const local: LocalAgent = { installed: false, installedButBroken: false, ...(entry ? { entry } : {}) };
       try {
         if (entry) {
-          const cli = kind === "codex" ? codexCommandForEntry(entry) : await agentCommandForEntry(entry);
-          const invocation = agentInvocation(cli, ["--version"]);
-          const { stdout, stderr } = await execute(invocation.command, invocation.args, { timeout: 10_000, windowsHide: true, maxBuffer: 64_000,
-            ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
-          const version = extractAgentVersion(stdout + "\n" + stderr);
-          if (!version) throw new Error("no version");
-          local.installed = true; local.version = version;
+          local.version = await this.#probeAgentVersion(kind, entry);
+          local.installed = true;
         }
       } catch {
         local.installedButBroken = true;
         local.error = "发现安装但无法运行，请检查原有启动命令及其运行环境，或重新安装修复";
       }
+      if (!isCurrent()) return disabledStatus();
       let status: AgentInstallStatus;
       try { status = await queryAgentStatus(kind, managed, local, checkLatest); }
       catch { status = { ...local, kind, package: "", installationSource: installationSource(entry, managed), updateAvailable: false, installations: [], copies: [], error: "Agent 安装记录不可读，请检查文件权限和 installations.json" }; }
+      if (!isCurrent()) return disabledStatus();
       if (!checkLatest) {
         const previous = this.#detected.get(kind);
         if (previous?.latestVersion) {
@@ -335,11 +700,12 @@ export class DesktopRuntime {
           if (recommended === previous.latestVersion) delete status.compatibilityNote;
         }
       }
-      status.copies = copies;
+      status.copies = userCopies;
       if (kind === "pi") {
         let managedEntry: string | undefined;
         try { managedEntry = await activeManagedEntry("pi", managed); } catch { managedEntry = undefined; }
         const context = { managedEntry, usingManaged: entry !== undefined && installationSource(entry, managed) === "managed" };
+        if (!isCurrent()) return disabledStatus();
         const runtime = this.#packagedRuntime();
         try {
           if (!this.#qa && runtime !== undefined && process.platform === "win32") await syncWindowsPiCommand({ ...context, runtimeRoot: runtime.root, managedRoot: managed });
@@ -351,40 +717,49 @@ export class DesktopRuntime {
       }
       if (kind === "dsh") {
         // DeepSeek Desktop is its own entry: installing it registers no dsh command (ADR-0076 F01).
-        status.desktopInstalled = !this.#qa && await new DshDesktopLifecycle({ stateDir: this.#stateDir }).isInstalled();
+        status.desktopInstalled = !this.#qa && this.#agentEnablement.allows("dshDesktop") && await new DshDesktopLifecycle({ stateDir: this.#stateDir }).isInstalled();
       }
       if (kind === "codex") {
         // 桌面版自带 CLI，是否装了 npm 版 codex 与能否接入桌面版无关。
-        status.desktopInstalled = !this.#qa && await new CodexDesktopLifecycle().isInstalled();
+        status.desktopInstalled = !this.#qa && this.#agentEnablement.allows("codexDesktop") && await new CodexDesktopLifecycle().isInstalled();
         const runtimeRoot = fileURLToPath(new URL("../../../", import.meta.url));
+        if (!isCurrent()) return disabledStatus();
         const shim = await codexShimStatus(runtimeRoot);
+        if (!isCurrent()) return disabledStatus();
         status = { ...status, terminalIntegration: this.#selectionError ? "repair" : shim.state,
           terminalIntegrationDetail: this.#selectionError ? "版本选择未同步" : shim.detail,
           terminalNeedsElevation: shim.needsElevation === true };
         if (local.installed && entry) {
           try {
             const command = codexCommandForEntry(entry);
-            const [cli, server] = await Promise.all([
-              execute(command.command, [...command.prefixArgs, "--help"], { timeout: 10_000, windowsHide: true, maxBuffer: 64_000 }),
-              execute(command.command, [...command.prefixArgs, "app-server", "--help"], { timeout: 10_000, windowsHide: true, maxBuffer: 64_000 }),
-            ]);
+            const help = (args: string[]) => {
+              const invocation = agentInvocation(command, args);
+              return execute(invocation.command, invocation.args, { timeout: 10_000, windowsHide: true, maxBuffer: 64_000,
+                ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
+            };
+            const [cli, server] = await Promise.all([help(["--help"]), help(["app-server", "--help"])]);
             status.terminalCompatible = /--remote\b/u.test(cli.stdout + cli.stderr) && /--listen\b/u.test(server.stdout + server.stderr);
           } catch { status.terminalCompatible = false; }
         }
         // 终端接入默认启用：Host 真的在跑（用户在用它）且 Codex 兼容时静默装好 shim，
         // 不再让普通用户看到“终端接入”这个概念。需要提权的系统 PATH 冲突不在这里弹 UAC。
+        if (!isCurrent()) return disabledStatus();
         if (!this.#qa && entry !== undefined && shouldAutoEnableCodexTerminal({ platform: process.platform, hostRunning: this.#desired !== undefined,
-          installed: local.installed, compatible: status.terminalCompatible, state: shim.state, needsElevation: shim.needsElevation })) {
+          installed: local.installed && this.#agentEnablement.allows("codex"), compatible: status.terminalCompatible, state: shim.state, needsElevation: shim.needsElevation })) {
           await this.#autoEnableCodexTerminal(runtimeRoot, entry);
         }
       }
+      if (!isCurrent()) return disabledStatus();
+      const cliIssue = !local.installed ? (local.installedButBroken ? "unrunnable" : "missing")
+        : kind === "codex" && status.terminalCompatible === false ? "unsupported" : "";
       this.#detected.set(kind, status);
       this.#service?.refreshHostFacts();
-      return { ...status, path: local.entry, connected: kind === "pi" ? (this.#service?.localRuntimes.length ?? 0) > 0 : kind === "dsh" ? this.#dshRuntime?.isReady() ?? false : this.#codexRuntime?.isReady() ?? false };
+      return { ...status, cliIssue, ...(local.entry === undefined ? {} : { path: local.entry }), connected: kind === "pi" ? (this.#service?.localRuntimes.length ?? 0) > 0 : kind === "dsh" ? this.#dshRuntime?.isReady() ?? false : this.#codexRuntime?.isReady() ?? false };
     }));
   }
 
   #scheduleClaudeDetection(): void {
+    if (!this.#agentEnablement.allows("claude")) return;
     // CLAUDE-MODS-MIN-03: optional native version I/O must not delay unrelated
     // Host initialization or Agent discovery. Concurrent refreshes share one read.
     this.#claudeDetection ??= this.#detectClaude()
@@ -399,6 +774,7 @@ export class DesktopRuntime {
   }
 
   #scheduleClaudeLatestCheck(): void {
+    if (!this.#agentEnablement.allows("claude")) return;
     if (this.#claudeLatestCheck) return;
     this.#claudeLatest = { ...this.#claudeLatest, latestChecking: true };
     this.#emitClaudeStatus();
@@ -416,7 +792,7 @@ export class DesktopRuntime {
     // Claude uses its native installer and settings, outside the managed npm Agents.
     const cli = await findClaudeExecutable(process.env);
     const status = { event: "claudeStatus", installed: cli !== undefined, minimumVersion: CLAUDE_MIN_VERSION };
-    if (!cli) { this.#emitClaudeStatus({ ...status, compatible: false }); return; }
+    if (!cli) { this.#emitClaudeStatus({ ...status, compatible: false, cliIssue: "missing" }); return; }
     // 已找到可执行文件，但版本还没读回来：仍是“检测中”，不能先报一个“不兼容”。
     this.#emitClaudeStatus({ ...status, compatible: false, detecting: true });
     try {
@@ -424,8 +800,36 @@ export class DesktopRuntime {
       const error = claudeVersionRequirement(version);
       this.#emitClaudeStatus({ ...status, version, compatible: error === undefined, ...(error ? { error } : {}) });
     } catch (error) {
-      this.#emitClaudeStatus({ ...status, compatible: false, error: error instanceof Error ? error.message : String(error) });
+      this.#emitClaudeStatus({ ...status, compatible: false, cliIssue: "unrunnable", error: error instanceof Error ? error.message : String(error) });
     }
+  }
+
+  async #detectHermes(): Promise<void> {
+    if (this.#qa) return;
+    const lease = this.#agentEnablement.lease("hermes");
+    if (!lease) return;
+    const generation = ++this.#hermesDetection;
+    const current = () => lease.isCurrent() && generation === this.#hermesDetection;
+    const emit = (facts: Omit<DesktopEvent, "event">) => {
+      if (current()) this.#emit({ event: "hermesCli", ...facts });
+    };
+    try {
+      const remote = await loadHermesRemoteGatewayConfig(this.#stateDir);
+      if (!current()) return;
+      if (remote) { emit({ installed: true, version: "SSH 远程", remote: true }); return; }
+    } catch {
+      if (current()) emit({ installed: false, cliIssue: "unrunnable", remote: true });
+      return;
+    }
+    const env = { ...process.env };
+    emit({ detecting: true });
+    const entry = env.ORBIS_HERMES_ENTRY || (await findExternalAgentEntries("hermes", env))[0]?.entry;
+    if (!current()) return;
+    if (!entry) { emit({ installed: false, cliIssue: "missing" }); return; }
+    try {
+      const version = await this.#probeAgentVersion("hermes", entry, env);
+      emit({ installed: true, version });
+    } catch { emit({ installed: false, cliIssue: "unrunnable" }); }
   }
 
   /**
@@ -475,6 +879,7 @@ export class DesktopRuntime {
     if (this.#qa) throw new Error("QA Host 不修改系统终端命令");
     if (process.platform !== "darwin") throw new Error("Windows 会自动维护 pi 命令");
     if (action === "install") {
+      await this.#requireAgentEnabled("pi");
       const runtime = this.#packagedRuntime();
       if (runtime === undefined) throw new Error("开发运行时不安装 pi 命令");
       await installMacPiCommand(runtime.node, this.#managedRoot());
@@ -489,6 +894,7 @@ export class DesktopRuntime {
 
   async setPiIntegration(enabled: boolean): Promise<void> {
     if (this.#qa) throw new Error("QA Host 不修改全局 Pi 集成");
+    if (enabled) await this.#requireAgentEnabled("pi");
     if (process.platform !== "darwin") throw new Error("Pi 集成开关仅用于 macOS；Windows 由安装器维护");
     const extensionDir = fileURLToPath(new URL("../../pi-extension/", import.meta.url));
     if (!extensionDir.includes(".app/Contents/Resources/runtime/")) {
@@ -503,6 +909,7 @@ export class DesktopRuntime {
 
   async setClaudeIntegration(enabled: boolean, allowMissing = false, signal?: AbortSignal): Promise<void> {
     if (this.#qa) throw new Error("QA Host 不修改全局 Claude 集成");
+    if (enabled) await this.#requireAgentEnabled("claude");
     const pluginDir = fileURLToPath(new URL("../../claude-mod/", import.meta.url));
     if (!/[\\/]runtime[\\/]packages[\\/]claude-mod[\\/]?$/u.test(pluginDir)) {
       this.log("开发运行时不改动 Claude Code 配置；打包后的 Orbis Host 才会登记 Claude Code 插件");
@@ -523,7 +930,9 @@ export class DesktopRuntime {
    * run the same `claude plugin` commands, which must not interleave.
    */
   async configureClaudeIntegration(enabled: boolean): Promise<void> {
+    this.#claudeIntegrationPreference = { claudeIntegrationEnabled: enabled };
     if (enabled) {
+      await this.#requireAgentEnabled("claude");
       await this.#claudeIntegrationTask;
       if (this.#claudeIntegrationInstalled) return;
     } else {
@@ -540,7 +949,7 @@ export class DesktopRuntime {
    * command must not prevent the Host from opening or connecting; the result is reported as an event.
    */
   #ensureClaudeIntegration(settings: Pick<DesktopSettings, "claudeIntegrationEnabled">): void {
-    if (this.#qa || settings.claudeIntegrationEnabled === false || this.#claudeIntegrationInstalled || this.#claudeIntegrationTask !== undefined) return;
+    if (this.#qa || !this.#agentEnablement.allows("claude") || settings.claudeIntegrationEnabled === false || this.#claudeIntegrationInstalled || this.#claudeIntegrationTask !== undefined) return;
     const abort = this.#claudeIntegrationAbort = new AbortController();
     this.#emit({ event: "preparation", kind: "claude", state: "preparing" });
     const task: Promise<void> = this.setClaudeIntegration(true, true, abort.signal).then(() => {
@@ -587,12 +996,12 @@ export class DesktopRuntime {
     if (this.#desired) throw new Error("Host 已在运行，请先暂停连接");
     await this.#checkExistingHost();
     if (this.#installation) throw new Error("请等待 Agent 安装完成或取消后再启动 Host");
+    this.#legacyDshEnabled ||= settings.dshEnabled === true;
+    this.#legacyCodexEnabled ||= settings.codexEnabled === true;
+    this.#legacyKimiEnabled ??= settings.kimiCodeEnabled;
+    await this.readAgentEnablement();
     await this.#environment(settings);
-    if (!this.#qa && process.platform === "darwin" && settings.piIntegrationEnabled !== false) {
-      // 失败不阻止 Host 启动：最坏只是终端里的 Pi 连不上，Host 打开的 Pi 仍带着扩展。
-      await this.setPiIntegration(true).catch(error => this.log(`登记 Pi 扩展失败：${error instanceof Error ? error.message : String(error)}`));
-    }
-    this.#ensureClaudeIntegration(settings);
+    this.#claudeIntegrationPreference = settings;
     if (generation !== this.#lifecycleGeneration) return;
     this.#desired = settings;
     this.#attempt = 0;
@@ -624,50 +1033,47 @@ export class DesktopRuntime {
 
       // Codex Desktop is independent of the optional terminal backend. The Host only opens
       // it after an App session request; an already attached instance is reused by the lifecycle.
-      const wrapper = resolveCodexWrapper();
-      const endpointPath = codexDesktopEndpointPath(this.#stateDir);
-      if (wrapper === undefined) this.log("未找到 Orbis 包装器（codex-launcher 或 codex-desktop-wrapper.js），本轮无法接入 Codex 桌面版");
       // Closures below stay bound to this attempt's lifecycle. Disposal revokes
       // its field before draining the service; activation loss and retry can
       // keep the same settings while queued requests from that service settle.
-      const desktopLifecycle = this.#codexDesktopLifecycle = new CodexDesktopLifecycle({
-        log: line => this.log(line),
-        onReady: runtime => {
-          if (this.#desired !== settings || this.#codexDesktopLifecycle !== desktopLifecycle) throw new Error("Host 正在暂停，已取消 Codex 桌面版接入");
-          return this.#service?.attachCodexDesktopRuntime(runtime);
-        },
-        onOffline: runtime => {
-          if (this.#desired === settings && this.#codexDesktopLifecycle === desktopLifecycle) this.#service?.detachCodexDesktopRuntime(runtime);
-        },
-        resolveEndpoint: async () => readCodexDesktopEndpoint(endpointPath)?.url,
-        resolveStartupFailure: waiting => readDesktopRecoveryReason(endpointPath, waiting),
-        desktopRefresh: { journalDirectory: join(this.#stateDir, "codex-desktop-refresh"), resolveBridge: () => readCodexDesktopEndpoint(endpointPath)?.refresh },
-        launchApp: async signal => {
-          if (wrapper !== undefined && await launchCodexDesktopThroughWrapper(wrapper, endpointPath, undefined, signal)) return;
-          signal?.throwIfAborted();
-          await launchCodexDesktopApp(process.env, signal);
-        },
-        // 分档变了才回调（探测每 2s 一次，不能把它变成心跳）：一条给 Host 界面，
-        // 一条给已配对的手机，否则手机上只能靠 device.ready 的偶然重播。
-        onStatusChange: status => {
-          if (this.#desired !== settings || this.#codexDesktopLifecycle !== desktopLifecycle) return;
-          this.log(`Codex 桌面版接入：${status.state} · ${status.reason}`);
-          this.#emit({ event: "codexDesktop", status });
-          this.#service?.announceCodexDesktopStatus();
-        },
-      });
+      const createCodexDesktop = (): CodexDesktopLifecycle => {
+        const desktopLifecycle = createCodexDesktopLifecycle({
+          stateDir: this.#stateDir,
+          log: line => this.log(line),
+          onReady: runtime => {
+            if (this.#desired !== settings || this.#codexDesktopLifecycle !== desktopLifecycle || !this.#agentEnablement.allows("codexDesktop")) throw new Error("Host 正在暂停，已取消 Codex Desktop 接入");
+            return this.#service?.attachCodexDesktopRuntime(runtime);
+          },
+          onOffline: runtime => {
+            if (this.#desired === settings && this.#codexDesktopLifecycle === desktopLifecycle) this.#service?.detachCodexDesktopRuntime(runtime);
+          },
+          // 分档变了才回调（探测每 2s 一次，不能把它变成心跳）：一条给 Host 界面，
+          // 一条给已配对的手机，否则手机上只能靠 device.ready 的偶然重播。
+          onStatusChange: status => {
+            if (this.#desired !== settings || this.#codexDesktopLifecycle !== desktopLifecycle) return;
+            this.log(`Codex Desktop 接入：${status.state} · ${status.reason}`);
+            this.#emit({ event: "codexDesktop", status });
+            this.#service?.announceCodexDesktopStatus();
+          },
+        });
+
+        return desktopLifecycle;
+      };
 
       // HOST-PREP-05: the DeepSeek Web backend (local service lock up to 60 s, Web handshake 15 s)
       // is attached after the Relay is online, like the terminal Codex backend; see #prepareDsh.
-      let dshLaunchable = false;
-      try { await resolveDshCommand(await this.#providers.environment("dsh")); dshLaunchable = true; }
-      catch { /* DSH stays unavailable when its CLI or native provider configuration is missing. */ }
-      const codexDesktopLaunchable = !this.#qa && await desktopLifecycle.isInstalled();
+      const probeDsh = async (): Promise<boolean> => {
+        try { await resolveDshCommand(await this.#providers.environment("dsh")); return true; }
+        catch { return false; }
+      };
       const connectDshRuntime = async (existingOnly = false): Promise<DshRuntime | undefined> => {
+        const lease = this.#agentEnablement.lease("dsh");
+        if (!lease) return undefined;
         if (this.#dshRuntime?.isReady()) return this.#dshRuntime;
         const env = await this.#providers.environment("dsh");
+        if (lease?.isCurrent() === false || this.#desired !== settings) return undefined;
         const runtime = existingOnly ? await DshRuntime.connectExisting(env) : await DshRuntime.create(env);
-        if (this.#desired !== settings) {
+        if (this.#desired !== settings || lease?.isCurrent() === false) {
           await runtime?.stop().catch(() => {});
           if (!existingOnly) throw new Error("Host 正在暂停，已取消 DeepSeek 启动");
           return undefined;
@@ -675,17 +1081,19 @@ export class DesktopRuntime {
         if (runtime) this.#dshRuntime = runtime;
         return runtime;
       };
-      const dshDesktopLifecycle = this.#dshDesktopLifecycle = new DshDesktopLifecycle({
-        stateDir: this.#stateDir,
-        log: line => this.log(line),
-        onStatusChange: status => {
-          if (this.#desired !== settings) return;
-          this.log(`DeepSeek Desktop 接入：${status.state} · ${status.reason}`);
-          this.#emit({ event: "dshDesktop", status });
-          this.#service?.announceDshDesktopStatus();
-        },
-      });
-      const dshDesktopLaunchable = !this.#qa && await dshDesktopLifecycle.isInstalled();
+      const createDshDesktopLifecycle = (): DshDesktopLifecycle => {
+        const lifecycle = new DshDesktopLifecycle({
+          stateDir: this.#stateDir,
+          log: line => this.log(line),
+          onStatusChange: status => {
+            if (this.#desired !== settings || this.#dshDesktopLifecycle !== lifecycle || !this.#agentEnablement.allows("dshDesktop")) return;
+            this.log(`DeepSeek Desktop 接入：${status.state} · ${status.reason}`);
+            this.#emit({ event: "dshDesktop", status });
+            this.#service?.announceDshDesktopStatus();
+          },
+        });
+        return lifecycle;
+      };
       if (this.#desired !== settings) { await this.#dispose(); return; }
       const connectDshDesktop = async (existingOnly = false): Promise<DshRuntime | undefined> => {
         if (this.#qa) {
@@ -696,9 +1104,12 @@ export class DesktopRuntime {
           if (!existingOnly) throw new Error("Host 正在暂停，已取消 DeepSeek Desktop 接入");
           return undefined;
         }
+        const dshDesktopLifecycle = this.#dshDesktopLifecycle;
+        const lease = this.#agentEnablement.lease("dshDesktop");
+        if (!lease || !dshDesktopLifecycle) return undefined;
         if (this.#dshDesktopRuntime?.isReady()) return this.#dshDesktopRuntime;
         const runtime = existingOnly ? await dshDesktopLifecycle.connectExisting() : await dshDesktopLifecycle.ensure();
-        if (this.#desired !== settings) {
+        if (this.#desired !== settings || this.#dshDesktopLifecycle !== dshDesktopLifecycle || !lease.isCurrent()) {
           // Release only Orbis's connection; Desktop keeps running (DSH-DESKTOP-07).
           await runtime?.stop().catch(() => {});
           if (!existingOnly) throw new Error("Host 正在暂停，已取消 DeepSeek Desktop 接入");
@@ -707,29 +1118,51 @@ export class DesktopRuntime {
         if (runtime) this.#dshDesktopRuntime = runtime;
         return runtime;
       };
-      const kimi = this.#qa ? undefined : await loadKimiCodeConfig(this.#stateDir).catch(() => {
-        this.log("Kimi Code Web: 无法读取本地接入配置");
-        return undefined;
-      });
-      if (this.#desired !== settings) { await this.#dispose(); return; }
-      const kimiRuntime = kimi?.kimiCodeEnabled ? new KimiRuntime({ stateDir: this.#stateDir, homeDir: kimi.kimiCodeHome,
-        ...(kimi.kimiCodeEndpoint === undefined ? {} : { endpoint: kimi.kimiCodeEndpoint }), log: line => this.log(`Kimi Code Web · ${line}`) }) : undefined;
+      const createKimiCodeRuntime = async (kind: KimiKind): Promise<KimiRuntime> => {
+        const config = await loadKimiCodeConfig(this.#stateDir);
+        const source: KimiSource = kind === KIMI_DESKTOP_KIND ? "desktop" : "web";
+        return createLocalKimiRuntime({ stateDir: this.#stateDir, homeDir: config.kimiCodeHome, source,
+          ...(config.kimiCodeEndpoint === undefined || source !== config.kimiCodeSource ? {} : { endpoint: config.kimiCodeEndpoint }), log: line => this.log(line) });
+      };
       let relayAuthenticated = false;
       const service = await HostService.create({
-        ...(kimiRuntime === undefined ? {} : { kimiCodeRuntime: kimiRuntime }),
+        ...(!this.#qa ? {
+          agyCredentialConfigured: () => this.#agyHasCredential(),
+          agyCredentialVerified: () => this.#agyVerified,
+          agyAuthenticationMethod: () => this.#agyAuthenticationMethod(),
+          createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(this.#stateDir, signal, { auth: this.#agyAuthConfig() }), hostId, agySubmissionFence(this.#stateDir)),
+        } : {}),
+        ...(this.#qa ? {} : { createKimiCodeRuntime, kimiCodeDesktopSupported: supportsKimiDesktop, openClawLauncher: createOpenClawLocalLauncher(),
+          createOpenCodeConnection: () => new OpenCodeServiceConnection({ launcher: createOpenCodeLocalLauncher() }) }),
+        agentEnablement: this.#agentEnablement,
+        extensionManager: this.#extensions,
+        ...(this.#qa ? { openClaw: false as const, opencodeConnection: false as const } : {}),
         providers: this.#providers,
+        prepareLocalAgent: async (kind, lease) => {
+          if (this.#desired !== settings || !lease.isCurrent()) return;
+          if (kind === "pi") {
+            await this.#environment(settings, kind);
+            if (!this.#qa && lease.isCurrent() && process.platform === "darwin" && settings.piIntegrationEnabled !== false) {
+              await this.setPiIntegration(true);
+            }
+          } else this.#prepareClaudeIntegration();
+        },
         providerUsage: (kind, id) => this.#usage.get(kind, id),
         managementBackends: () => (["pi", "codex", "dsh"] as const).map(kind => {
           const status = this.#detected.get(kind);
           return { kind, installed: status?.installed ?? null, version: status?.version ?? null };
         }),
         stateDir: this.#stateDir, relayUrl: settings.relayUrl, credential: settings.credential,
+        desktopUiPid: process.ppid,
+        sharedResourceServices: () => this.#sharedResourceServices(),
+        restartResourceService: serviceId => this.#restartResourceService(serviceId),
+        terminateResourceService: serviceId => this.#terminateResourceService(serviceId),
         ...(this.#qa ? { sessionsRoot: join(this.#qa.home, ".pi", "agent", "sessions") } : {}),
         ...(settings.lanPort === undefined ? {} : { lanPort: settings.lanPort }),
         // 终端 Codex 后端在后台接入（见 #prepareCodex）。启动时它可能还没就绪：
         // 这里只给接入点，不等待它，否则一次下载就能把手机挡在中继外面。
-        codexLaunch: (request: { cwd: string }) => {
-          const runtime = this.#codexRuntime;
+        codexLaunch: async (request: { cwd: string }) => {
+          const runtime = await this.#ensureCodex(settings);
           // The terminal shim falls back to the standalone CLI either way; the log should still say why.
           if (runtime === undefined) throw new Error(!settings.codexEnabled ? "Codex 终端接入未启用"
             : this.#codexPrepare !== undefined ? "Codex 后端正在准备，请稍后重试" : "Codex 终端接入未就绪");
@@ -737,26 +1170,78 @@ export class DesktopRuntime {
         },
         ensureCodexDesktop: async () => {
           if (this.#qa) throw new Error("QA Host 不连接正式 Codex 桌面会话");
-          if (this.#desired !== settings || this.#codexDesktopLifecycle !== desktopLifecycle) throw new Error("Host 正在暂停，已取消 Codex 桌面版接入");
-          return desktopLifecycle.ensureReady();
+          const lifecycle = this.#codexDesktopLifecycle;
+          const lease = this.#agentEnablement.lease("codexDesktop");
+          if (this.#desired !== settings || this.#service !== service || !lifecycle || !lease) throw new Error("Host 正在暂停，已取消 Codex Desktop 接入");
+          return lifecycle.ensureReady();
         },
-        codexDesktopLaunchable,
-        codexDesktopStatus: () => desktopLifecycle.status,
+        ensureCodexRuntime: () => this.#service === service ? this.#ensureCodex(settings) : Promise.resolve(undefined),
+        prepareManagedCodex: async (kind, lease) => {
+          if (this.#desired !== settings || !lease.isCurrent()) return false;
+          if (kind === "codex") {
+            await this.#environment(settings, kind);
+            if (!lease.isCurrent()) return false;
+            if (settings.codexEnabled) void this.#ensureCodex(settings);
+            return resolveCodexCommand().then(() => true, () => false);
+          }
+          if (this.#qa) return false;
+          const lifecycle = this.#codexDesktopLifecycle = createCodexDesktop();
+          const installed = await lifecycle.isInstalled();
+          if (lease.isCurrent() && this.#codexDesktopLifecycle === lifecycle) void lifecycle.probe().catch(() => {});
+          return installed;
+        },
+        releaseManagedCodex: async kind => {
+          if (kind === "codex") { await this.#stopCodex(); this.#emit({ event: "preparation", kind, state: "idle" }); }
+          else {
+            const lifecycle = this.#codexDesktopLifecycle;
+            this.#codexDesktopLifecycle = undefined;
+            if (lifecycle?.runtime) service.detachCodexDesktopRuntime(lifecycle.runtime);
+            this.#emit({ event: "codexDesktop", status: null });
+            await lifecycle?.stop();
+          }
+        },
+        codexDesktopStatus: () => this.#codexDesktopLifecycle?.status,
         ensureDshRuntime: () => connectDshRuntime(),
         recoverDshRuntime: () => connectDshRuntime(true),
-        dshLaunchable,
-        dshDesktopLaunchable,
-        dshDesktopStatus: () => dshDesktopLifecycle.status,
+        ...(this.#qa ? { codexDesktopLaunchable: false, dshDesktopLaunchable: false } : {}),
+        ...(!this.#qa ? { hermes: { getRemoteGateway: () => loadHermesRemoteGatewayConfig(this.#stateDir) } } : {}),
+        prepareManagedDsh: async (kind, lease) => {
+          if (this.#desired !== settings || !lease.isCurrent()) return false;
+          if (kind === "dsh") {
+            await this.#environment(settings, kind);
+            if (!lease.isCurrent()) return false;
+            if (settings.dshEnabled) void this.#prepareDsh(settings, service, lease.isCurrent);
+            return probeDsh();
+          }
+          if (this.#qa) return false;
+          const lifecycle = this.#dshDesktopLifecycle = createDshDesktopLifecycle();
+          const installed = await lifecycle.isInstalled();
+          if (lease.isCurrent() && this.#desired === settings && this.#dshDesktopLifecycle === lifecycle) lifecycle.watch();
+          return installed;
+        },
+        releaseManagedDsh: kind => {
+          if (kind === "dsh") { this.#dshRuntime = undefined; this.#emit({ event: "preparation", kind, state: "idle" }); }
+          else {
+            this.#dshDesktopLifecycle?.stop(); this.#dshDesktopLifecycle = undefined; this.#dshDesktopRuntime = undefined;
+            this.#cancelDshDesktopOpen();
+            this.#emit({ event: "dshDesktop", status: null });
+          }
+        },
+        dshDesktopStatus: () => this.#dshDesktopLifecycle?.status,
         ensureDshDesktopRuntime: () => connectDshDesktop(),
         recoverDshDesktopRuntime: () => connectDshDesktop(true),
-        onDshDesktopOffline: reason => dshDesktopLifecycle.noteOffline(reason),
+        onDshDesktopOffline: reason => this.#dshDesktopLifecycle?.noteOffline(reason),
         claude: { launcher: this.#claudeLauncher(), ...(this.#qa ? { configDir: join(this.#qa.home, ".claude") } : {}) },
         log: line => this.log(line),
         // 只有“当前这次连接”的链路状态才会到界面：暂停或重启后被作废的尝试还在收尾巴，
         // 它事后发出的 closed/reconnecting 会盖掉“已暂停”，把界面卡在“连接已断开”。
         onStateChange: state => {
           if (state === "connected") relayAuthenticated = true;
-          if (this.#desired === settings) this.#emit({ event: "state", state });
+          if (this.#desired !== settings) return;
+          this.#emit({ event: "state", state });
+          // The desktop drops running facts while disconnected. Replay on reconnect even
+          // when the actual counts and names have not changed.
+          if (state === "connected") { this.#lastStatus = ""; this.status(); }
         },
         onRelayAuthenticationError: error => {
           // Startup rejects through the catch below; reconnects have no start() caller.
@@ -777,14 +1262,8 @@ export class DesktopRuntime {
         })]);
       } finally { if (deadline) clearTimeout(deadline); }
       this.#attempt = 0;
-      if (!this.#qa && this.#codexDesktopLifecycle !== undefined) {
-        await this.#codexDesktopLifecycle.probe().catch(error => this.log(`Codex 桌面版探测失败：${error instanceof Error ? error.message : String(error)}`));
-      }
-      if (!this.#qa) this.#dshDesktopLifecycle?.watch();
       this.status();
       // 中继已经连上、手机已经可用；Codex 与 DeepSeek Web 后端在后台接。
-      if (settings.codexEnabled) void this.#prepareCodex(settings);
-      if (settings.dshEnabled) void this.#prepareDsh(settings, service);
       // Host 跑起来后跑一次检测：既把 Agent 状态推给界面，也顺便静默修复终端接入。
       void this.detect(settings).catch(error => this.log(`Agent 检测失败：${error instanceof Error ? error.message : String(error)}`));
     } catch (error) {
@@ -811,20 +1290,30 @@ export class DesktopRuntime {
    * 后台启动所选 CLI 的 app-server，握手后挂到已经在跑的服务上。
    * 路由配置与原生启动仍可能耗时，因此不阻挡中继连接。
    */
-  async #prepareCodex(settings: DesktopSettings): Promise<void> {
+  #ensureCodex(settings: DesktopSettings): Promise<CodexRuntime | undefined> {
+    const lease = this.#agentEnablement.lease("codex");
+    if (this.#desired !== settings || !lease) return Promise.resolve(undefined);
+    if (this.#codexRuntime?.isReady()) return Promise.resolve(this.#codexRuntime);
+    if (this.#codexPending) return this.#codexPending;
+    const pending = this.#prepareCodex(settings, lease.isCurrent)
+      .finally(() => { if (this.#codexPending === pending) this.#codexPending = undefined; });
+    return this.#codexPending = pending;
+  }
+
+  async #prepareCodex(settings: DesktopSettings, current: () => boolean): Promise<CodexRuntime | undefined> {
     const controller = new AbortController();
     this.#codexPrepare = controller;
     this.#emit({ event: "preparation", kind: "codex", state: "preparing" });
     try {
       // The app-server reads Codex configuration that local routing may still be rewriting.
       await this.#routing;
-      if (this.#desired !== settings || controller.signal.aborted) return;
+      if (this.#desired !== settings || controller.signal.aborted || !current()) return;
       const server = await CodexAppServer.create({
         log: line => this.log(line),
         onExit: () => this.log("Codex 终端后端已断开，可暂停后重新启动 Host"),
       });
       // 这次接入可能已经因为暂停或改设置而作废：不留没人要的后台进程。
-      if (this.#desired !== settings || controller.signal.aborted) { await server.stop().catch(() => undefined); return; }
+      if (this.#desired !== settings || controller.signal.aborted || !current()) { await server.stop().catch(() => undefined); return; }
       const runtime = new CodexRuntime({ server, sourceCoalesceMs: CODEX_SOURCE_COALESCE_MS, log: line => this.log(line), onEvent: () => {} });
       this.#codex = server;
       this.#codexRuntime = runtime;
@@ -833,8 +1322,9 @@ export class DesktopRuntime {
       if (service === undefined) { await this.#stopCodex(); return; }
       service.attachCodexRuntime(runtime);
       this.#emit({ event: "preparation", kind: "codex", state: "ready" });
+      return runtime;
     } catch (error) {
-      if (controller.signal.aborted || this.#desired !== settings) return;
+      if (controller.signal.aborted || !current() || this.#desired !== settings) return;
       const message = error instanceof Error ? error.message : String(error);
       this.log(`Codex 暂不可用：${message}`);
       this.#emit({ event: "preparation", kind: "codex", state: "error", message });
@@ -847,14 +1337,14 @@ export class DesktopRuntime {
    * HOST-PREP-05: start or reuse the DeepSeek Web backend after the Relay is online. The service's own
    * DSH slot deduplicates this with the automatic recovery and with a phone that opens DeepSeek first.
    */
-  async #prepareDsh(settings: DesktopSettings, service: HostService): Promise<void> {
+  async #prepareDsh(settings: DesktopSettings, service: HostService, current = (): boolean => true): Promise<void> {
     this.#emit({ event: "preparation", kind: "dsh", state: "preparing" });
     try {
       const runtime = await service.prepareDshRuntime();
-      if (this.#desired !== settings) return;
+      if (this.#desired !== settings || !current()) return;
       this.#emit({ event: "preparation", kind: "dsh", state: runtime?.isReady() ? "ready" : "idle" });
     } catch (error) {
-      if (this.#desired !== settings) return;
+      if (this.#desired !== settings || !current()) return;
       const message = error instanceof Error ? error.message : String(error);
       // A phone that opens DeepSeek later starts it on demand, so this is not the last chance.
       this.log(`DeepSeek Harness 暂不可用：${message}`);
@@ -864,6 +1354,7 @@ export class DesktopRuntime {
 
   /** 停止终端 Codex 后端（app-server 子进程与它的 runtime）。 */
   async #stopCodex(): Promise<void> {
+    this.#codexPrepare?.abort(); this.#codexPending = undefined;
     const codex = this.#codex; const codexRuntime = this.#codexRuntime;
     this.#codex = undefined; this.#codexRuntime = undefined;
     const service = this.#service;
@@ -881,9 +1372,24 @@ export class DesktopRuntime {
       message: "激活凭据已失效，请重新激活" });
   }
 
+  /** A wrapper can fall back after LaunchServices returns, even while the Host is paused. */
+  #publishCodexDesktopRecovery(): void {
+    if (this.#qa || this.#codexDesktopLifecycle !== undefined || !this.#agentEnablement.allows("codexDesktop")) {
+      this.#lastCodexDesktopRecovery = undefined;
+      return;
+    }
+    const status = readDesktopRecoveryStatus(codexDesktopEndpointPath(this.#stateDir)) ?? null;
+    const text = JSON.stringify(status);
+    if (text === this.#lastCodexDesktopRecovery) return;
+    this.#lastCodexDesktopRecovery = text;
+    this.#emit({ event: "codexDesktop", status });
+  }
+
   status(): void {
+    this.#publishCodexDesktopRecovery();
     const service = this.#service;
     if (!service) return;
+    service.refreshRunningAgentSessions();
     const devices = service.devices.filter(d => !d.revoked).map(d => {
       const path = service.activePathOf(d.deviceId);
       if (path) this.#lastSeen.set(d.deviceId, Date.now());
@@ -900,7 +1406,8 @@ export class DesktopRuntime {
     const model = service.readHostState(["backends", "connections", "management", "operations"]);
     const backends = model.domains.find(domain => domain.domain === "backends")?.value as { backends?: { runtimeCount: number }[] } | undefined;
     const status = { event: "status", devices, runtimeCount: backends?.backends?.reduce((sum, backend) => sum + backend.runtimeCount, 0) ?? 0,
-      lan: service.lanEndpoints, model };
+      lan: service.lanEndpoints, kimiCodeState: service.kimiCodeConnectionState, kimiCodeDesktopState: service.kimiCodeDesktopConnectionState,
+      activeAgentSessions: service.runningAgentSessions(), openClawConnection: service.openClawConnectionState, model };
     const text = JSON.stringify({ ...status, model: { ...model, domains: model.domains.map(domain => ({ ...domain, checkedAt: 0 })) } });
     if (text !== this.#lastStatus) { this.#lastStatus = text; this.#emit(status); }
   }
@@ -915,6 +1422,130 @@ export class DesktopRuntime {
 
   async readRange(request: Pick<AgentStateRangeRequest, "cursor" | "limit"> = {}): Promise<Awaited<ReturnType<HostService["readHostRange"]>> | null> {
     return await this.#service?.readHostRange(request) ?? null;
+  }
+
+  async readResources(forceFresh = false): Promise<HostResourceSnapshot> {
+    return this.#service
+      ? await this.#service.readResources(forceFresh)
+      : await this.#pausedResources.readSnapshot(forceFresh);
+  }
+
+  async runResourceAction(input: unknown): Promise<HostResourcesActionResultMessage> {
+    const raw = input && typeof input === "object" ? input as { requestId?: unknown; action?: unknown } : {};
+    const requestId = typeof raw.requestId === "string" && raw.requestId.trim() ? raw.requestId.trim().slice(0, 128) : `desktop:${randomUUID()}`;
+    const parsed = HostResourceActionSchema.safeParse(raw.action ?? input);
+    if (!parsed.success) throw new Error("无效的资源管理操作请求");
+    return this.#service
+      ? await this.#service.executeResourceAction(requestId, parsed.data)
+      : await this.#pausedResources.executeAction(requestId, parsed.data);
+  }
+
+  async #sharedResourceServices(): Promise<readonly ResourceSharedServiceSource[]> {
+    const services: ResourceSharedServiceSource[] = [];
+    if (this.#codex) {
+      const owned = this.#codex.mode === "owned";
+      services.push({
+        id: "service:codex",
+        agentKind: "codex",
+        label: "Codex App Server",
+        pid: this.#codex.pid ?? null,
+        status: this.#codexRuntime?.isReady() ? "running" : "starting",
+        ownedProcess: owned,
+        canTerminate: owned,
+        canRestart: owned && this.#desired !== undefined,
+      });
+    } else if (this.#codexPrepare) {
+      services.push({
+        id: "service:codex",
+        agentKind: "codex",
+        label: "Codex App Server",
+        pid: null,
+        status: "starting",
+        ownedProcess: true,
+        canTerminate: false,
+        canRestart: false,
+      });
+    }
+    if (this.#codexDesktopLifecycle?.runtime) {
+      services.push({
+        id: "service:codexDesktop",
+        agentKind: "codexDesktop",
+        label: "Codex Desktop",
+        pid: null,
+        status: "attached",
+        ownedProcess: false,
+        canTerminate: false,
+        canRestart: false,
+      });
+    }
+    const dshPid = await this.#readOwnedDshWebPid();
+    if (dshPid !== null || this.#dshRuntime?.isReady()) {
+      const externalUrl = Boolean(process.env.ORBIS_DSH_WEB_URL?.trim());
+      const owned = !externalUrl && dshPid !== null;
+      services.push({
+        id: "service:dsh",
+        agentKind: "dsh",
+        label: "DeepSeek Web 服务",
+        pid: dshPid,
+        status: "running",
+        ownedProcess: owned,
+        canTerminate: false,
+        canRestart: !externalUrl && !this.#desired && process.platform === "win32",
+      });
+    }
+    if (this.#dshDesktopRuntime?.isReady()) {
+      services.push({
+        id: "service:dshDesktop",
+        agentKind: "dshDesktop",
+        label: "DeepSeek Desktop",
+        pid: null,
+        status: "attached",
+        ownedProcess: false,
+        canTerminate: false,
+        canRestart: false,
+      });
+    }
+    return services;
+  }
+
+  async #readOwnedDshWebPid(): Promise<number | null> {
+    if (this.#qa || process.env.ORBIS_DSH_WEB_URL?.trim()) return null;
+    const configured = process.env.DSH_HOME?.trim() || join(homedir(), ".dsh");
+    const home = resolve(configured === "~" ? homedir() : /^~[/\\]/u.test(configured) ? join(homedir(), configured.slice(2)) : configured);
+    try {
+      const raw = JSON.parse(await readFile(join(home, "cache", "orbis-web.json"), "utf8")) as Record<string, unknown>;
+      if (raw.version === 1 && raw.owner === "orbis" && Number.isSafeInteger(raw.pid) && Number(raw.pid) > 1) {
+        process.kill(Number(raw.pid), 0);
+        return Number(raw.pid);
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  async #restartResourceService(serviceId: string): Promise<boolean> {
+    if (serviceId === "service:codex") {
+      const settings = this.#desired;
+      if (!settings) return false;
+      await this.#stopCodex();
+      const restarted = await this.#ensureCodex(settings);
+      return restarted !== undefined;
+    }
+    if (serviceId === "service:dsh") {
+      await this.restartDshServer();
+      return true;
+    }
+    return false;
+  }
+
+  async #terminateResourceService(serviceId: string): Promise<boolean> {
+    if (serviceId === "service:codex") {
+      await this.#stopCodex();
+      this.#emit({ event: "preparation", kind: "codex", state: "idle" });
+      return true;
+    }
+    return false;
   }
 
   async pair(): Promise<unknown> {
@@ -995,6 +1626,7 @@ export class DesktopRuntime {
 
   async install(kind: string, version = "latest", mode = "current"): Promise<AgentInstallResult> {
     const selected = agentKind(kind);
+    await this.#requireAgentEnabled(selected);
     if (selected === "claude") throw new Error("Claude Code 请使用官方安装程序");
     if (!["current", "managed"].includes(mode)) throw new Error("未知安装方式");
     if (selected === "dsh" && version !== "latest" && compareAgentVersions(version, DSH_VERSION) === -1) throw new Error(`Orbis 手机接入需要 DeepSeek Harness ${DSH_VERSION} 或兼容版本`);
@@ -1015,7 +1647,7 @@ export class DesktopRuntime {
       }
       const current = this.#detected.get(kind);
       const entry = process.env[`ORBIS_${selected.toUpperCase()}_ENTRY`] || current?.entry;
-      const packageEntry = entry && (selected === "pi" || selected === "dsh")
+      const packageEntry = entry && !(selected === "codex" && /\.[cm]?js$/iu.test(entry))
         ? (await resolveAgentPackage(selected, entry))?.entry ?? entry : entry;
       const result: AgentInstallResult = await installAgentPackage(selected, version, managed, signal, progress => {
         // The desktop operation completes only after the persistent backend has adopted the new version.
@@ -1026,6 +1658,8 @@ export class DesktopRuntime {
       if (mode === "current" && entry && packageEntry !== entry) result.entry = entry;
       this.#installationCommitted = true;
       if (selected === "codex") await this.#syncCodexSelection(result.entry);
+      this.#entrySettings[`${selected}Entry`] = result.entry;
+      delete this.#manualEntries[selected];
       process.env[`ORBIS_${selected.toUpperCase()}_ENTRY`] = result.entry;
       this.#emit({ event: "agentInstalled", kind: selected, entry: result.entry, version: result.version });
       if (selected === "dsh") {
@@ -1056,6 +1690,7 @@ export class DesktopRuntime {
 
   async updateAgent(kind: string): Promise<AgentInstallResult> {
     const selected = agentKind(kind);
+    await this.#requireAgentEnabled(selected);
     if (selected === "claude") return this.#updateClaude();
     let status = this.#detected.get(selected);
     if (!status) status = (await this.detect()).find(candidate => candidate.kind === selected);
@@ -1101,6 +1736,7 @@ export class DesktopRuntime {
 
   async activateInstallation(kind: string, id: string): Promise<{ entry: string; version: string }> {
     const selected = agentKind(kind);
+    await this.#requireAgentEnabled(selected);
     if (selected === "claude") throw new Error("Claude Code 请使用官方安装程序");
     if (this.#desired || this.#installation) throw new Error("请先暂停 Host，并等待当前安装完成");
     this.#installation = new AbortController();
@@ -1109,6 +1745,8 @@ export class DesktopRuntime {
       await this.#checkExistingHost();
       const result = await activateManagedAgent(selected, id, this.#managedRoot(), signal);
       if (selected === "codex") await this.#syncCodexSelection(result.entry);
+      this.#entrySettings[`${selected}Entry`] = result.entry;
+      delete this.#manualEntries[selected];
       process.env[`ORBIS_${selected.toUpperCase()}_ENTRY`] = result.entry;
       this.#emit({ event: "agentInstalled", kind: selected, entry: result.entry, version: result.version });
       return result;
@@ -1117,23 +1755,67 @@ export class DesktopRuntime {
     finally { this.#installation = undefined; this.#installationTask = undefined; }
   }
 
-  async selectCodexEntry(entry: string): Promise<{ entry: string; version: string }> {
-    if (this.#desired || this.#installation) throw new Error("请先暂停 Host，再切换 Codex 版本");
-    await this.#checkExistingHost();
-    const copies = await findAgentCopies("codex", process.env);
-    if (!copies.some(copy => copy.entry === entry)) throw new Error("Codex 入口未在当前安装中找到");
-    const cli = codexCommandForEntry(entry);
-    const { stdout, stderr } = await execute(cli.command, [...cli.prefixArgs, "--version"], { timeout: 10_000, windowsHide: true, maxBuffer: 64_000 });
+  async #probeAgentVersion(kind: DesktopCliKind, entry: string, env = process.env): Promise<string> {
+    if (kind === "claude") return readClaudeVersion(entry, env);
+    const cli = kind === "codex" ? codexCommandForEntry(entry) : await agentCommandForEntry(entry, env);
+    const invocation = agentInvocation(cli, ["--version"], env);
+    const { stdout, stderr } = await execute(invocation.command, invocation.args, { env, timeout: 10_000, windowsHide: true, maxBuffer: 64_000,
+      ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
     const version = extractAgentVersion(stdout + "\n" + stderr);
-    if (!version) throw new Error("Codex 入口无法运行");
-    await saveCodexSelection(entry);
-    process.env.ORBIS_CODEX_ENTRY = entry;
-    this.#emit({ event: "agentInstalled", kind: "codex", entry, version });
+    if (!version) throw new Error("CLI 未返回可识别的版本");
+    return version;
+  }
+
+  async selectAgentEntry(kind: unknown, input: unknown): Promise<{ entry: string; version?: string }> {
+    if (!desktopCliKinds.includes(kind as DesktopCliKind)) throw new Error("未知 Agent");
+    const selected = kind as DesktopCliKind;
+    await this.#requireAgentEnabled(selected);
+    const lease = this.#agentEnablement.lease(selected);
+    const requireCurrent = () => { if (!lease?.isCurrent()) throw new Error("此 Agent 已停用"); };
+    if (this.#desired || this.#installation) throw new Error("请先暂停 Host，再更改 Agent 路径");
+    await this.#checkExistingHost();
+    if (typeof input !== "string") throw new Error("请输入 CLI 的绝对路径");
+    const entry = input.trim().replace(/^(["'])(.*)\1$/u, "$2");
+    if (input === "") {
+      requireCurrent();
+      if (selected === "codex") await clearCodexSelection();
+      if (selected === "claude") await Promise.all([this.#claudeDetection, this.#claudeIntegrationTask]);
+      this.#applyAgentOverrides({ [selected]: "" });
+      if (selected === "pi" || selected === "codex" || selected === "dsh") delete this.#entrySettings[`${selected}Entry`];
+      delete process.env[`ORBIS_${selected.toUpperCase()}_ENTRY`];
+      return { entry: "" };
+    }
+    if (!isAbsolute(entry) || /[\0\r\n]/u.test(entry)) throw new Error("请输入 CLI 的绝对路径");
+    if (!await firstExisting([entry])) throw new Error("未找到此 CLI 文件，请检查路径");
+    if (await isAgentForwarder(selected, entry)) throw new Error("这是 Orbis 的转发命令，请填写 Agent 原本的安装路径");
+    requireCurrent();
+    let version: string;
+    try { version = await this.#probeAgentVersion(selected, entry); }
+    catch { throw new Error("无法用此文件运行 CLI，请检查路径和运行环境"); }
+    requireCurrent();
+    if (selected === "codex") {
+      await saveCodexSelection(entry);
+      this.#selectionError = false;
+    }
+    if (selected === "claude") await Promise.all([this.#claudeDetection, this.#claudeIntegrationTask]);
+    this.#applyAgentOverrides({ [selected]: entry });
+    process.env[`ORBIS_${selected.toUpperCase()}_ENTRY`] = entry;
     return { entry, version };
+  }
+
+  async selectCodexEntry(entry: string): Promise<{ entry: string; version?: string }> {
+    await this.#requireAgentEnabled("codex");
+    if (!(await findAgentCopies("codex", process.env)).some(copy => copy.entry === entry)) throw new Error("Codex 入口未在当前安装中找到");
+    const result = await this.selectAgentEntry("codex", entry);
+    this.#applyAgentOverrides({ codex: "" });
+    this.#entrySettings.codexEntry = result.entry;
+    this.#emit({ event: "agentInstalled", kind: "codex", ...result });
+    return result;
   }
 
   async enableCodexTerminal(runtimeRoot: string): Promise<AgentInstallStatus[]> {
     if (this.#qa) throw new Error("QA Host 不修改系统终端命令");
+    await this.#requireAgentEnabled("codex");
     if (process.platform !== "win32") throw new Error("终端接入仅支持 Windows");
     const codex = this.#detected.get("codex");
     if (!codex?.installed || !codex.entry) throw new Error("请先检测并安装可运行的 Codex");
@@ -1149,11 +1831,13 @@ export class DesktopRuntime {
     if (!["install", "update"].includes(action)) throw new Error("未知安装操作");
     if (this.#desired) throw new Error("请先暂停 Host，再安装或更新 Agent");
     this.#batchCancelled = false;
+    await this.readAgentEnablement();
     const targets: string[] = (["pi", "codex", "dsh"] as const).flatMap(kind => {
       const status = this.#detected.get(kind);
+      if (!this.#agentEnablement.allows(kind)) return [];
       return status && (action === "update" ? !status.installed || status.updateAvailable || status.installedButBroken : !status.installed) ? [kind] : [];
     });
-    if (action === "update" && this.#claudeStatus.installed && !this.#claudeStatus.detecting && (!this.#claudeStatus.compatible
+    if (action === "update" && (this.#qa || this.#agentEnablement.allows("claude")) && this.#claudeStatus.installed && !this.#claudeStatus.detecting && (!this.#claudeStatus.compatible
       || compareAgentVersions(this.#claudeLatest.latestVersion ?? "", String(this.#claudeStatus.version ?? "")) === 1)) targets.push("claude");
     const failures: string[] = []; const warnings: string[] = []; let succeeded = 0;
     for (const target of targets) {
@@ -1177,13 +1861,18 @@ export class DesktopRuntime {
   }
 
   async listProviders(kind: string): Promise<(ProviderSummary & { usage?: UsageSnapshot | undefined })[]> {
-    return (await this.#providers.list(agentKind(kind))).map(profile => ({ ...profile, usage: this.#usage.get(kind, profile.id) }));
+    return (await this.#providers.list(providerKind(kind))).map(profile => ({ ...profile, usage: this.#usage.get(kind, profile.id) }));
   }
   piDefaultProvider(): Promise<string> { return this.#providers.piDefaultProvider(); }
   async checkProvider(kind: string, id: string): Promise<unknown> {
-    return checkProviderEndpoint(providerFields(await this.#providers.get(agentKind(kind), id)).baseUrl);
+    const selected = providerKind(kind);
+    const current = await this.#requireProviderEnabled(selected);
+    const { baseUrl } = providerFields(await this.#providers.get(selected, id));
+    current();
+    return checkProviderEndpoint(baseUrl);
   }
   async fetchProviderModels(params: Record<string, unknown>): Promise<unknown> {
+    await this.#requireProviderEnabled(providerKind(params.kind));
     if (params.fields && typeof params.fields === "object") {
       const fields = params.fields as ProviderFields;
       if ([fields.baseUrl, fields.apiKey, fields.api].some(value => typeof value !== "string")) throw new ProviderError("模型查询配置无效");
@@ -1192,47 +1881,54 @@ export class DesktopRuntime {
     const preview = this.providerPreview(params) as { fields: ProviderFields };
     return fetchProviderModels(preview.fields);
   }
-  querySubscription(kind: string, id: string): ReturnType<ProviderManager["querySubscription"]> {
-    return this.#providers.querySubscription(agentKind(kind), id);
+  async querySubscription(kind: string, id: string): ReturnType<ProviderManager["querySubscription"]> {
+    const selected = providerKind(kind);
+    const current = await this.#requireProviderEnabled(selected);
+    return this.#providers.querySubscription(selected, id, current);
   }
   async queryProviderUsage(kind: string, id: string): Promise<unknown> {
-    const profile = await this.#providers.get(agentKind(kind), id);
+    const selected = providerKind(kind);
+    const current = await this.#requireProviderEnabled(selected);
+    const profile = await this.#providers.get(selected, id);
+    current();
     if (!profile.usageScript) throw new ProviderError("请先配置用量查询脚本");
     return this.#usage.refresh(profile);
   }
   async saveProviderUsage(kind: string, id: string, script: unknown): Promise<void> {
-    await this.#providers.updateMetadata(agentKind(kind), id, { usageScript: script });
+    const selected = providerKind(kind);
+    await this.#requireProviderEnabled(selected);
+    await this.#providers.updateMetadata(selected, id, { usageScript: script });
     this.#usage.invalidate(kind, id);
     this.#emit({ event: "providerUsageChanged", kind, providerId: id, usage: {} });
     void this.#usage.tick().catch(() => {});
   }
   async providerUsageTemplate(kind: string, id: string, template: string, baseUrl: string): Promise<unknown> {
-    const profile = await this.#providers.get(agentKind(kind), id);
+    const profile = await this.#providers.get(providerKind(kind), id);
     return usageTemplate(template, baseUrl || providerFields(profile).baseUrl);
   }
-  getProvider(kind: string, id: string): ReturnType<ProviderManager["get"]> { return this.#providers.get(agentKind(kind), id); }
+  getProvider(kind: string, id: string): ReturnType<ProviderManager["get"]> { return this.#providers.get(providerKind(kind), id); }
   oauth(operation: string, id: string): Promise<unknown> { return this.#providers.oauth(operation, id); }
   providerPresets(kind: string): unknown {
-    return providerPresets.filter(p => p.kind === agentKind(kind)).map(p => ({ id: p.id, name: p.name, category: p.category, websiteUrl: p.websiteUrl, requiresOAuth: p.requiresOAuth === true, requiresProxy: p.apiFormat !== undefined && !["responses", "openai_responses"].includes(p.apiFormat) }));
+    return providerPresets.filter(p => p.kind === providerKind(kind)).map(p => ({ id: p.id, name: p.name, category: p.category, websiteUrl: p.websiteUrl, requiresOAuth: p.requiresOAuth === true, requiresProxy: p.apiFormat !== undefined && !["responses", "openai_responses"].includes(p.apiFormat) }));
   }
   async providerDraft(kind: string, id?: string, presetId?: string): Promise<unknown> {
-    const selected = agentKind(kind);
-    const profile: ProviderProfile = id ? await this.#providers.get(selected, id) : { kind: selected, id: selected === "pi" ? "" : randomUUID(), name: "", config: newProviderConfig(selected) };
+    const selected = providerKind(kind);
+    const profile: ProviderProfile = id ? await this.#providers.get(selected, id) : { kind: selected, id: selected === "pi" || isNativeProviderKind(selected) ? "" : randomUUID(), name: "", config: newProviderConfig(selected) };
     if (presetId && !id) {
       const preset = providerPresets.find(p => p.id === presetId && p.kind === selected);
       if (!preset) throw new ProviderError("供应商预设不存在");
       if (preset.requiresOAuth) throw new ProviderError("此预设依赖其他托管 OAuth 账号，尚未接入");
       Object.assign(profile, { config: structuredClone(preset.config), name: preset.name, category: preset.category, websiteUrl: preset.websiteUrl, ...(preset.icon ? { icon: preset.icon } : {}) });
       if (selected === "codex") profile.config.apiFormat = preset.apiFormat === "openai_chat" ? "openai_chat" : "responses";
-      if (selected === "pi") profile.id = preset.providerKey ?? "";
+      if (selected === "pi" || isNativeProviderKind(selected)) profile.id = preset.providerKey ?? "";
     }
     const fields = providerFields(profile);
-    const official = selected === "codex" ? codexOfficial(profile.config) : selected === "claude" && claudeOfficial(profile.config);
-    const nativeOnly = selected === "codex" ? !official && ["openai", "ollama", "lmstudio", "amazon-bedrock", "amazon-bedrock-runtime"].includes(fields.providerKey) : selected === "claude" ? Object.entries(profile.config.env ?? {}).some(([key, value]) => claudeProtocolSelectors.includes(key) && ["1", "true"].includes(String(value).toLowerCase())) : selected === "dsh" && fields.providerKey === "";
+    const official = selected === "codex" ? codexOfficial(profile.config) : selected === "claude" ? claudeOfficial(profile.config) : selected === "kimiCode" && kimiOfficial(profile.config);
+    const nativeOnly = selected === "codex" ? !official && ["openai", "ollama", "lmstudio", "amazon-bedrock", "amazon-bedrock-runtime"].includes(fields.providerKey) : selected === "claude" ? Object.entries(profile.config.env ?? {}).some(([key, value]) => claudeProtocolSelectors.includes(key) && ["1", "true"].includes(String(value).toLowerCase())) : selected === "dsh" ? fields.providerKey === "" : selected === "opencode" && openCodeV2(profile.config, profile.nativeFormat === "v2");
     return { ...profile, fields, official, nativeOnly, presetId: presetId ?? "custom", create: !id, accounts: selected === "codex" ? await this.#providers.oauth("list") : [] };
   }
   providerPreview(params: Record<string, unknown>): unknown {
-    const kind = agentKind(params.kind);
+    const kind = providerKind(params.kind);
     let config: unknown;
     try { config = typeof params.config === "string" ? JSON.parse(params.config) : params.config; } catch { throw new ProviderError("原生 JSON 格式无效"); }
     if (!config || typeof config !== "object" || Array.isArray(config)) throw new ProviderError("配置必须是对象");
@@ -1243,6 +1939,7 @@ export class DesktopRuntime {
   proxyStatus(): Promise<object> { return this.#providers.proxyStatus(); }
   async resetProxyHealth(id: string): Promise<object> { this.#providers.resetProxyHealth(id); return this.proxyStatus(); }
   async saveProxyPreferences(params: Record<string, unknown>): Promise<object> {
+    await this.#requireProviderEnabled("codex");
     if (this.#starting) throw new ProviderError("Host 正在启动，请稍后重试");
     if (!this.#service) await this.#checkExistingHost();
     const work = () => this.#providers.saveProxyPreferences(params);
@@ -1251,6 +1948,7 @@ export class DesktopRuntime {
     return result;
   }
   async saveCodexPreferences(params: Record<string, unknown>): Promise<CodexPreferences> {
+    await this.#requireProviderEnabled("codex");
     if (this.#starting) throw new ProviderError("Host 正在启动，请稍后重试");
     const work = async (): Promise<CodexPreferences> => {
       const result = await this.#providers.saveCodexPreferences(params as CodexPreferences);
@@ -1260,12 +1958,14 @@ export class DesktopRuntime {
     return this.#service ? this.#service.changeProvider("codex", work) : work();
   }
   async reorderProviders(kind: string, ids: unknown): Promise<ProviderSummary[]> {
-    const result = await this.#providers.reorder(agentKind(kind), ids);
-    this.#service?.announceProviderChange(agentKind(kind));
+    await this.#requireProviderEnabled(providerKind(kind));
+    const result = await this.#providers.reorder(providerKind(kind), ids);
+    this.#service?.announceProviderChange(providerKind(kind));
     return result;
   }
-  async mutateProvider(kind: string, operation: "save" | "switch" | "remove" | "copy", params: Record<string, unknown>): Promise<ProviderSummary[]> {
-    const selected = agentKind(kind);
+  async mutateProvider(kind: string, operation: "save" | "switch" | "remove" | "copy" | "default", params: Record<string, unknown>): Promise<ProviderSummary[]> {
+    const selected = providerKind(kind);
+    await this.#requireProviderEnabled(selected);
     if (this.#starting) throw new ProviderError("Host 正在启动，请稍后重试");
     const work = async (): Promise<ProviderSummary[]> => {
       let result: ProviderSummary[];
@@ -1277,6 +1977,7 @@ export class DesktopRuntime {
         result = await this.#providers.save(selected, String(params.id ?? ""), String(params.name ?? ""), config, params.create === true, params.addToLive !== false, providerMetadata(params.metadata ?? {}));
       }
       else if (operation === "switch") result = await this.#providers.switch(selected, String(params.id), params.enabled !== false);
+      else if (operation === "default") result = await this.#providers.setDefault(selected, String(params.id));
       else if (operation === "copy") result = await this.#providers.copy(selected, String(params.id));
       else result = await this.#providers.remove(selected, String(params.id));
       if (operation === "save" || operation === "remove") this.#usage.invalidate(selected, String(params.id));
@@ -1287,6 +1988,7 @@ export class DesktopRuntime {
   }
 
   async restartDshServer(): Promise<void> {
+    await this.#requireAgentEnabled("dsh");
     if (this.#desired) throw new Error("请先在概览中暂停 Host 连接，再重启 DSH Server");
     if (this.#installation) throw new Error("请等待 Agent 安装完成后再重启 DSH Server");
     await this.#checkExistingHost();
@@ -1305,16 +2007,107 @@ export class DesktopRuntime {
     this.log(restarted ? "DSH Server 已重启，请从 Host 重新打开网页工作台" : "DSH Server 未运行，已启动，请从 Host 打开网页工作台");
   }
 
+  #prepareClaudeIntegration(): void {
+    if (!this.#agentEnablement.allows("claude")) return;
+    this.#ensureClaudeIntegration(this.#claudeIntegrationPreference);
+    this.#scheduleClaudeDetection();
+  }
+
+  #providerCurrent(kind: AgentKind): () => boolean {
+    const lease = this.#agentEnablement.lease(kind);
+    const desktop = kind === "codex" ? this.#agentEnablement.lease("codexDesktop")
+      : kind === "dsh" ? this.#agentEnablement.lease("dshDesktop") : kind === KIMI_KIND ? this.#agentEnablement.lease(KIMI_DESKTOP_KIND) : undefined;
+    return () => lease?.isCurrent() === true || desktop?.isCurrent() === true;
+  }
+
+  async #requireProviderEnabled(kind: AgentKind): Promise<() => void> {
+    await this.readAgentEnablement();
+    const current = this.#providerCurrent(kind);
+    const requireCurrent = () => { if (!current()) throw new ProviderError("请先在 Agent 设置中启用此接入"); };
+    requireCurrent();
+    // A remote Agent reads its own computer's file; editing the local one would silently do nothing.
+    const remote = kind === "hermes" ? (await readHermesRemoteGatewaySettings(this.#stateDir)).host
+      : kind === "openclaw" ? (await readOpenClawDesktopSettings(this.#stateDir)).url.replace(/^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\/?$/, "") : "";
+    if (remote) throw new ProviderError("此 Agent 运行在远程主机，请在该主机上配置供应商");
+    return requireCurrent;
+  }
+
+  async #requireAgentEnabled(kind: AgentKind): Promise<void> {
+    await this.readAgentEnablement();
+    if (!this.#agentEnablement.allows(kind)) throw new Error("请先在 Agent 设置中启用此接入");
+  }
+
+  async setOpenCodeTuiTabs(enabled: unknown): Promise<{ enabled: boolean }> {
+    if (typeof enabled !== "boolean") throw new Error("无效的 OpenCode 会话栏设置");
+    if (this.#qa || (process.platform !== "darwin" && process.platform !== "win32")) throw new Error("此 Host 不支持配置 OpenCode 会话栏");
+    if (enabled) await this.#requireAgentEnabled("opencode");
+    const lease = enabled ? this.#agentEnablement.lease("opencode") : undefined;
+    const requireCurrent = () => { if (enabled && !lease?.isCurrent()) throw new Error("OpenCode 已停用"); };
+    try { await configureOpenCodeTuiTabs(enabled, requireCurrent); }
+    catch (error) {
+      if (error instanceof Error && !("code" in error)) throw error;
+      throw new Error("无法配置 OpenCode 会话栏，请检查 OpenCode 配置目录权限");
+    }
+    return { enabled };
+  }
+
   async openAgent(kind: string, mode = "setup", cwd?: string): Promise<void> {
+    const startLocal = kind === "agy" || kind === "opencode" || kind === "openclaw" || kind === "hermes";
+    if (this.#qa && (kind === "codexDesktop" || kind === "dshDesktop" || kind === KIMI_KIND || kind === KIMI_DESKTOP_KIND || startLocal)) throw new Error("QA Host 不打开正式 Agent 会话");
+    const source = AgentKindSchema.safeParse(kind);
+    if (source.success) await this.#requireAgentEnabled(source.data);
+    const lease = source.success ? this.#agentEnablement.lease(source.data) : undefined;
+    const requireCurrent = () => { if (!lease?.isCurrent()) throw new Error("此 Agent 已停用"); };
     if (mode !== "setup" && mode !== "tui") throw new Error("未知打开方式");
-    if (this.#qa && (kind === "codexDesktop" || kind === "dshDesktop")) throw new Error("QA Host 不打开正式桌面会话");
+    if (kind === "opencode" && mode === "tui") {
+      if (process.platform !== "darwin" && process.platform !== "win32") throw new Error("当前系统不支持从 Host 打开 OpenCode 终端");
+      const settings = this.#desired, service = this.#service;
+      if (!settings || !service) throw new Error("请先启动 Host，再打开 OpenCode 终端");
+      const requireHandoffCurrent = () => {
+        requireCurrent();
+        if (this.#desired !== settings || this.#service !== service) throw new Error("Host 已暂停，已取消打开 OpenCode 终端");
+      };
+      const workingDirectory = await terminalWorkspace(cwd);
+      requireHandoffCurrent();
+      const target = await service.openCodeTerminalTarget(workingDirectory);
+      requireHandoffCurrent();
+      const launch = await prepareOpenCodeTerminalLaunch(target, lease!.signal);
+      requireHandoffCurrent();
+      if (process.platform === "darwin") {
+        await openMacAgentTerminal({ stateDir: this.#stateDir, cwd: target.workspace, command: process.execPath,
+          args: launch.args, env: launch.environment, terminalEnvironmentKeys: OPENCODE_TUI_ENV_KEYS, cleanEnvironment: true, requireCurrent: requireHandoffCurrent });
+      } else {
+        const script = agentPowerShellScript({ command: process.execPath, prefixArgs: [] }, launch.args, launch.environment);
+        const encoded = Buffer.from(script, "utf16le").toString("base64");
+        try { await openWindowsConsole({ file: "powershell.exe", argumentLine: `-NoProfile -NoExit -EncodedCommand ${encoded}`, cwd: target.workspace }, { env: launch.environment }); }
+        catch (error) {
+          if (!(error instanceof WindowsConsoleLaunchError)) throw error;
+          this.log(`无法打开 OpenCode 终端界面：${error.message}`);
+          throw new Error("无法打开 OpenCode 终端界面，请重试");
+        }
+      }
+      return;
+    }
+    if (kind === KIMI_KIND || kind === KIMI_DESKTOP_KIND || startLocal) {
+      if (mode !== "setup") throw new Error("未知打开方式");
+      requireCurrent();
+      const service = this.#service;
+      if (!this.#desired || !service) throw new Error("请先启动 Host，再启动 Agent");
+      if (kind === "agy") await service.startAgy();
+      else if (kind === KIMI_KIND || kind === KIMI_DESKTOP_KIND) await service.startKimiCode(kind);
+      else await service.startLocalAgent(kind);
+      return;
+    }
     if (kind === "dsh") {
       const env = await this.#providers.environment("dsh");
+      requireCurrent();
       const service = await ensureDshWebService(env);
-      const client = await DshWebClient.connect({ url: service.url, env, ...(service.cli ? { cli: service.cli } : {}) });
-      try { await applyDshWebProvider(client, env); } finally { await client.stop(); }
       const script = `Start-Process -FilePath '${service.url.replaceAll("'", "''")}' -ErrorAction Stop`;
       try {
+        requireCurrent();
+        const client = await DshWebClient.connect({ url: service.url, env, ...(service.cli ? { cli: service.cli } : {}) });
+        try { requireCurrent(); await applyDshWebProvider(client, env); } finally { await client.stop(); }
+        requireCurrent();
         if (process.platform === "darwin") await execute("open", [service.url], { timeout: 15_000 });
         else await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { windowsHide: true, timeout: 15_000 });
       } catch { throw new Error("无法打开 DeepSeek 网页工作台，请检查默认浏览器"); }
@@ -1323,8 +2116,15 @@ export class DesktopRuntime {
     }
     if (kind === "codexDesktop") {
       if (mode !== "setup") throw new Error("未知打开方式");
-      if (this.#codexDesktopLifecycle !== undefined) await this.#codexDesktopLifecycle.ensureReady();
-      else await launchCodexDesktopApp();
+      // Opening Codex locally never waits for the phone attachment; its status follows as events.
+      const lifecycle = this.#codexDesktopLifecycle;
+      if (lifecycle !== undefined) { await lifecycle.openApp(); return; }
+      try {
+        await openCodexDesktop(this.#stateDir, lease?.signal);
+        requireCurrent();
+      } finally {
+        if (lease?.isCurrent() !== false) this.#publishCodexDesktopRecovery();
+      }
       return;
     }
     if (kind === "dshDesktop") {
@@ -1334,20 +2134,22 @@ export class DesktopRuntime {
     }
     if (kind === "claude") {
       const workingDirectory = await terminalWorkspace(cwd);
-      await this.#claudeLauncher().launch({ cwd: workingDirectory, launchId: randomUUID(), setup: mode === "setup" });
+      await this.#claudeLauncher().launch({ cwd: workingDirectory, launchId: randomUUID(), setup: mode === "setup", requireCurrent });
       return;
     }
     if (kind !== "pi" && kind !== "codex") throw new Error("未知 agent");
     if (kind === "codex") await this.#routing;
     const workingDirectory = kind === "pi" || mode === "tui" ? await terminalWorkspace(cwd) : homedir();
     const cli = kind === "pi" ? await resolvePiCommand() : await resolveCodexCommand();
+    requireCurrent();
     const remote = kind === "codex" && mode === "tui" && this.#codexRuntime?.isReady()
       ? await this.#codexRuntime.prepareTerminalLaunch(workingDirectory) : undefined;
     const quote = (value: string): string => `'${value.replaceAll("'", "''")}'`;
     const args = kind === "pi" ? [...cli.prefixArgs, ...PI_WORKSPACE_APPROVAL_ARGS, "-e", defaultExtensionPath()] : mode === "setup" ? [...cli.prefixArgs, "login"] : remote ? [...remote.prefixArgs, ...CODEX_STARTUP_ARGS, "--remote", remote.endpoint] : [...cli.prefixArgs, ...CODEX_STARTUP_ARGS, ...codexWorkspaceApprovalArgs(workingDirectory)];
     const command = remote?.command ?? cli.command;
+    requireCurrent();
     if (process.platform === "darwin") {
-      await openMacAgentTerminal({ stateDir: this.#stateDir, cwd: workingDirectory, command, args,
+      await openMacAgentTerminal({ stateDir: this.#stateDir, cwd: workingDirectory, command, args, requireCurrent,
         env: { ...process.env, ORBIS_STATE_DIR: this.#stateDir, ...(kind === "pi" ? PI_STARTUP_ENV : {}) }, ...(kind === "codex" ? { unsetEnv: ["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] } : {}) });
       return;
     }
@@ -1374,6 +2176,7 @@ export class DesktopRuntime {
   #dispose(): Promise<void> {
     // HOST-DESKTOP-CANCEL-01: revoke every lifecycle before the first await. A
     // slow service drain cannot leave a Desktop launch or native probe authorized.
+    this.#codexPending = undefined;
     const prepare = this.#codexPrepare; this.#codexPrepare = undefined; prepare?.abort();
     const service = this.#service; this.#service = undefined;
     const desktopLifecycle = this.#codexDesktopLifecycle; this.#codexDesktopLifecycle = undefined;
@@ -1384,6 +2187,7 @@ export class DesktopRuntime {
     const dshDesktop = this.#dshDesktopRuntime; this.#dshDesktopRuntime = undefined;
     const desktopStopped = desktopLifecycle?.stop().catch(error => this.log(String(error)));
     this.#lastStatus = "";
+    this.#lastCodexDesktopRecovery = undefined;
     const drain = (async () => {
       await service?.stop().catch(error => this.log(String(error)));
       await codexRuntime?.stop().catch(error => this.log(String(error)));
@@ -1412,6 +2216,13 @@ export class DesktopRuntime {
    * open, so it runs beside the serialized command queue and reports through `dshDesktopOpen` events. A second
    * click while it runs keeps the same open.
    */
+  #cancelDshDesktopOpen(): void {
+    const abort = this.#dshDesktopOpenAbort;
+    if (!abort) return;
+    abort.abort();
+    this.#emit({ event: "dshDesktopOpen", state: "idle" });
+  }
+
   #openDshDesktop(): void {
     if (this.#dshDesktopOpening !== undefined) return;
     const abort = this.#dshDesktopOpenAbort = new AbortController();
@@ -1427,12 +2238,147 @@ export class DesktopRuntime {
       this.#dshDesktopOpening = undefined;
       if (this.#dshDesktopOpenAbort === abort) this.#dshDesktopOpenAbort = undefined;
       if (abort.signal.aborted) return;
-      if (error !== undefined) this.log(`打开 DeepSeek 桌面版失败：${error}`);
+      if (error !== undefined) this.log(`打开 DeepSeek Desktop 失败：${error}`);
       this.#emit({ event: "dshDesktopOpen", state: "idle", ...(error === undefined ? {} : { error }) });
     });
   }
 
+  readExtensions(): Promise<AgentExtensionsSnapshot> {
+    return this.#extensions.read();
+  }
+
+  getExtensionMcp(id: string): Promise<DesktopMcpServerDetail> {
+    return this.#extensions.getMcpServer(id);
+  }
+
+  saveExtensionMcp(input: Record<string, unknown>): Promise<ExtensionMutationResult> {
+    const enabledTargets = input.enabledTargets && typeof input.enabledTargets === "object" && !Array.isArray(input.enabledTargets)
+      ? Object.fromEntries(
+        Object.entries(input.enabledTargets as Record<string, unknown>)
+          .filter(([k, v]) => ManagedExtensionTargetSchema.safeParse(k).success && typeof v === "boolean")
+          .map(([k, v]) => [k, v as boolean]),
+      )
+      : undefined;
+    return this.#extensions.saveMcpServer({
+      id: String(input.id ?? ""),
+      ...(typeof input.name === "string" ? { name: input.name } : {}),
+      spec: input.spec,
+      ...(typeof input.description === "string" ? { description: input.description } : {}),
+      ...(typeof input.homepage === "string" ? { homepage: input.homepage } : {}),
+      ...(typeof input.docs === "string" ? { docs: input.docs } : {}),
+      ...(Array.isArray(input.tags) ? { tags: input.tags.filter((t): t is string => typeof t === "string") } : {}),
+      ...(enabledTargets ? { enabledTargets } : {}),
+      ...(typeof input.create === "boolean" ? { create: input.create } : {}),
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  deleteExtensionMcp(id: string, expectedRevision?: unknown): Promise<ExtensionMutationResult> {
+    return this.#extensions.deleteMcpServer(id, typeof expectedRevision === "number" ? expectedRevision : undefined);
+  }
+
+  toggleExtensionMcp(input: Record<string, unknown>): Promise<ExtensionMutationResult> {
+    const target = ManagedExtensionTargetSchema.safeParse(input.target);
+    if (!target.success || typeof input.enabled !== "boolean") {
+      throw new ExtensionError("invalid_extension_target", "无效的目标 Agent 或启用状态");
+    }
+    return this.#extensions.toggleMcp({
+      serverId: String(input.serverId ?? input.id ?? ""),
+      target: target.data,
+      enabled: input.enabled,
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  installExtensionSkill(input: Record<string, unknown>): Promise<ExtensionMutationResult> {
+    const enabledTargets = input.enabledTargets && typeof input.enabledTargets === "object" && !Array.isArray(input.enabledTargets)
+      ? Object.fromEntries(
+        Object.entries(input.enabledTargets as Record<string, unknown>)
+          .filter(([k, v]) => ManagedExtensionTargetSchema.safeParse(k).success && typeof v === "boolean")
+          .map(([k, v]) => [k, v as boolean]),
+      )
+      : undefined;
+    const extraFiles = input.extraFiles && typeof input.extraFiles === "object" && !Array.isArray(input.extraFiles)
+      ? Object.fromEntries(
+        Object.entries(input.extraFiles as Record<string, unknown>)
+          .filter(([, v]) => typeof v === "string")
+          .map(([k, v]) => [k, v as string]),
+      )
+      : undefined;
+    return this.#extensions.installSkill({
+      directory: String(input.directory ?? input.id ?? ""),
+      ...(typeof input.sourceDir === "string" ? { sourceDir: input.sourceDir } : {}),
+      ...(typeof input.markdown === "string" ? { markdown: input.markdown } : {}),
+      ...(extraFiles ? { extraFiles } : {}),
+      ...(typeof input.name === "string" ? { name: input.name } : {}),
+      ...(typeof input.description === "string" ? { description: input.description } : {}),
+      ...(typeof input.repoUrl === "string" ? { repoUrl: input.repoUrl } : {}),
+      ...(typeof input.overwriteExisting === "boolean" ? { overwriteExisting: input.overwriteExisting } : {}),
+      ...(enabledTargets ? { enabledTargets } : {}),
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  deleteExtensionSkill(id: string, input: Record<string, unknown> = {}): Promise<ExtensionMutationResult> {
+    return this.#extensions.deleteSkill(id, {
+      ...(typeof input.keepSsotFiles === "boolean" ? { keepSsotFiles: input.keepSsotFiles } : {}),
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  toggleExtensionSkill(input: Record<string, unknown>): Promise<ExtensionMutationResult> {
+    const target = ManagedExtensionTargetSchema.safeParse(input.target);
+    if (!target.success || typeof input.enabled !== "boolean") {
+      throw new ExtensionError("invalid_extension_target", "无效的目标 Agent 或启用状态");
+    }
+    return this.#extensions.toggleSkill({
+      skillId: String(input.skillId ?? input.id ?? ""),
+      target: target.data,
+      enabled: input.enabled,
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  async setExtensionDeployMode(mode: unknown, expectedRevision?: unknown): Promise<ExtensionMutationResult> {
+    const parsed = SkillDeployModeSchema.safeParse(mode);
+    if (!parsed.success) {
+      throw new ExtensionError("invalid_deploy_mode", "无效的 Skill 部署模式");
+    }
+    return this.#extensions.setSkillDeployMode(
+      parsed.data,
+      typeof expectedRevision === "number" ? expectedRevision : undefined,
+    );
+  }
+
+  importExtensions(input: Record<string, unknown> = {}): Promise<ImportExtensionsResult> {
+    const sources = Array.isArray(input.sources)
+      ? input.sources.filter((s): s is "native" | "cc-switch" => s === "native" || s === "cc-switch")
+      : undefined;
+    return this.#extensions.importExtensions({
+      ...(sources && sources.length > 0 ? { sources } : {}),
+      ...(typeof input.syncAfterImport === "boolean" ? { syncAfterImport: input.syncAfterImport } : {}),
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  resyncExtensions(input: Record<string, unknown> = {}): Promise<ExtensionMutationResult> {
+    let target: ReturnType<typeof ManagedExtensionTargetSchema.parse> | undefined;
+    if (input.target !== undefined) {
+      const parsed = ManagedExtensionTargetSchema.safeParse(input.target);
+      if (!parsed.success) throw new ExtensionError("invalid_extension_target", "无效的目标 Agent");
+      target = parsed.data;
+    }
+    return this.#extensions.resync({
+      ...(target ? { target } : {}),
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
   async close(): Promise<void> {
+    this.cancelAgySetup();
+    await this.#agySetupCleanup;
+    this.#agyAuth = { ...DEFAULT_AGY_AUTH };
+    this.#agyVerified = false;
     this.#dshDesktopOpenAbort?.abort();
     this.#claudeIntegrationAbort?.abort();
     this.cancelInstall();

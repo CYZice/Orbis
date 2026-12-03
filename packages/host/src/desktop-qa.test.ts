@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { testDirectory } from "../../../scripts/test-fixtures/temp-directory.js";
+import { AgentKindSchema } from "@orbis/protocol";
 import { createRelayServer } from "../../relay/src/index.js";
 import { loadDesktopQa, type DesktopQaConfiguration } from "./desktop-qa.js";
 import { DesktopRuntime, type DesktopEvent } from "./desktop-runtime.js";
@@ -51,6 +52,32 @@ describe("QA-ACT-02 isolated desktop bridge", () => {
     } finally { await runtime.close(); }
   });
 
+  // HOST-AGENT-VERSION-01: publish the entire display catalog even when agents are off,
+  // without confusing exact protocol matches or integration references with a minimum.
+  it("publishes version requirements as separate desktop bootstrap metadata", async () => {
+    const { runtime } = await fixture();
+    try {
+      const result = await runtime.initialize() as {
+        agentVersionRequirements: Record<string, unknown>;
+        agentEnablement: { agents: Array<{ kind: string; label: string; enabled: boolean }> };
+      };
+      expect(Object.keys(result.agentVersionRequirements).sort()).toEqual([...AgentKindSchema.options].sort());
+      expect(result.agentVersionRequirements).toMatchObject({
+        claude: { kind: "minimum", version: "2.1.287" },
+        codexDesktop: { kind: "unknown" },
+        dsh: { kind: "baseline", version: "0.2.2-rc.2" },
+        dshDesktop: { kind: "baseline", version: "0.2.2-rc.2" },
+        kimiCode: { kind: "minimum", version: "2.6.3" },
+        kimiCodeDesktop: { kind: "embeddedServiceMinimum", version: process.platform === "win32" ? "2.8.1" : "2.6.2" },
+        opencode: { kind: "minimum", version: "2.3.2" },
+        openclaw: { kind: "localLaunchMinimum", version: "2026.11.5" },
+        agy: { kind: "minimum", version: "1.5.17" },
+      });
+      expect(result.agentEnablement.agents.some(row => !row.enabled)).toBe(true);
+      for (const row of result.agentEnablement.agents) expect(Object.keys(row).sort()).toEqual(["enabled", "kind", "label"]);
+    } finally { await runtime.close(); }
+  });
+
   // GUI settings cannot reconnect a test package to the production Relay, desktop backends or global integrations.
   it("uses package activation for a real connection and keeps the running Host isolated", async () => {
     const { root, qa, runtime, events } = await fixture();
@@ -71,6 +98,12 @@ describe("QA-ACT-02 isolated desktop bridge", () => {
         dshWebUrl: "http://127.0.0.1:43210/?token=productiontoken1234" });
       expect(events).toContainEqual({ event: "state", state: "connected" });
       const options = create.mock.calls[0]![0];
+      const initial = await runtime.readAgentEnablement();
+      expect(initial.agents.every(row => !row.enabled)).toBe(true);
+      expect(await options.agentEnablement?.read()).toEqual(initial);
+      expect(await runtime.setAgentEnablement({ kind: "pi", enabled: true, expectedRevision: initial.revision })).toMatchObject({ status: "applied" });
+      expect(await runtime.setAgentEnablement({ kind: "codexDesktop", enabled: true, expectedRevision: 1 })).toMatchObject({ status: "applied" });
+      expect(await runtime.setAgentEnablement({ kind: "dshDesktop", enabled: true, expectedRevision: 2 })).toMatchObject({ status: "applied" });
       expect(options).toMatchObject({ relayUrl: relay.url, credential: activation.credential, lanPort: 0,
         stateDir: join(root, "host"), sessionsRoot: join(qa.home, ".pi/agent/sessions"),
         codexDesktopLaunchable: false, dshDesktopLaunchable: false, claude: { configDir: join(qa.home, ".claude") } });
@@ -103,6 +136,7 @@ describe("QA-ACT-02 isolated desktop bridge", () => {
       await expect(runtime.enableCodexTerminal("/fixture")).rejects.toThrow("QA Host");
       await expect(runtime.openAgent("codexDesktop")).rejects.toThrow("QA Host");
       await expect(runtime.openAgent("dshDesktop")).rejects.toThrow("QA Host");
+      await expect(runtime.openAgent("kimiCode")).rejects.toThrow("QA Host");
     } finally { await runtime.close(); }
   });
 

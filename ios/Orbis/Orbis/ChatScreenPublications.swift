@@ -31,6 +31,7 @@ struct ChatScreenSnapshot {
     let inputError: String?
     let menuErrors: [String: String]
     let cachedSession: SessionSummary?
+    let cachedCodexResumeModes: [CodexLaunchMode]
     let activatingSessionId: String?
     let historyRevision: Int
     let historyPageRevision: Int
@@ -41,6 +42,7 @@ struct ChatScreenSnapshot {
     let notice: RuntimeNoticeProjection?
     let requests: [InteractionRequest]
     let responding: Set<String>
+    let interactionErrors: [String: String]
     let interactionText: String?
     let interactionPending: Bool
     let queue: [QueuedMessage]
@@ -70,17 +72,25 @@ struct ChatScreenSnapshot {
         uploads = tasks.filter { uploadIds.contains($0.id) }
         attached = tasks.filter { $0.direction == "upload" && $0.runtimeId == id && $0.sessionId == session && $0.attached }
         preparing = source.transfers.preparing
-        commands = source.commands[id] ?? []; workingBranch = source.workingBranches[id]
+        let availableCommands = source.commands[id] ?? []
+        let menu = availableCommands.filter { $0.name != SlashCommand.closeCapability && $0.name != SlashCommand.viewCloseCapability }
+        commands = availableCommands.contains { $0.name == SlashCommand.closeCapability || $0.name == SlashCommand.viewCloseCapability } && !menu.contains { $0.name == "quit" }
+            ? menu + [SlashCommand(name: "quit", description: nil, source: "builtin")] : menu
+        workingBranch = source.workingBranches[id]
         draftRevision = source.draftRevision; draft = runtime.map(source.draft) ?? ""
-        inputError = source.composerError(id) ?? source.objectError(id) ?? source.transfers.error
+        inputError = source.composerError(id) ?? source.objectError(id, includeCardOnly: false) ?? runtime.flatMap(source.transfers.uploadError)
         menuErrors = Dictionary(uniqueKeysWithValues: source.menuErrors.compactMap { key, value in let prefix = id + "\u{0}"; return key.hasPrefix(prefix) ? (String(key.dropFirst(prefix.count)), value) : nil })
-        cachedSession = source.isViewingCachedSession ? source.sessions.first { $0.sessionId == session } : nil
+        let cachedSession = source.isViewingCachedSession ? source.sessions.first { $0.sessionId == session } : nil
+        self.cachedSession = cachedSession
+        // CODEX-UNIFIED-RESUME-UI-01: backend readiness can change while the same cached page stays open.
+        cachedCodexResumeModes = cachedSession.map(source.codexResumeModes) ?? []
         activatingSessionId = source.activatingSessionId
         historyRevision = source.historyRevision; historyPageRevision = source.historyPageRevision
         historyLoading = source.historyLoading.contains(id); historyError = source.historyErrors[id]
         hasOlder = source.hasOlderHistory[id] == true; actionFeedback = source.actionFeedback
-        notice = source.notifications.visibleProjection(id)
+        notice = source.chatNoticeProjection(id, sessionId: session)
         requests = source.interactions[id] ?? []; responding = source.respondingRequestIds(id)
+        interactionErrors = source.interactionErrors[id] ?? [:]
         let status = source.interactionStatus(id)
         interactionText = status?.text; interactionPending = status?.pending ?? false
         queue = source.queuePanelItems(id); queueCancellations = source.unconfirmedQueueCancellations(id)
@@ -110,9 +120,11 @@ struct ChatComposerRuntimeFacts: Equatable {
     let contextUsage: RuntimeContextUsage?
     let permissionManagement: PermissionManagement?
     let backgroundTasks: BackgroundTaskInventory?
+    let steerSupported: Bool?
     init(_ r: RuntimeSummary) {
         runtimeId = r.runtimeId; sessionId = r.sessionId; status = r.status; cwd = r.cwd
         contextUsage = r.contextUsage; permissionManagement = r.permissionManagement; backgroundTasks = r.backgroundTasks
+        steerSupported = r.steerSupported
     }
 }
 struct ChatWorkingBranch: Equatable {
@@ -222,6 +234,7 @@ struct ChatComposerState: Equatable {
     let preparing: Bool
     let contextReady: Bool
     let cachedSession: SessionSummary?
+    let cachedCodexResumeModes: [CodexLaunchMode]
     let activatingSessionId: String?
     let runtime: ChatComposerRuntimeFacts?
     let workingBranch: ChatWorkingBranch?
@@ -243,6 +256,7 @@ struct ChatWorkspaceState: Equatable {
     let host: HostPairing?
     let requests: [InteractionRequest]
     let responding: Set<String>
+    let interactionErrors: [String: String]
     let interactionText: String?
     let interactionPending: Bool
     let queue: [QueuedMessage]
@@ -504,6 +518,9 @@ final class ChatScreenModel {
             viewport.commit(regions.transcript)
             transcriptInputRevision &+= 1
             transcript = regions.transcript
+        } else {
+            // A fast completion can coalesce with the start without changing the transcript (e.g. retry returns the same error).
+            viewport.reconcileHistoryLoading(regions.transcript.historyLoading)
         }
         if force || composer != regions.composer { invalidated |= ChatSchedulingTrace.RegionMask.composer; composer = regions.composer }
         if force || notices != regions.notices { invalidated |= ChatSchedulingTrace.RegionMask.notices; notices = regions.notices }
@@ -520,9 +537,9 @@ final class ChatScreenModel {
             shell = .init(target: target, kind: s.kind, cached: s.cached)
             header = .init(target: target, kind: s.kind, displayName: s.displayName, connection: s.connection, syncing: s.syncing, modelReady: s.modelReady, executionReady: s.executionReady, modelSaveState: s.modelSaveState, modelSaveFailed: s.modelSaveFailed, runtimeFacts: s.runtime.map(ChatHeaderRuntimeFacts.init))
             transcript = .init(target: target, kind: s.kind, transcript: s.transcript, hasMessages: s.hasMessages, canSend: s.canSend, syncing: s.syncing, cached: s.cached, connection: s.connection, streaming: s.streaming, pending: s.pending, pendingActions: s.pendingActions, uploads: s.uploads, historyRevision: s.historyRevision, historyPageRevision: s.historyPageRevision, historyLoading: s.historyLoading, historyError: s.historyError, hasOlder: s.hasOlder, actionFeedback: s.actionFeedback, rewind: s.rewind, status: s.runtime?.status)
-            composer = .init(target: target, kind: s.kind, canSend: s.canSend, cached: s.cached, connection: s.connection, draftRevision: s.draftRevision, commands: s.commands, pendingActions: s.pendingActions, attached: s.attached, preparing: s.preparing, contextReady: s.contextReady, cachedSession: s.cachedSession, activatingSessionId: s.activatingSessionId, runtime: s.runtime.map(ChatComposerRuntimeFacts.init), workingBranch: s.workingBranch.map(ChatWorkingBranch.init), inputError: s.inputError, menuErrors: s.menuErrors)
+            composer = .init(target: target, kind: s.kind, canSend: s.canSend, cached: s.cached, connection: s.connection, draftRevision: s.draftRevision, commands: s.commands, pendingActions: s.pendingActions, attached: s.attached, preparing: s.preparing, contextReady: s.contextReady, cachedSession: s.cachedSession, cachedCodexResumeModes: s.cachedCodexResumeModes, activatingSessionId: s.activatingSessionId, runtime: s.runtime.map(ChatComposerRuntimeFacts.init), workingBranch: s.workingBranch.map(ChatWorkingBranch.init), inputError: s.inputError, menuErrors: s.menuErrors)
             notices = .init(target: target, notice: s.notice, connection: s.connection, launch: s.launch, isLaunchPage: s.isLaunchPage, supported: ["codex", "codexDesktop"].contains(s.runtime?.agentKind ?? ""))
-            workspace = .init(target: target, host: s.host, requests: s.requests, responding: s.responding, interactionText: s.interactionText, interactionPending: s.interactionPending, queue: s.queue, queueCancellations: s.queueCancellations, canSend: s.canSend)
+            workspace = .init(target: target, host: s.host, requests: s.requests, responding: s.responding, interactionErrors: s.interactionErrors, interactionText: s.interactionText, interactionPending: s.interactionPending, queue: s.queue, queueCancellations: s.queueCancellations, canSend: s.canSend)
         }
     }
     func waitForPending() async { while let pending = task { await pending.value } }

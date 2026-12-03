@@ -18,10 +18,10 @@ const settle = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0
 // detection held Connect, Pause and Add phone. These cases pin which commands may now pass which.
 describe("desktop command lanes", () => {
   it("classifies only read-only probes as background and connection commands as lifecycle", () => {
-    expect(["detect", "state.read", "state.range", "provider.check", "provider.models"].map(desktopCommandLane)).toEqual(Array(5).fill("background"));
+    expect(["detect", "state.read", "state.range", "provider.check", "provider.models", "extensions.read", "extensions.mcp.get"].map(desktopCommandLane)).toEqual(Array(7).fill("background"));
     expect(["start", "pair", "cancelPair"].map(desktopCommandLane)).toEqual(Array(3).fill("lifecycle"));
     expect(["stop", "shutdown"].map(desktopCommandLane)).toEqual(["preempt", "preempt"]);
-    for (const method of ["initialize", "updateAgent", "installAll", "provider.save", "rename", "revoke", "restartDshServer", "unknown"]) {
+    for (const method of ["initialize", "updateAgent", "installAll", "provider.save", "extensions.mcp.save", "extensions.mcp.toggle", "extensions.skill.install", "extensions.skill.toggle", "extensions.import", "extensions.resync", "rename", "revoke", "restartDshServer", "unknown"]) {
       expect(desktopCommandLane(method)).toBe("exclusive");
     }
   });
@@ -95,6 +95,23 @@ describe("desktop command lanes", () => {
     detect.release(); await settle();
     expect(shutdown.started()).toBe(true);
     start.release(); shutdown.release(); await lanes.drain();
+  });
+
+  // AGY-15: an unreachable Google endpoint must not hold up other sources or pause.
+  it("serializes AGY setup separately from Host lifecycle and detection", async () => {
+    const lanes = new DesktopCommandLanes(); const log: string[] = [];
+    const verify = gate(log, "verify"); const apply = gate(log, "apply");
+    const detect = gate(log, "detect"); const stop = gate(log, "stop");
+    void lanes.enqueue("agy.setup.verify", verify.task);
+    void lanes.enqueue("agy.setup.apply", apply.task);
+    void lanes.enqueue("detect", detect.task);
+    void lanes.enqueue("stop", stop.task);
+    await settle();
+    expect(verify.started() && detect.started() && stop.started()).toBe(true);
+    expect(apply.started()).toBe(false);
+    verify.release(); await settle();
+    expect(apply.started()).toBe(true);
+    apply.release(); stop.release(); detect.release(); await lanes.drain();
   });
 
   it("keeps running later commands after one fails", async () => {

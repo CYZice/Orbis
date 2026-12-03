@@ -4,12 +4,17 @@ import android.graphics.Bitmap
 import android.os.SystemClock
 import android.view.WindowInsets
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
@@ -23,23 +28,72 @@ import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import java.io.File
+import kotlin.math.roundToInt
 
 /** S43 / SC64 / M29: compare full controls with the physical safe viewport, not clipped semantics. */
 class BottomSheetInstrumentedTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
-    @Test fun protocolFooterFitsThePhysicalWindow() {
-        compose.setContent { OrbisTheme {
-            ProtocolChoiceSheet(RelayTransportMode.AUTO, true, {}, {})
+    /** S67: the scrim must never catch a white outer edge; the actual face drives recessed controls. */
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Test fun modalSheetUsesItsGroundAndCannotBrightenTheScrim() {
+        val ground = Color(0xFFB5C9DF)
+        compose.setContent { OrbisTheme(darkTheme = false) {
+            val page = rememberNeumorphColors().base
+            Box(Modifier.fillMaxSize().background(page))
+            OrbisBottomSheet(onDismissRequest = {}, containerColor = ground, dragHandle = null) {
+                Spacer(Modifier.fillMaxWidth().height(48.dp).testTag("modal-face-sample"))
+                NeumorphSurface(Modifier.fillMaxWidth().height(64.dp).testTag("modal-recess-sample"),
+                    shape = RoundedCornerShape(12.dp), style = NeumorphStyle.Pressed) {}
+                Spacer(Modifier.height(60.dp))
+            }
         } }
-        capture("protocol")
-        assertFullyVisible(compose.onNodeWithTag("relay-mode-WS"))
-        assertFullyVisible(compose.onNodeWithTag("protocol-apply"))
+        fun midpoint(tag: String): Offset {
+            val node = compose.onNodeWithTag(tag).fetchSemanticsNode()
+            return node.positionOnScreen + Offset(node.size.width / 2f, node.size.height / 2f)
+        }
+        val top = compose.onNodeWithTag("orbis-sheet-surface").fetchSemanticsNode().positionOnScreen.y.roundToInt()
+        val face = midpoint("modal-face-sample")
+        val recess = midpoint("modal-recess-sample")
+        val x = face.x.roundToInt()
+        val frame = capture("modal-lighting-ground")
+        try {
+            assertEquals(ground.toArgb(), frame.getPixel(x, face.y.roundToInt()))
+            assertEquals(ground.toArgb(), frame.getPixel(x, recess.y.roundToInt()))
+            val backdrop = frame.getPixel(x, top - with(compose.density) { 24.dp.roundToPx() })
+            val near = with(compose.density) { 10.dp.roundToPx() }
+            for (y in top - near until top) {
+                val pixel = frame.getPixel(x, y)
+                val lightLeak = listOf(16, 8, 0).any { shift ->
+                    ((pixel shr shift) and 255) > ((backdrop shr shift) and 255) + 2
+                }
+                assertTrue("Modal edge brightened the scrim at row $y", !lightLeak)
+            }
+        } finally { frame.recycle() }
+    }
+
+    /** SC134: the explanation is on demand and remains available when sharing cannot be enabled. */
+    @Test fun telemetryInfoWorksWithoutRelayPairing() {
+        compose.setContent { OrbisTheme {
+            DesignSettingsScreen(RemoteState(), {}, true, onOpenAgent = {})
+        } }
+        val info = compose.onNodeWithTag("settings-device-telemetry-info").performScrollTo()
+        val toggle = compose.onNodeWithTag("settings-device-telemetry")
+        toggle.assertIsDisplayed().assertIsNotEnabled().assertIsOff()
+        compose.onNodeWithText(L10n.tr("配对 Relay 后可设置")).assertIsDisplayed()
+        val explanation = compose.onNodeWithText(L10n.tr("Relay 会汇总活跃设备数量，以了解有多少人在使用并规划服务器开支。开启后，Relay 还会统计此设备的收发流量、连接次数和时长。遥测不会收集聊天内容、文件内容或密码。"))
+        explanation.assertDoesNotExist()
+        info.assertIsDisplayed().assertIsEnabled().performClick()
+        explanation.assertIsDisplayed()
+        capture("SC134-device-usage-info").recycle()
+        compose.onNodeWithText(L10n.tr("知道了")).performClick()
+        explanation.assertDoesNotExist()
+        toggle.assertIsNotEnabled().assertIsOff()
     }
 
     @Test fun languageLastChoiceFitsThePhysicalWindow() {
         compose.setContent { OrbisTheme {
-            DesignSettingsScreen(RemoteState(), {}, true, {})
+            DesignSettingsScreen(RemoteState(), {}, true, onOpenAgent = {})
         } }
         compose.onNodeWithTag("settings-language").performScrollTo().performClick()
         capture("language")
@@ -89,7 +143,7 @@ class BottomSheetInstrumentedTest {
         capture("directory")
     }
 
-    /** S51 / SC73: browsing up and retrying stay in the sheet instead of pre-running its exit. */
+    /** S51 / SC73 / FILE-BROWSER-01: direct path entry keeps navigation and retry inside the sheet. */
     @Test fun draftDirectoryNavigationKeepsTheSheetAlive() {
         val browsed = mutableListOf<String?>()
         val ups = mutableListOf<String?>()
@@ -102,10 +156,13 @@ class BottomSheetInstrumentedTest {
         } }
         compose.onNodeWithTag("draft-directory").performClick()
         compose.runOnIdle { browsed.clear() }
+        compose.onAllNodes(hasSetTextAction()).onLast().performTextClearance()
+        compose.onAllNodes(hasSetTextAction()).onLast().performTextInput("/workspace/nested")
+        compose.onNodeWithTag("remote-directory-jump").performClick()
         compose.onNodeWithText("重新读取").performClick()
         compose.onNodeWithText("上一级").performClick()
         compose.runOnIdle {
-            assertEquals(listOf<String?>("/workspace"), browsed)
+            assertEquals(listOf<String?>("/workspace/nested", "/workspace"), browsed)
             assertEquals(listOf<String?>("up"), ups)
         }
         // A committed exit that the sheet never owns leaves a transparent window behind, so the
@@ -115,23 +172,30 @@ class BottomSheetInstrumentedTest {
         compose.onNodeWithTag("orbis-sheet-window").assertDoesNotExist()
     }
 
-    @Test fun downloadBrowserKeepsItsFooterAndOnlyDownloadsAfterExit() {
+    /** FILE-BROWSER-01: multiple selected files queue together only after the sheet exit. */
+    @Test fun downloadBrowserKeepsItsFooterAndOnlyDownloadsAllSelectedFilesAfterExit() {
         val open = mutableStateOf(true)
         val downloads = mutableListOf<String>()
+        val initial = browseState()
+        val state = initial.copy(sessionBrowse = initial.sessionBrowse!!.copy(forDownload = true, entries = listOf(
+            SessionBrowseEntry("report.txt", false, false), SessionBrowseEntry("notes.md", false, false),
+        )))
         compose.setContent { OrbisTheme {
-            if (open.value) DownloadFileSheet(browseState(), { open.value = false }, {}, {}, {}, { downloads += it })
+            if (open.value) DownloadFileSheet(state, { open.value = false }, {}, {}, {}, { downloads += it })
         } }
         compose.onNodeWithText("report.txt").performClick()
-        reveal(compose.onNodeWithText("下载到手机"))
-        assertFullyVisible(compose.onNodeWithText("下载到手机"))
-        capture("download")
+        compose.onNodeWithText("notes.md").performClick()
+        val action = compose.onNodeWithText("下载所选 2 个文件")
+        reveal(action)
+        assertFullyVisible(action)
+        capture("download-multiple")
         compose.mainClock.autoAdvance = false
-        compose.onNodeWithText("下载到手机").performClick()
+        action.performClick()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(64)
         compose.runOnIdle { assertTrue(downloads.isEmpty()) }
         compose.mainClock.advanceTimeBy(400)
-        compose.runOnIdle { assertEquals(listOf("/workspace/report.txt"), downloads) }
+        compose.runOnIdle { assertEquals(listOf("/workspace/report.txt", "/workspace/notes.md"), downloads) }
         compose.onNodeWithTag("orbis-sheet-window").assertDoesNotExist()
     }
 
@@ -170,8 +234,9 @@ class BottomSheetInstrumentedTest {
             questions = listOf(QuestionnaireQuestion("scope", "处理哪些目录？",
                 (0..12).map { InteractionOption("$it", "目录选项 $it") }, multiSelect = true)))
         compose.setContent { OrbisTheme {
-            InteractionWorkspace(listOf(request), true, emptySet(), null, { _, _ -> }, { _, _ -> },
-                { _, _ -> }, { _, _ -> }, {})
+            InteractionWorkspace(listOf(request), true, emptySet(),
+                respondConfirm = { _, _ -> }, respondValue = { _, _ -> }, respondValues = { _, _ -> },
+                respondQuestionnaire = { _, _ -> }, onCancel = {})
         } }
         compose.onNodeWithText("目录选项 12").performScrollTo().performClick()
         assertFullyVisible(compose.onNodeWithText("目录选项 12"))
@@ -303,15 +368,17 @@ class BottomSheetInstrumentedTest {
         assertTrue("Control is clipped: $full vs $clipped", with(compose.density) { (full.bottom - full.top).toPx() } <= clipped.height + 1)
     }
 
-    private fun capture(name: String) {
+    private fun capture(name: String): Bitmap {
         compose.waitForIdle()
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.waitForIdleSync()
         // Window composition can be idle before SurfaceFlinger presents the dialog's buffer.
         SystemClock.sleep(250)
         val context = instrumentation.targetContext
+        val frame = instrumentation.uiAutomation.takeScreenshot()
         File(context.getExternalFilesDir(null), "bottom-sheet-$name.png").outputStream().use {
-            instrumentation.uiAutomation.takeScreenshot().compress(Bitmap.CompressFormat.PNG, 100, it)
+            frame.compress(Bitmap.CompressFormat.PNG, 100, it)
         }
+        return frame
     }
 }

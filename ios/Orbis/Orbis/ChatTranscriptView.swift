@@ -71,6 +71,7 @@ private struct ChatNativeMessageInputs: Equatable {
     let rewind: RuntimeOption?
     let rewindEnabled: Bool
     let pending: PendingSend.State?
+    let pendingSubmissionConfirmed: Bool
     let uploads: [FileTransfer]
     let context: ChatReadContext
     let changes: ObjectIdentifier
@@ -154,9 +155,15 @@ struct ChatTranscriptView: View, Equatable {
         let revision = model.transcriptInputRevision
         let _ = ChatSchedulingTrace.regionBody(.transcript)
         let _ = ChatDebugProbes.rendered(.transcript)
-        conversation(state: state, revision: revision).overlay(alignment: .top) {
-            ChatNoticesRegion(model: model, actions: actions, mountToken: mountToken, viewport: viewport,
-                setComposerFocused: setComposerFocused, onBack: onBack, retryHistory: { _ = loadOlder(retrying: true) }).equatable()
+        VStack(spacing: 0) {
+            ChatLaunchNoticeRegion(model: model, actions: actions, mountToken: mountToken, onBack: onBack,
+                onReturnToNewSession: mount.onReturnToNewSession).equatable()
+            conversation(state: state, revision: revision).overlay(alignment: .top) {
+                ChatNoticesRegion(model: model, actions: actions, mountToken: mountToken, viewport: viewport,
+                    setComposerFocused: setComposerFocused, onBack: onBack,
+                    retryHistory: { _ = loadOlder(retrying: true, hapticOnAcceptance: true) },
+                    onReturnToNewSession: mount.onReturnToNewSession).equatable()
+            }
         }
         .onReceive(acceptedSends) { beginSendFeedback(existing: $0) }
         .onDisappear {
@@ -185,13 +192,20 @@ struct ChatTranscriptView: View, Equatable {
                 }
             }
             .orbisAnchor(sendFlight.viewport)
-            .overlay(alignment: .bottomTrailing) {
-                ChatJumpToLatestView(viewport: viewport, hasRows: !state.transcript.rows.isEmpty,
-                    accent: OrbisPalette(scheme).agent(state.kind), jump: jumpToLatest)
+            .overlay(alignment: .bottom) {
+                ChatBottomOverlayRegion(
+                    model: model,
+                    actions: actions,
+                    runtimeId: actions.runtimeId,
+                    viewport: viewport,
+                    hasRows: !state.transcript.rows.isEmpty,
+                    showWorkspace: !state.cached,
+                    accent: OrbisPalette(scheme).agent(state.kind),
+                    jump: jumpToLatest
+                ).equatable()
             }
             .modifier(ChatHistoryAccessibility(enabled: state.hasOlder && !state.historyLoading && state.historyError == nil,
-                                               load: { _ = loadOlder() }))
-            .overlay(alignment: .bottom) { ChatActionFeedbackView(feedback: state.actionFeedback) }
+                                               load: { _ = loadOlder(hapticOnAcceptance: true) }))
             .onChange(of: state.historyRevision) { _, _ in
                 sendFlight.clear()
                 nativeInteractions.reset()
@@ -226,7 +240,7 @@ struct ChatTranscriptView: View, Equatable {
                     guard ownsViewport else { return }
                     self.viewport.update { $0.directionChanged(towardEarlier: earlier) }
                 }, pagingOwner: { ownsViewport && viewport.canLoadHistory() ? viewport.nativeState.contextGeneration : nil },
-                    onHistoryPull: { _ = loadOlder() }))
+                    onHistoryProgress: updateHistoryPull, onHistoryPull: { _ = loadOlder() }))
                 .background {
                     if #unavailable(iOS 18.0) { LegacyScrollInteraction(onInteraction: userInteractionChanged) }
                 }
@@ -251,13 +265,15 @@ struct ChatTranscriptView: View, Equatable {
     private func messageInputs(_ row: ChatRow, state: ChatTranscriptState,
                                context: ChatReadContext, streaming: Set<String>) -> ChatNativeMessageInputs {
         let transcript = state.transcript
+        let pendingItem = row.isUser ? state.pending.item(row.messages.first?.messageId) : nil
         return ChatNativeMessageInputs(revision: row.contentRevision, kind: state.kind,
             toolResults: transcript.toolResultsByRow[row.id] ?? [:], timings: transcript.timingsByRow[row.id] ?? [],
             changeAnchors: transcript.changeAnchorsByRow[row.id] ?? [],
             streaming: streaming.isEmpty ? [] : streaming.intersection(row.messages.map(\.messageId)),
             rewind: row.isUser ? state.rewind[row.id] : nil,
             rewindEnabled: row.isUser && state.canSend && state.status == "idle" && state.pendingActions.isEmpty,
-            pending: row.isUser ? state.pending.item(row.messages.first?.messageId)?.state : nil,
+            pending: pendingItem?.state,
+            pendingSubmissionConfirmed: pendingItem?.submissionConfirmed ?? false,
             uploads: row.isUser ? pendingUploads(row.messages.first?.messageId, state: state) : [],
             context: context, changes: ObjectIdentifier(target.owner.turnFileChanges), canSend: row.isUser && state.canSend)
     }
@@ -268,7 +284,7 @@ struct ChatTranscriptView: View, Equatable {
             changes: target.owner.turnFileChanges, readContext: inputs.context,
             changeAnchors: inputs.changeAnchors, streamingMessageIds: inputs.streaming, replyArrivals: viewport.arrivals,
             rewindOption: inputs.rewind, rewindEnabled: inputs.rewindEnabled,
-            pending: inputs.pending, uploads: inputs.uploads, canResend: inputs.canSend,
+            pending: inputs.pending, pendingSubmissionConfirmed: inputs.pendingSubmissionConfirmed, uploads: inputs.uploads, canResend: inputs.canSend,
             onRewind: { option in
                 if actions.isCurrent, actions.moveHistory(to: option, fallbackText: row.messages.first?.text) {
                     LiveActivityCoordinator.shared.cancelQueuedOpen()
@@ -342,7 +358,7 @@ struct ChatTranscriptView: View, Equatable {
                     guard ownsViewport else { return }
                     viewport.update { $0.directionChanged(towardEarlier: earlier) }
                 }, canPageHistory: { ownsViewport && viewport.canLoadHistory() },
-                onHistoryPull: { _ = loadOlder() }, reduceMotion: reduceMotion)
+                onHistoryProgress: updateHistoryPull, onHistoryPull: { _ = loadOlder() }, reduceMotion: reduceMotion)
         }
         }
         .background { ChatTranscriptInteractionHost(state: nativeInteractions) }
@@ -383,9 +399,14 @@ struct ChatTranscriptView: View, Equatable {
         self.viewport.update { $0.jumpToLatest() }
     }
 
-    private func loadOlder(retrying: Bool = false) -> Bool {
+    private func updateHistoryPull(_ progress: CGFloat) {
+        if ownsViewport, viewport.historyPullChanged(progress) { OrbisHaptics.commit() }
+    }
+
+    private func loadOlder(retrying: Bool = false, hapticOnAcceptance: Bool = false) -> Bool {
         guard ownsViewport, viewport.canLoadHistory(retrying: retrying), actions.loadOlderHistory() else { return false }
-        viewport.acceptedHistory(retrying: retrying)
+        viewport.acceptedHistory()
+        if hapticOnAcceptance { OrbisHaptics.commit() }
         return true
     }
 
@@ -624,21 +645,30 @@ private struct LegacyScrollInteraction: UIViewRepresentable {
     }
 }
 
-private struct ChatActionFeedbackView: View {
-    let feedback: String?
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.orbisReduceMotion) private var reduced
-    @Environment(\.chatVisualActivity) private var activity
+/// Coordinates bottom transcript overlays (JumpToLatest above InteractionWorkspace) in one vertical
+/// stack and reports their combined bounds so F3 toasts sit cleanly above both without overlap.
+private struct ChatBottomOverlayRegion: View, Equatable {
+    let model: ChatScreenModel
+    let actions: ChatSessionActions
+    let runtimeId: String
+    let viewport: ChatViewportController
+    let hasRows: Bool
+    let showWorkspace: Bool
+    let accent: Color
+    let jump: () -> Void
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.actions == rhs.actions && lhs.runtimeId == rhs.runtimeId &&
+            lhs.hasRows == rhs.hasRows && lhs.showWorkspace == rhs.showWorkspace && lhs.accent == rhs.accent
+    }
     var body: some View {
-        Group {
-            if let feedback {
-                Label(feedback, systemImage: "checkmark").font(.orbisCaption(.medium))
-                    .foregroundStyle(OrbisPalette(scheme).success)
-                    .padding(.horizontal, 14).frame(minHeight: 32)
-                    .neuSurface(radius: 16, intensity: 0.5, concentric: false)
-                    .padding(.bottom, 12).transition(.opacity)
+        VStack(alignment: .trailing, spacing: 0) {
+            ChatJumpToLatestView(viewport: viewport, hasRows: hasRows, accent: accent, jump: jump)
+            if showWorkspace {
+                InteractionWorkspaceView(model: model, actions: actions, runtimeId: runtimeId).equatable()
             }
-        }.animation(reduced || activity?.active == false ? nil : .orbisFade, value: feedback)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .anchorPreference(key: FeedbackBottomAnchorKey.self, value: .bounds) { [.init(scope: .chat, bounds: $0)] }
     }
 }
 

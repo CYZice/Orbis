@@ -44,6 +44,7 @@ private struct DirectorySurfaceKey: Equatable {
 @MainActor
 final class OrbisStore: ObservableObject {
     @Published private(set) var pairings: [HostPairing] = [] { didSet { hubFactsChanged() } }
+    private(set) var pairingInventoryConfirmed: Bool
     @Published private(set) var selectedHostId: String? { didSet { hubFactsChanged() } }
     @Published private(set) var isPairing = false { didSet { hubFactsChanged() } }
     @Published private(set) var pairingError: String? { didSet { hubFactsChanged() } }
@@ -79,7 +80,8 @@ final class OrbisStore: ObservableObject {
     init(secure: SecureStorage = SecureStore.shared, transport: OrbisTransport? = nil, deviceName: String? = nil,
          autoConnect: Bool = true, preferences: UserDefaults? = .standard, transferRoot: URL? = nil,
          transportFactory: ((HostPairing) -> OrbisTransport)? = nil, localStores: HostLocalStores? = nil) {
-        self.secure = secure; self.preferences = preferences
+        let stored = secure.confirmedPairings()
+        self.secure = secure; self.preferences = preferences; pairingInventoryConfirmed = stored != nil
         self.localStores = localStores ?? HostLocalStores()
         #if canImport(UIKit)
         self.deviceName = deviceName ?? UIDevice.current.name
@@ -96,7 +98,7 @@ final class OrbisStore: ObservableObject {
         }
         emptyConnection = HostConnection(secure: secure, autoConnect: false, preferences: nil,
             transferRoot: root.appendingPathComponent("Unpaired"), isolated: true)
-        for pairing in secure.pairings() {
+        for pairing in stored ?? [] {
             if let index = pairings.firstIndex(where: { $0.hostId == pairing.hostId }) { pairings[index] = pairing }
             else { pairings.append(pairing) }
         }
@@ -199,6 +201,8 @@ final class OrbisStore: ObservableObject {
         guard connections[hostId] != nil else { return }
         if selectedHostId != hostId { activeConnection.setHistoryWindowVisible(false); activeConnection.hostState.setCatalogVisible(false) }
         if selectedHostId != hostId {
+            activeConnection.cancelQueuedAgentDial()
+            activeConnection.transfers.browserPreview.close()
             activeConnection.toolContent.close(); activeConnection.turnFileChanges.closeViewer()
             activeConnection.clearFeedbackScope(preservingConnectionConditions: true); activeConnection.setFeedbackForeground(false)
             connections[hostId]?.clearFeedbackScope(preservingConnectionConditions: true)
@@ -230,6 +234,7 @@ final class OrbisStore: ObservableObject {
             return
         }
         observations.removeValue(forKey: hostId)?.cancel(); started.remove(hostId)
+        pairingInventoryConfirmed = true
         connection.purgeLocalData(); connections[hostId] = nil; pairings = next
         let cleanupId = UUID()
         cleanupTasks[cleanupId] = Task { [weak self] in
@@ -243,6 +248,9 @@ final class OrbisStore: ObservableObject {
         if let selectedHostId { preferences?.set(selectedHostId, forKey: "orbis.selectedHostId") }
         else { preferences?.removeObject(forKey: "orbis.selectedHostId") }
         refreshScreenPublications()
+    }
+    func clearPairingError() {
+        if pairingError != nil { pairingError = nil }
     }
     func pair(from rawQR: String) {
         guard !isPairing else { return }
@@ -259,7 +267,7 @@ final class OrbisStore: ObservableObject {
                     var next = self.pairings
                     if let index = next.firstIndex(where: { $0.hostId == pairing.hostId }) { next[index] = pairing } else { next.append(pairing) }
                     do {
-                        try self.secure.savePairings(next); self.pairings = next
+                        try self.secure.savePairings(next); self.pairingInventoryConfirmed = true; self.pairings = next
                         self.install(pairing, connect: true); self.selectHost(pairing.hostId)
                     } catch { self.pairingError = FeedbackText.reason(error.localizedDescription) }
                 case .failure(let error): self.pairingError = FeedbackText.reason(error.localizedDescription)
@@ -293,9 +301,6 @@ final class OrbisStore: ObservableObject {
     var selectedRuntimeId: String? { activeConnection.selectedRuntimeId }
     var connection: ConnectionState { activeConnection.connection }
     var activePath: String? { activeConnection.activePath }
-    var relayTransportKind: RelayTransportKind? { activeConnection.relayTransportKind }
-    var relayTransportMode: RelayTransportMode { activeConnection.relayTransportMode }
-    func setRelayTransportMode(_ mode: RelayTransportMode) { activeConnection.setRelayTransportMode(mode) }
     var errorMessage: String? { activeConnection.errorMessage }
     var feedback: FeedbackState { activeConnection.feedback }
     func presentFeedback(_ level: FeedbackLevel, _ message: String, condition: FeedbackCondition? = nil, key: String? = nil, action: FeedbackAction? = nil) {
@@ -321,6 +326,8 @@ final class OrbisStore: ObservableObject {
     var commands: [String: [SlashCommand]] { activeConnection.commands }
     var supportedAgents: [String]? { activeConnection.supportedAgents }
     var sessionConfigurationSupported: Bool { activeConnection.sessionConfigurationSupported }
+    var openClawNegotiated: Bool { activeConnection.openClawNegotiated }
+    func supportsSessionConfiguration(for agent: String) -> Bool { activeConnection.supportsSessionConfiguration(for: agent) }
     var sessionConfiguration: SessionConfigurationSnapshot? { activeConnection.sessionConfiguration }
     var sessionConfigurationValues: SessionConfigurationValues { activeConnection.sessionConfigurationValues }
     var sessionConfigurationRequest: String? { activeConnection.sessionConfigurationRequest }
@@ -341,7 +348,9 @@ final class OrbisStore: ObservableObject {
     var historyRevision: Int { activeConnection.historyRevision }
     var interactions: [String: [InteractionRequest]] { activeConnection.interactions }
     func respondingRequestIds(_ runtimeId: String) -> Set<String> { activeConnection.respondingRequestIds(runtimeId) }
-    func interactionStatus(_ runtimeId: String) -> (text: String, pending: Bool)? { activeConnection.interactionStatus(runtimeId) }
+    func interactionStatus(_ runtimeId: String) -> (text: String, pending: Bool)? {
+        activeConnection.interactionStatus(runtimeId).map { ($0.text, $0.pending) }
+    }
     func configStatus(_ runtimeId: String, setting: String) -> (label: String, mark: String)? { activeConnection.configStatus(runtimeId, setting: setting) }
     func sessionConfigFailure(_ runtimeId: String) -> SessionConfigFailure? { activeConnection.sessionConfigFailure(runtimeId) }
     func sessionModelPresentation(_ runtime: RuntimeSummary) -> SessionModelPresentation {
@@ -390,7 +399,7 @@ final class OrbisStore: ObservableObject {
         activeConnection.setHistoryWindowVisible(visible)
     }
     func loadOlderHistory() -> Bool { activeConnection.loadOlderHistory() }
-    func activate(_ session: SessionSummary) { activeConnection.activate(session) }
+    func activate(_ session: SessionSummary, codexLaunchMode: CodexLaunchMode? = nil) { activeConnection.activate(session, codexLaunchMode: codexLaunchMode) }
     func producesMessage(_ command: SlashCommand) -> Bool { activeConnection.selectedRuntime.map { activeConnection.producesMessage(command, runtime: $0) } ?? false }
     var launching: HostConnection.LaunchState? { activeConnection.launching }
     var isLaunchPage: Bool { activeConnection.isLaunchPage }
@@ -409,8 +418,8 @@ final class OrbisStore: ObservableObject {
     func executeSlash(_ name: String, args: String = "", composerDraft: String? = nil) -> Bool {
         activeConnection.executeSlash(name, args: args, composerDraft: composerDraft)
     }
-    func closeRuntimes(hostId: String, runtimeIds: Set<String>) -> Set<String> {
-        connections[hostId]?.closeRuntimes(runtimeIds) ?? []
+    func closeRuntimes(hostId: String, runtimeIds: Set<String>, plan: RuntimeClosePlan? = nil, confirmed: Bool = false) -> Set<String> {
+        connections[hostId]?.closeRuntimes(runtimeIds, plan: plan, confirmed: confirmed) ?? []
     }
     func canUpdatePermission(settingId: String, value: String) -> Bool { activeConnection.canUpdatePermission(settingId: settingId, value: value) }
     @discardableResult func updatePermission(settingId: String, value: String) -> Bool { activeConnection.updatePermission(settingId: settingId, value: value) }
@@ -425,6 +434,14 @@ final class OrbisStore: ObservableObject {
     func currentProvider(for kind: String) -> String? { activeConnection.currentProvider(for: kind) }
     func agentKind(_ runtime: RuntimeSummary) -> String? { activeConnection.agentKind(runtime) }
     func providerMismatch(_ session: SessionSummary) -> String? { activeConnection.providerMismatch(session) }
+    var supportsHostResources: Bool { activeConnection.supportsHostResources }
+    var resourceSnapshot: HostResourceSnapshotUi? { activeConnection.resourceSnapshot }
+    var resourcesLoading: Bool { activeConnection.resourcesLoading }
+    var resourceActionBusy: Bool { activeConnection.resourceActionBusy }
+    var resourceError: String? { activeConnection.resourceError }
+    func refreshHostResources() { activeConnection.refreshHostResources() }
+    func performHostResourceAction(_ action: [String: Any]) { activeConnection.performHostResourceAction(action) }
+    func clearResourceError() { activeConnection.clearResourceError() }
     func advanceSessionSyncs(now: Date = Date()) { activeConnection.advanceSessionSyncs(now: now) }
     func waitForPendingEvents() async {
         for connection in Array(connections.values) { await connection.waitForPendingEvents() }

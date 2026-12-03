@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "orbis": "./dist/cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -14,11 +17,15 @@
     "pair": "node --enable-source-maps dist/cli.js pair"
   },
   "dependencies": {
+    "@openclaw/gateway-client": "2026.11.5",
+    "@openclaw/gateway-protocol": "2026.11.5",
+    "@opencode/client": "2.3.2",
     "@orbis/e2e": "0.1.0",
     "@orbis/protocol": "0.1.0",
     "@orbis/runtime-bridge": "0.1.0",
     "diff": "9.0.0",
     "eventsource-parser": "^3.0.6",
+    "marked": "18.0.5",
     "qrcode": "^1.5.4",
     "quickjs-emscripten": "0.31.0",
     "smol-toml": "1.9.0",

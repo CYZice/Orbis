@@ -1,6 +1,7 @@
 package com.orbising.orbis
 
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.JsonArray
@@ -51,28 +52,43 @@ internal fun RemoteState.canUseProviders(kind: String): Boolean = e2eReady && co
 data class ProviderQuotaSnapshot(val providerId: String, val quota: SubscriptionQuota?, val error: String? = null)
 
 data class SubscriptionWindow(val name: String, val remainingPercent: Double?, val resetsAt: Long?)
-data class SubscriptionQuota(val checkedAt: Long, val windows: List<SubscriptionWindow>)
+data class SubscriptionQuotaPool(val id: String, val label: String, val windows: List<SubscriptionWindow>)
+data class SubscriptionQuota(val checkedAt: Long, val windows: List<SubscriptionWindow>, val pools: List<SubscriptionQuotaPool> = emptyList())
 
 internal fun parseSubscriptionQuota(value: JsonObject): SubscriptionQuota? {
     val checkedAt = (value["checkedAt"] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0 } ?: return null
-    val rows = value["windows"] as? JsonArray ?: return null
-    if (rows.size != 2) return null
-    val windows = rows.map { item ->
-        val row = item as? JsonObject ?: return null
-        val name = (row["name"] as? JsonPrimitive)?.contentOrNull ?: return null
-        val remaining = if (row["remainingPercent"] == JsonNull) null else
-            (row["remainingPercent"] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() && it in 0.0..100.0 } ?: return null
-        val resetsAt = if (row["resetsAt"] == JsonNull) null else
-            (row["resetsAt"] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0 } ?: return null
-        SubscriptionWindow(name, remaining, resetsAt)
+    fun parseWindows(value: JsonElement): List<SubscriptionWindow>? {
+        val rows = value as? JsonArray ?: return null
+        if (rows.size != 2) return null
+        val windows = rows.map { item ->
+            val row = item as? JsonObject ?: return null
+            val name = (row["name"] as? JsonPrimitive)?.contentOrNull ?: return null
+            val remaining = if (row["remainingPercent"] == JsonNull) null else
+                (row["remainingPercent"] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() && it in 0.0..100.0 } ?: return null
+            val resetsAt = if (row["resetsAt"] == JsonNull) null else
+                (row["resetsAt"] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0 } ?: return null
+            SubscriptionWindow(name, remaining, resetsAt)
+        }
+        return windows.takeIf { it.map(SubscriptionWindow::name).toSet() == setOf("five_hour", "seven_day") }
     }
-    if (windows.map { it.name }.toSet() != setOf("five_hour", "seven_day")) return null
-    return SubscriptionQuota(checkedAt, windows)
+    val windows = parseWindows(value["windows"] ?: return null) ?: return null
+    val pools = if (value["pools"] == null) emptyList() else {
+        val rows = value["pools"] as? JsonArray ?: return null
+        if (rows.size > 32) return null
+        rows.map { item ->
+            val pool = item as? JsonObject ?: return null
+            val id = (pool["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() && it.length <= 256 } ?: return null
+            val label = (pool["label"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() && it.length <= 128 } ?: return null
+            val poolWindows = parseWindows(pool["windows"] ?: return null) ?: return null
+            SubscriptionQuotaPool(id, label, poolWindows)
+        }.also { if (it.map(SubscriptionQuotaPool::id).toSet().size != it.size) return null }
+    }
+    return SubscriptionQuota(checkedAt, windows, pools)
 }
 
 internal fun RemoteState.beginSubscriptionQuery(provider: AgentProvider, request: String): RemoteState {
     val previous = subscriptionQuotas[provider.kind]?.takeIf { it.providerId == provider.id }
-    return copy(subscriptionQuotas = subscriptionQuotas - provider.kind +
+    return copy(subscriptionQuotas = subscriptionQuotas +
         (provider.kind to ProviderQuotaSnapshot(provider.id, previous?.quota)),
         agentProviders = agentProviders.copy(hostId = hostId, quotaRequestId = request,
             quotaProviderId = provider.id, quotaKind = provider.kind, quota = previous?.quota, quotaError = null))
@@ -88,20 +104,32 @@ internal fun RemoteState.failSubscriptionQuery(request: String, error: String): 
         agentProviders = current.copy(quotaRequestId = null, quota = previous, quotaError = error))
 }
 
+// Preserve the last successful reading through a disconnect; views and request state share one result.
+internal fun RemoteState.interruptSubscriptionQuery(): RemoteState = agentProviders.quotaRequestId?.let {
+    failSubscriptionQuery(it, L10n.tr("连接已断开，请重新查询配额"))
+} ?: this
+
 internal fun RemoteState.withSubscriptionResult(message: JsonObject): RemoteState {
     val current = agentProviders
     val request = message["requestId"]?.jsonPrimitive?.contentOrNull ?: return this
     val id = message["id"]?.jsonPrimitive?.contentOrNull ?: return this
     val kind = current.quotaKind ?: current.kind
     if (request != current.quotaRequestId || id != current.quotaProviderId || current.hostId != hostId ||
-        message["kind"]?.jsonPrimitive?.contentOrNull != kind ||
-        providersForKind(kind).none { it.id == id && it.enabled && it.subscriptionSupported }) return this
-    val failure = message["error"]?.jsonPrimitive?.contentOrNull
+        message["kind"]?.jsonPrimitive?.contentOrNull != kind) return this
+    val knownProviders = providerCatalogs[kind] ?: current.providers.takeIf {
+        current.kind == kind && kind !in providerCatalogProblems && it.isNotEmpty()
+    }
+    // A temporary catalog gap does not disown a query registered for a known configuration.
+    val matchesProvider = knownProviders?.any { it.id == id && it.enabled && it.subscriptionSupported }
+        ?: (subscriptionQuotas[kind]?.providerId == id)
+    if (!matchesProvider) return this
+    val failure = (message["error"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
     val quota = (message["quota"] as? JsonObject)?.let(::parseSubscriptionQuota)
     val error = failure ?: if (quota == null) L10n.tr("配额数据格式无法识别，请升级 Host 后重试") else null
-    if (error != null) return failSubscriptionQuery(request, error)
+    if (error != null) return failSubscriptionQuery(request,
+        feedbackFailureText(error, L10n.tr("配额查询失败，请重试")))
     return copy(subscriptionQuotas = subscriptionQuotas + (kind to ProviderQuotaSnapshot(id, quota)),
-        agentProviders = current.copy(quotaRequestId = null, quota = if (failure == null) quota else null, quotaError = error))
+        agentProviders = current.copy(quotaRequestId = null, quota = quota, quotaError = null))
 }
 
 internal fun RemoteState.clearProviderQuota(kind: String? = null): RemoteState = copy(

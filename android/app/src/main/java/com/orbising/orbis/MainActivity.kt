@@ -7,10 +7,13 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
+import android.content.Intent
 import androidx.activity.ComponentActivity
+import androidx.activity.viewModels
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.togetherWith
@@ -18,6 +21,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
@@ -38,6 +42,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -100,6 +105,7 @@ import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Psychology
@@ -176,15 +182,17 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -194,9 +202,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -226,9 +237,17 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.JsonArray
 
 class MainActivity : ComponentActivity() {
+    private val externalImports: ExternalImportViewModel by viewModels()
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        externalImports.receive(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         AppLocalization.refreshSystemLanguage()
+        AppUpdateController.onHostResume(this)
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -240,6 +259,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         AppLocalization.configure(this)
         AppAppearance.configure(this)
+        AppUpdateController.configure(this)
+        AppUpdateController.checkAutoIfNeeded(this)
+        if (savedInstanceState == null) externalImports.receive(intent)
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
@@ -248,6 +270,7 @@ class MainActivity : ComponentActivity() {
                 val model: RemoteViewModel = viewModel()
                 val state by model.state.collectAsStateWithLifecycle()
                 val homeUi by model.homeUi.collectAsStateWithLifecycle()
+                val imports by externalImports.ui.collectAsStateWithLifecycle()
                 val hosts = homeUi.hosts
                 val pairingError by model.pairingError.collectAsStateWithLifecycle()
                 val pairingInProgress by model.pairingInProgress.collectAsStateWithLifecycle()
@@ -264,7 +287,9 @@ class MainActivity : ComponentActivity() {
                     LocalToolDetailAction provides { runtime, summary, part -> model.openToolDetail(runtime, summary, part) },
                     LocalToolContentAvailable provides (state.connection == RelayConnection.ONLINE),
                 ) {
-                    RemoteApp(state, hosts, pairingError, pairingInProgress, model, homeUi)
+                    RemoteApp(state, hosts, pairingError, pairingInProgress, model, homeUi,
+                        importCount = imports.batches.size, onOpenImports = externalImports::show)
+                    if (imports.open) ExternalImportSheet(imports, externalImports, model)
                     state.changeViewer?.let { viewer ->
                         state.turnChanges[viewer.runtimeId]?.manifests?.get(viewer.summary.versionKey)?.let { manifest ->
                             key(viewer.runtimeId, viewer.summary.versionKey) { FileChangeViewerSheet(viewer, manifest,
@@ -278,6 +303,7 @@ class MainActivity : ComponentActivity() {
                         model.closeToolDetail()
                         toolExport.launch("tool-${detail.part}.txt")
                     } }
+                    AppUpdateOverlays(suppressPrompt = pairingInProgress)
                 }
             }
         }
@@ -320,6 +346,8 @@ internal fun RemoteApp(
     pairingInProgress: Boolean,
     model: RemoteViewModel,
     homeUi: HomeUiSnapshot? = null,
+    importCount: Int = 0,
+    onOpenImports: () -> Unit = {},
 ) {
     val actionHaptic = rememberActionHaptic()
     val permanentDirectory = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600
@@ -347,6 +375,7 @@ internal fun RemoteApp(
     // 添加电脑：已经配对过也能再扫一台；取消只是回主界面，不动已有连接。
     var addingHost by rememberSaveable { mutableStateOf(false) }
     var allDownloadsOpen by rememberSaveable { mutableStateOf(false) }
+    var resourcesOpen by rememberSaveable { mutableStateOf(false) }
     var homeTab by rememberSaveable { mutableStateOf(HomeTab.Chat) }
     // The inline draft owns visibility separately from an optional directory shortcut preset.
     var newSessionOpen by rememberSaveable { mutableStateOf(false) }
@@ -374,6 +403,14 @@ internal fun RemoteApp(
             model.dismissBrowse()
         }
     }
+    fun openNewSessionDraft(recoverLaunchId: String? = null) {
+        model.selectRuntime(null)
+        val draft = sessionDrafts.draft(state.hostId)
+        recoverLaunchId?.let { model.recoveredLaunchDraft(state.hostId, it) }?.takeIf { draft.text.value.isBlank() }?.let {
+            draft.agent.value = it.agentKind; draft.cwd.value = it.cwd; draft.text.value = it.text
+        }
+        newSessionHostId = state.hostId; newSessionCwd = null; newSessionOpen = true
+    }
     fun cancelLaunchIntro() {
         if (launchIntro == null) return
         launchIntro = null
@@ -381,6 +418,7 @@ internal fun RemoteApp(
         model.selectRuntime(null)
     }
     // Keep the directory page's drawer, filters, expansion and scroll position across navigation.
+    var extensionsSheetOpen by rememberSaveable { mutableStateOf(false) }
     val runtimeListStateHolder = rememberSaveableStateHolder()
     // 会话列表既是默认页，也是聊天页右滑返回时露出的底层页面，因此抽成一处复用。
     val homeState = homeUi?.state ?: state
@@ -393,11 +431,12 @@ internal fun RemoteApp(
                 draftOpen = newSessionOpen && state.hostId == newSessionHostId,
                 onToggleDraft = {
                     if (newSessionOpen) closeSessionDraft()
-                    else { newSessionHostId = state.hostId; newSessionCwd = null; newSessionOpen = true }
+                    else openNewSessionDraft()
                 },
                 draftContent = { open -> SessionDraftCard(state, open, newSessionCwd,
                     model::browseSessions, model::browseInto, model::browseUp, onCancel = ::closeSessionDraft, drafts = sessionDrafts,
-                    onLoadConfiguration = model::loadSessionConfiguration, onSaveConfiguration = model::saveSessionConfiguration) { kind, cwd, text, origin, fieldOrigin ->
+                    onLoadConfiguration = model::loadSessionConfiguration, onSaveConfiguration = model::saveSessionConfiguration,
+                    onReviewPreviousLaunch = model::reviewPreviousLaunch) { kind, cwd, text, origin, fieldOrigin ->
                     val submission = model.sendFirstSessionMessage(kind, cwd, text, newSessionHostId)
                     if (submission != null) {
                         sessionDrafts.rememberCreatedAgent(kind)
@@ -417,6 +456,7 @@ internal fun RemoteApp(
                 preparedCatalog = homeUi?.catalog,
                 preparedSync = homeUi?.sync,
                 preparedDownloadCount = homeUi?.activeDownloads,
+                importCount = importCount, onOpenImports = onOpenImports,
                 onOpenRuntime = { hostId, runtimeId ->
                     cancelLaunchIntro()
                     allDownloadsOpen = false
@@ -455,14 +495,20 @@ internal fun RemoteApp(
                             onEnable = model::switchAgentProvider,
                             onQuerySubscription = model::querySubscription,
                             showBack = false,
+                            onAgentEnabled = model::setAgentEnabled,
+                            onAgentRefresh = model::refreshAgentEnablement,
+                            onDismissAgentReview = model::dismissAgentDialReview,
+                            onOpenExtensions = { extensionsSheetOpen = true },
                         )
                         HomeTab.Settings -> StatusScreen(state, model, model.pairingStatus(),
-                            onBack = { homeTab = HomeTab.Chat }, root = true)
+                            onBack = { homeTab = HomeTab.Chat }, root = true, onOpenAgent = { homeTab = HomeTab.Providers },
+                            onOpenResources = { resourcesOpen = true })
                     }
                 }
                 }
             }
-            if (!permanentDirectory) HomeTabBar(homeTab, onSelect = { tab -> cancelLaunchIntro(); homeTab = tab })
+            if (!permanentDirectory) HomeTabBar(homeTab, onSelect = { tab -> cancelLaunchIntro(); homeTab = tab },
+                settingsHasBadge = AppUpdateController.availableUpdate != null)
         }
     }
     val rootHome: @Composable () -> Unit = {
@@ -480,6 +526,10 @@ internal fun RemoteApp(
                     onOpenSession = { host, session ->
                         rootScope.launch { compactDrawerState.close() }
                         cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session)
+                    },
+                    onResumeCodex = { host, session, mode ->
+                        rootScope.launch { compactDrawerState.close() }
+                        cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session, mode)
                     },
                     onOpenHistory = { host, session ->
                         cancelLaunchIntro(); allDownloadsOpen = false; model.openOfflineSession(host, session)
@@ -502,10 +552,10 @@ internal fun RemoteApp(
     // session.activated（spec §8）：只证明进程已拉起；会话真正上线后 runtime.online 会接管 UI。
     LaunchedEffect(state.sessionActivation) {
         state.sessionActivation?.let { activation ->
-            val kind = agentBrand(activation.agentKind).title
+            val kind = agentTitle(activation.agentKind)
             // 桌面版的“无头”是相对终端说的：它本来就有窗口（桌面版 GUI 就是那个窗口）。
             // 对它说“电脑上无窗口”会把人叫去开一个终端，而那正是它不该做的事。
-            val suffix = if (activation.spawnMode == "headless" && !ownsComputerWindow(activation.agentKind) && activation.agentKind != KIMI_CODE_KIND) L10n.tr("，此会话无头（电脑上无窗口）") else ""
+            val suffix = if (activation.spawnMode == "headless" && !ownsComputerWindow(activation.agentKind) && activation.agentKind != KIMI_CODE_KIND && activation.agentKind != KIMI_CODE_DESKTOP_KIND) L10n.tr("，此会话无头（电脑上无窗口）") else ""
             model.showShortFeedback(L10n.tr("会话已启动"), "activation:${activation.sessionId}")
             model.clearActivationNotice()
         }
@@ -516,6 +566,7 @@ internal fun RemoteApp(
         state.selectedRuntimeId == null && state.selectedOfflineSessionId != null -> HomeOverlay.OfflineHistory
         state.selectedRuntimeId != null -> HomeOverlay.Chat
         allDownloadsOpen -> HomeOverlay.Downloads
+        resourcesOpen -> HomeOverlay.Resources
         else -> null
     }
     OrbisSystemBars(
@@ -530,6 +581,7 @@ internal fun RemoteApp(
                 model.pair(relayUrl, code, qrRaw) { addingHost = false }
             },
             clearError = { model.clearPairingError(); model.clearError() },
+            importCount = importCount, onOpenImports = onOpenImports,
             onCancel = if (hosts.isNotEmpty()) {
                 { addingHost = false; model.clearPairingError() }
             } else null,
@@ -544,6 +596,7 @@ internal fun RemoteApp(
                             onSelectHost = { id -> cancelLaunchIntro(); model.selectHost(id) },
                             onUnpairHost = model::unpair, onAddHost = { addingHost = true },
                             onOpenSession = { host, session -> cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session) },
+                            onResumeCodex = { host, session, mode -> cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session, mode) },
                             onOpenHistory = { host, session -> cancelLaunchIntro(); allDownloadsOpen = false; model.openOfflineSession(host, session) },
                             onNewSession = { host, cwd ->
                                 cancelLaunchIntro(); model.selectRuntime(null); model.selectOfflineSession(null)
@@ -558,83 +611,132 @@ internal fun RemoteApp(
                     }
                     HomeTabBar(homeTab, onSelect = { tab ->
                         cancelLaunchIntro(); model.selectRuntime(null); model.selectOfflineSession(null)
-                        allDownloadsOpen = false; addingHost = false; draftOrigin = null; homeTab = tab
-                    })
+                        allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null; homeTab = tab
+                    }, reportFeedbackAnchor = false, settingsHasBadge = AppUpdateController.availableUpdate != null)
                 }
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
-                Box(Modifier.widthIn(max = 720.dp).fillMaxSize()) {
-            OrbisPageHost(
-                onBack = {
-                    when (page) {
-                        HomeOverlay.Pairing -> { addingHost = false; model.clearPairingError() }
-                        HomeOverlay.OfflineHistory -> model.selectOfflineSession(null)
-                        HomeOverlay.Chat -> { draftOrigin = null; model.selectRuntime(null) }
-                        HomeOverlay.Downloads -> allDownloadsOpen = false
-                        null -> Unit
+                val visibleBanner = state.feedback.banner?.takeIf { page != HomeOverlay.Pairing }
+                val bannerTransition = remember { MutableTransitionState(visibleBanner != null) }
+                bannerTransition.targetState = visibleBanner != null
+                val bannerOccupiesTop = bannerTransition.currentState || bannerTransition.targetState
+                val feedbackGeometry = LocalFeedbackGeometry.current
+                val toastAnchor = when (page) {
+                    HomeOverlay.Chat -> when (feedbackGeometry.chatNestedPage) {
+                        "history" -> feedbackGeometry.historyPreviewTop
+                        "downloads" -> null
+                        else -> listOfNotNull(feedbackGeometry.composerTop, feedbackGeometry.chatOverlayTop).minOrNull()
                     }
-                },
-                underlay = rootHome,
-                open = page != null,
-                contentKey = page,
-                canNavigateBack = page != HomeOverlay.Pairing || !pairingInProgress,
-                expandFrom = draftOrigin.takeIf { page == HomeOverlay.Chat },
-            ) {
-                when (page) {
-                    HomeOverlay.Pairing -> PairingScreen(
-                        error = pairingError ?: state.pairingFailure, pairingInProgress = pairingInProgress,
-                        pair = { relayUrl, code, qrRaw -> model.pair(relayUrl, code, qrRaw) { addingHost = false } },
-                        clearError = { model.clearPairingError(); model.clearError() },
-                        onCancel = { addingHost = false; model.clearPairingError() },
-                    )
-                    HomeOverlay.OfflineHistory -> AgentTheme(agentBrand(state.sessions[state.selectedOfflineSessionId]?.agentKind)) {
-                        OfflineHistoryScreen(state, state.selectedOfflineSessionId, model, onBack = { model.selectOfflineSession(null) })
-                    }
-                    HomeOverlay.Chat -> AgentTheme(agentBrand(state.runtimes[state.selectedRuntimeId]?.agentKind ?: state.launchPage?.agentKind ?:
-                        state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
-                        ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = { firstDraftSend = null },
-                            onAbandonLaunch = { text ->
-                                val draft = sessionDrafts.draft(state.hostId)
-                                state.launchPage?.let { pending -> draft.agent.value = pending.agentKind ?: draft.agent.value; draft.cwd.value = pending.cwd }
-                                if (text.isNotBlank()) draft.text.value = text
-                                newSessionHostId = state.hostId; newSessionCwd = null; newSessionOpen = true
-                            })
-                    }
-                    HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { allDownloadsOpen = false })
-                    null -> Unit
+                    null -> if (permanentDirectory) null else feedbackGeometry.tabsTop
+                    else -> null
                 }
-            }
+                // A covered surface may hide the toast, but must not reset its lifetime.
+                val toast = state.feedback.toast
+                LaunchedEffect(toast?.id) {
+                    if (toast != null && toast.action == null) {
+                        delay(InteractionMotion.ToastHold)
+                        model.dismissToast(toast.id)
+                    }
+                }
+                val visibleToast = toast?.takeIf {
+                    !(page == null && !permanentDirectory && compactDrawerState.isOpen)
+                }
+                Column(Modifier.widthIn(max = 720.dp).fillMaxSize()) {
+                    FeedbackBannerSlot(
+                        notice = visibleBanner,
+                        visibleState = bannerTransition,
+                        onDismiss = model::clearError,
+                    ) { action ->
+                        when (action) {
+                            FeedbackAction.REPAIR -> addingHost = true
+                            FeedbackAction.RECHECK -> model.retryFeedbackConnection()
+                            FeedbackAction.SETTINGS -> if (visibleBanner?.condition == FeedbackCondition.VERSION)
+                                AppUpdateController.triggerOneClickOrFallback(context)
+                                else { model.selectRuntime(null); model.selectOfflineSession(null); allDownloadsOpen = false; resourcesOpen = false; homeTab = HomeTab.Settings }
+                            FeedbackAction.UNDO -> Unit
+                        }
+                    }
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .then(if (bannerOccupiesTop) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier),
+                    ) {
+                        OrbisPageHost(
+                            onBack = {
+                                when (page) {
+                                    HomeOverlay.Pairing -> { addingHost = false; model.clearPairingError() }
+                                    HomeOverlay.OfflineHistory -> model.selectOfflineSession(null)
+                                    HomeOverlay.Chat -> { draftOrigin = null; model.selectRuntime(null) }
+                                    HomeOverlay.Downloads -> allDownloadsOpen = false
+                                    HomeOverlay.Resources -> resourcesOpen = false
+                                    null -> Unit
+                                }
+                            },
+                            underlay = rootHome,
+                            open = page != null,
+                            contentKey = page,
+                            canNavigateBack = page != HomeOverlay.Pairing || !pairingInProgress,
+                            expandFrom = draftOrigin.takeIf { page == HomeOverlay.Chat },
+                        ) {
+                            when (page) {
+                                HomeOverlay.Pairing -> PairingScreen(
+                                    error = pairingError ?: state.pairingFailure, pairingInProgress = pairingInProgress,
+                                    pair = { relayUrl, code, qrRaw -> model.pair(relayUrl, code, qrRaw) { addingHost = false } },
+                                    clearError = { model.clearPairingError(); model.clearError() },
+                                    onCancel = { addingHost = false; model.clearPairingError() },
+                                )
+                                HomeOverlay.OfflineHistory -> AgentTheme(agentBrand(state.sessions[state.selectedOfflineSessionId]?.agentKind)) {
+                                    OfflineHistoryScreen(state, state.selectedOfflineSessionId, model, onBack = { model.selectOfflineSession(null) })
+                                }
+                                HomeOverlay.Chat -> AgentTheme(agentBrand(state.runtimes[state.selectedRuntimeId]?.agentKind ?: state.launchPage?.agentKind ?:
+                                    state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
+                                    ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = { firstDraftSend = null },
+                                        onAbandonLaunch = { openNewSessionDraft(it) })
+                                }
+                                HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { allDownloadsOpen = false })
+                                HomeOverlay.Resources -> ResourceManagerScreen(
+                                    snapshot = state.hostResourceSnapshot,
+                                    loading = state.hostResourcesLoading,
+                                    actionBusy = state.hostResourceActionBusy,
+                                    errorMessage = state.hostResourceError,
+                                    connected = state.e2eReady && state.connection == RelayConnection.ONLINE,
+                                    supported = state.supportsHostResources,
+                                    onBack = { resourcesOpen = false },
+                                    onRefresh = model::refreshHostResources,
+                                    onRunAction = model::runHostResourceAction,
+                                    onDismissError = model::clearHostResourceError,
+                                    onOpenSession = { rid -> resourcesOpen = false; homeTab = HomeTab.Chat; model.selectRuntime(rid) },
+                                )
+                                null -> Unit
+                            }
+                        }
+                        FeedbackOverlay(
+                            notice = visibleToast,
+                            bottom = true,
+                            anchor = toastAnchor,
+                            onDismiss = model::dismissToast,
+                        ) { action ->
+                            when (action) {
+                                FeedbackAction.UNDO -> { homeTab = HomeTab.Chat; openNewSessionDraft() }
+                                FeedbackAction.REPAIR -> addingHost = true
+                                FeedbackAction.RECHECK -> model.retryFeedbackConnection()
+                                FeedbackAction.SETTINGS -> homeTab = HomeTab.Settings
+                            }
+                        }
+                    }
                 }
                 }
             }
         }
     }
+    if (extensionsSheetOpen) AgentExtensionsSheet(state, model) { extensionsSheetOpen = false }
     BackHandler(enabled = LocalPageActive.current && newSessionOpen && page == null) {
         closeSessionDraft()
-    }
-    if (appearsPaired) {
-        FeedbackOverlay(state.feedback.banner, bottom = false, onDismiss = model::clearError) { action ->
-            when (action) {
-                FeedbackAction.REPAIR -> addingHost = true
-                FeedbackAction.RECHECK -> model.retryFeedbackConnection()
-                FeedbackAction.SETTINGS -> if (state.feedback.banner?.condition == FeedbackCondition.VERSION)
-                    context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://orbising.com/#download")))
-                    else { model.selectRuntime(null); model.selectOfflineSession(null); allDownloadsOpen = false; homeTab = HomeTab.Settings }
-                FeedbackAction.UNDO -> Unit
-            }
-        }
-        FeedbackOverlay(state.feedback.toast, bottom = true, anchor = if (page == HomeOverlay.Chat) LocalFeedbackGeometry.current.composerTop else if (page == null) LocalFeedbackGeometry.current.tabsTop else null, onDismiss = { state.feedback.toast?.id?.let(model::dismissToast) }) { action ->
-            when (action) {
-                FeedbackAction.UNDO -> { homeTab = HomeTab.Chat; newSessionHostId = state.hostId; newSessionOpen = true }
-                FeedbackAction.REPAIR -> addingHost = true
-                FeedbackAction.RECHECK -> model.retryFeedbackConnection()
-                FeedbackAction.SETTINGS -> homeTab = HomeTab.Settings
-            }
-        }
     }
 }
 
 /** Pages that slide in over the home list. */
-private enum class HomeOverlay { Chat, Downloads, Pairing, OfflineHistory }
+private enum class HomeOverlay { Chat, Downloads, Pairing, OfflineHistory, Resources }
 
 internal data class FirstDraftSend(val hostId: String?, val send: PendingSend, val source: androidx.compose.ui.geometry.Rect)
 
@@ -642,22 +744,30 @@ internal data class FirstDraftSend(val hostId: String?, val send: PendingSend, v
 @Composable
 private fun HostDownloadsScreen(state: RemoteState, model: RemoteViewModel, onBack: () -> Unit) {
     val active = LocalPageActive.current
-    DisposableEffect(state.hostId, active) {
-        model.setTransferFeedbackScope(downloads = active)
-        onDispose { model.setTransferFeedbackScope(downloads = false) }
+    val owner = state.hostId?.let(model::connectionFor)
+    DisposableEffect(owner, active) {
+        owner?.setTransferFeedbackScope(downloads = active, uploadIds = emptySet())
+        onDispose { owner?.setTransferFeedbackScope(downloads = false, uploadIds = emptySet()) }
     }
-    AllDownloadsScreen(
-        state = state,
-        onBack = onBack,
-        onBrowse = model::browseSessions,
-        onBrowseInto = model::browseInto,
-        onBrowseUp = model::browseUp,
-        onDismissBrowse = model::dismissBrowse,
-        onDownload = { path -> model.downloadFile(path) },
-        onRetry = { taskId -> model.retryDownload(taskId) },
-        onCancel = model::cancelDownload,
-        onDelete = model::deleteDownloads,
-    )
+    DisposableEffect(owner) {
+        onDispose { owner?.dismissBrowse(forDownload = true) }
+    }
+    DownloadedFileReaderHost(state) { open ->
+        AllDownloadsScreen(
+            state = state,
+            onBack = onBack,
+            onOpenBrowse = { owner?.openDownloadBrowser() },
+            onBrowse = { owner?.browseDownloadDirectory(it) },
+            onBrowseInto = { owner?.browseInto(it, forDownload = true) },
+            onBrowseUp = { owner?.browseUp(forDownload = true) },
+            onDismissBrowse = { owner?.dismissBrowse(forDownload = true) },
+            onDownload = { owner?.downloadFile(it) },
+            onRetry = { owner?.retryDownload(it) },
+            onCancel = { owner?.cancelDownload(it) },
+            onDelete = { owner?.deleteDownloads(it) },
+            onOpen = open,
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -668,6 +778,8 @@ private fun PairingScreen(
     pair: (String, String, String?) -> Unit,
     clearError: () -> Unit,
     onCancel: (() -> Unit)? = null,
+    importCount: Int = 0,
+    onOpenImports: () -> Unit = {},
 ) {
     var scannerOpen by remember { mutableStateOf(false) }
     var manualOpen by remember { mutableStateOf(false) }
@@ -691,6 +803,7 @@ private fun PairingScreen(
         topBar = {
             TopAppBar(
                 title = { Text("Orbis", fontWeight = FontWeight.SemiBold) },
+                actions = { ExternalImportButton(importCount, onOpenImports) },
                 navigationIcon = {
                     if (onCancel != null && !pairingInProgress) {
                         NeumorphIconButton(
@@ -862,7 +975,7 @@ internal fun RuntimeListScreen(
     state: RemoteState,
     hosts: List<HostSnapshot>,
     onOpenRuntime: (String, String) -> Unit,
-    onCloseRuntimes: (String, Set<String>) -> Set<String>,
+    onCloseRuntimes: (String, Set<String>, RuntimeClosePlan?, Boolean) -> Set<String>,
     onOpenDownloads: () -> Unit,
     onUnpairHost: (String) -> Unit = {},
     onOpenSession: (String, String) -> Unit = { _, _ -> },
@@ -883,6 +996,8 @@ internal fun RuntimeListScreen(
     preparedCatalog: List<CachedHostGroup>? = null,
     preparedSync: HomeSyncStatus? = null,
     preparedDownloadCount: Int? = null,
+    importCount: Int = 0,
+    onOpenImports: () -> Unit = {},
     permanentDirectory: Boolean = false,
     draftOpen: Boolean = false,
     onToggleDraft: () -> Unit = {},
@@ -925,12 +1040,48 @@ internal fun RuntimeListScreen(
         activeHost?.let { host -> state.homeCards.map { HostRuntimeRow(host.hostId, host.name, it) } }.orEmpty()
     }
     var departing by remember(activeHostId) { mutableStateOf(emptyMap<String, DepartingHomeRow>()) }
-    fun submitClose(hostId: String, ids: Set<String>): Set<String> {
-        val submitted = onCloseRuntimes(hostId, ids)
+    var pendingClose by remember(activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady) { mutableStateOf<RuntimeClosePlan?>(null) }
+    var closeBlockNotice by remember(activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady, state.runtimeCloseNegotiated) {
+        mutableStateOf<String?>(null)
+    }
+    fun submitClose(hostId: String, ids: Set<String>, plan: RuntimeClosePlan?, confirmed: Boolean): Set<String> {
+        val submitted = onCloseRuntimes(hostId, ids, plan, confirmed)
         departing = departing + latestRuntimes.mapIndexedNotNull { index, row ->
             if (row.runtime.runtimeId in submitted) row.runtime.runtimeId to DepartingHomeRow(row, index) else null
         }
         return submitted
+    }
+    // Pointer input survives a reconnect of the same card. Update its handler with
+    // a lambda, not a local function reference whose equality ignores captured state.
+    val currentRequestClose by rememberUpdatedState(fun(hostId: String, ids: Set<String>): Set<String> {
+        val plan = state.closePlan(ids)
+        if (plan?.requiresConfirmation == true) {
+            pendingClose = plan
+            return emptySet()
+        }
+        return submitClose(hostId, ids, plan, false)
+    })
+    val currentRequestSwipeClose by rememberUpdatedState(fun(hostId: String, card: HomeRuntimeCard): Boolean {
+        if (state.hostId != hostId || !state.homeCardIsCurrent(card)) return false
+        val runtimeId = card.runtime.runtimeId
+        val blocked = state.legacyClaudeBackgroundCloseBlock(runtimeId)
+        if (blocked != null) {
+            closeBlockNotice = blocked
+            return false
+        }
+        return state.canCloseRuntime(runtimeId) && currentRequestClose(hostId, setOf(runtimeId)).isNotEmpty()
+    })
+    closeBlockNotice?.let { reason ->
+        AlertDialog(onDismissRequest = { closeBlockNotice = null },
+            title = { Text(L10n.tr("暂不可关闭")) },
+            text = { Text("$reason\n\n${L10n.tr("结束后台任务后重试，或更新电脑端 Orbis。")}") },
+            confirmButton = { NeumorphTextButton(L10n.tr("知道了"), { closeBlockNotice = null }) })
+    }
+    pendingClose?.let { plan ->
+        RuntimeCloseDialog(plan, onDismiss = { pendingClose = null }) {
+            pendingClose = null
+            selectedRuntimeIds -= submitClose(plan.hostId, plan.runtimeIds, plan, true)
+        }
     }
     val presentedRuntimes = remember(latestRuntimes, departing) {
         latestRuntimes.toMutableList().also { rows ->
@@ -942,7 +1093,7 @@ internal fun RuntimeListScreen(
     val latestHomeRows by rememberUpdatedState(latestRuntimes)
     val visibleRuntimes = rememberViewportItems(presentedRuntimes, homeListState, activeHostId)
     val visibleIds = remember(visibleRuntimes) { visibleRuntimes.map { it.runtime.runtimeId }.toSet() }
-    val closableIds = remember(visibleRuntimes, state.runtimes, state.capabilities) {
+    val closableIds = remember(visibleRuntimes, state.runtimes, state.capabilities, state.runtimeCloseNegotiated) {
         visibleRuntimes.filter { state.canCloseRuntime(it.runtime.runtimeId) }.map { it.runtime.runtimeId }.toSet()
     }
     val selectedIds = selectedRuntimeIds.intersect(visibleIds).intersect(closableIds)
@@ -974,10 +1125,17 @@ internal fun RuntimeListScreen(
                             MotionText(L10n.tr("已选择 {0} 项", selectedIds.size), style = MaterialTheme.typography.titleLarge)
                         } else Column {
                             OrbisWordmark()
+                            Text(
+                                "Nothing But the Remote",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
                         }
                     },
                     actions = {
                         SelectionToolbar(selecting = selecting, contentAlignment = Alignment.CenterEnd, normal = {
+                            ExternalImportButton(importCount, onOpenImports)
                             // New session rises from the source list instead of creating an empty remote session.
                             DownloadStatusButton(
                                 activeCount = preparedDownloadCount ?: state.downloads.count { it.value.status in setOf("queued", "downloading") },
@@ -996,7 +1154,7 @@ internal fun RuntimeListScreen(
                                     activeHostId?.let { hostId ->
                                         val currentIds = visibleRuntimes.filter { state.homeCardIsCurrent(it.card) && state.canCloseRuntime(it.runtime.runtimeId) }
                                             .map { it.runtime.runtimeId }.toSet()
-                                        selectedRuntimeIds = selectedIds - submitClose(hostId, selectedIds.intersect(currentIds))
+                                        selectedRuntimeIds = selectedIds - currentRequestClose(hostId, selectedIds.intersect(currentIds))
                                     }
                                 },
                                 enabled = state.e2eReady,
@@ -1034,7 +1192,7 @@ internal fun RuntimeListScreen(
                         )
                     }
                 }
-                state.sessionListError?.let { InlineFeedbackError(it) }
+                state.sessionListError?.let { InlineFeedbackError(it, Modifier.padding(bottom = 8.dp).testTag("home-session-list-error")) }
                 // V21：会话增删与重排不能把视口挤走。在发布新列表的同一次组合里决定位置，
                 // 让 LazyColumn 这一帧就按它测量，而不是先跟着首卡跳走再拉回来。
                 val homeKeys = remember(visibleRuntimes) { visibleRuntimes.map { "${it.hostId}:${it.runtime.runtimeId}" } }
@@ -1100,7 +1258,9 @@ internal fun RuntimeListScreen(
                             val departure = departing[runtime.runtimeId]
                             val cardCurrent = !draftOpen && departure == null && state.homeCardIsCurrent(row.card)
                             val canClose = cardCurrent && state.canCloseRuntime(runtime.runtimeId)
-                            val currentCanClose by rememberUpdatedState(canClose)
+                            val swipeExplainsBlock = cardCurrent && state.legacyClaudeBackgroundCloseBlock(runtime.runtimeId) != null
+                            val canSwipeClose = canClose || swipeExplainsBlock
+                            val currentCanSwipeClose by rememberUpdatedState(canSwipeClose)
                             val currentCardIsCurrent by rememberUpdatedState(cardCurrent)
                             var cardWidth by remember(row.hostId, runtime.runtimeId) { mutableFloatStateOf(0f) }
                             val closeThreshold = cardWidth * 0.4f
@@ -1124,8 +1284,8 @@ internal fun RuntimeListScreen(
                                     swipeAnim.animateTo(0f, OrbisMotion.drag())
                                 }
                             }
-                            LaunchedEffect(canClose) {
-                                if (!canClose && departure == null) { swipeOffset = 0f; closeArmed = false; swipeAnim.snapTo(0f) }
+                            LaunchedEffect(canSwipeClose) {
+                                if (!canSwipeClose && departure == null) { swipeOffset = 0f; closeArmed = false; swipeAnim.snapTo(0f) }
                             }
                             LaunchedEffect(opening, selecting) {
                                 if (opening) {
@@ -1154,7 +1314,7 @@ internal fun RuntimeListScreen(
                                     if (!selecting) {
                                         val armedColor = MaterialTheme.colorScheme.error
                                         val closeColor by androidx.compose.animation.animateColorAsState(
-                                            if (closeArmed || departure != null) armedColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            if (!swipeExplainsBlock && (closeArmed || departure != null)) armedColor else MaterialTheme.colorScheme.onSurfaceVariant,
                                             tween(InteractionMotion.duration(InteractionMotion.State)), label = "close-threshold")
                                         Row(
                                             Modifier.matchParentSize().background(
@@ -1194,7 +1354,15 @@ internal fun RuntimeListScreen(
                                                         animationSpec = tween(InteractionMotion.duration(InteractionMotion.State)),
                                                         label = "close-threshold",
                                                     ) { armed ->
-                                                        Text(if (armed) L10n.tr("松手关闭") else L10n.tr("关闭"),
+                                                        val review = armed && departure == null && state.closeImpact(runtime.runtimeId)?.needsConfirmation == true
+                                                        Text(when {
+                                                            swipeExplainsBlock -> if (armed) L10n.tr("松手查看") else L10n.tr("查看说明")
+                                                            armed && review -> L10n.tr("松手确认")
+                                                            armed && runtime.viewOnlyClose -> L10n.tr("松手退出")
+                                                            armed -> L10n.tr("松手关闭")
+                                                            runtime.viewOnlyClose -> L10n.tr("退出视图")
+                                                            else -> L10n.tr("关闭")
+                                                        },
                                                             modifier = Modifier.fillMaxWidth(), color = closeColor,
                                                             style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
                                                             maxLines = 1, softWrap = false, overflow = TextOverflow.Clip, textAlign = TextAlign.End)
@@ -1210,7 +1378,8 @@ internal fun RuntimeListScreen(
                                                         NeumorphSurface(Modifier.size(28.dp), shape = CircleShape,
                                                             style = if (closeArmed || departure != null) NeumorphStyle.Raised else NeumorphStyle.Pressed, shadowScale = 0.4f) {
                                                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                                                Icon(OrbisSymbols.Close, null, tint = closeColor, modifier = Modifier.size(16.dp))
+                                                                Icon(if (swipeExplainsBlock) OrbisSymbols.Info else OrbisSymbols.Close,
+                                                                    null, tint = closeColor, modifier = Modifier.size(16.dp))
                                                             }
                                                         }
                                                     }
@@ -1224,13 +1393,13 @@ internal fun RuntimeListScreen(
                                             .testTag("home-runtime-${runtime.runtimeId}")
                                             .semantics { selected = runtime.runtimeId in selectedIds }
                                             .immediatePressFeedback(!selecting && cardCurrent) { touchPressed = it }
-                                            .pointerInput(selecting, runtime.runtimeId, cardWidth, canClose) {
-                                                if (!selecting && canClose) {
+                                            .pointerInput(selecting, row.hostId, runtime.runtimeId, runtime.sessionId, runtime.agentKind, cardWidth, canSwipeClose) {
+                                                if (!selecting && canSwipeClose) {
                                                     detectHomeCloseDragGestures(
                                                         onDragEnd = {
                                                             val shouldClose = closeThreshold > 0f && closeArmed && swipeOffset >= closeThreshold * 0.96f
                                                             // 提交成功后卡片从松手位置继续向左离开，不先弹回再消失。
-                                                            val closing = shouldClose && currentCanClose && submitClose(row.hostId, setOf(runtime.runtimeId)).isNotEmpty()
+                                                            val closing = shouldClose && currentCanSwipeClose && currentRequestSwipeClose(row.hostId, row.card)
                                                             if (!closing) {
                                                                 swipeOffset = 0f; closeArmed = false
                                                                 swipeScope.launch { swipeAnim.animateTo(0f, OrbisMotion.drag()) }
@@ -1291,7 +1460,7 @@ internal fun RuntimeListScreen(
                                                 Row(Modifier.fillMaxWidth().heightIn(min = 18.dp), verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                                     Text(runtime.model?.let(::modelLabel)?.takeIf(String::isNotBlank)
-                                                        ?: agentBrand(runtime.agentKind).title,
+                                                        ?: agentTitle(runtime.agentKind),
                                                         modifier = Modifier.weight(1f),
                                                         style = MaterialTheme.typography.labelSmall, color = agentBrand(runtime.agentKind).accent(),
                                                         maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
@@ -1301,8 +1470,15 @@ internal fun RuntimeListScreen(
                                                             Text(L10n.tr("待确认"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium,
                                                                 fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                                                         }
-                                                    } else if (row.card.error != null) StatusWithInfo(L10n.tr("操作未完成"), row.card.error, error = true)
-                                                    else RuntimeStatus(runtime.presentationStatus, title = runtime.presentationTitle)
+                                                    } else RuntimeStatus(runtime.presentationStatus, title = runtime.presentationTitle)
+                                                }
+                                                row.card.error?.let { cardError ->
+                                                    StatusWithInfo(
+                                                        L10n.tr("操作未完成"),
+                                                        cardError,
+                                                        modifier = Modifier.testTag("home-card-error-${runtime.runtimeId}"),
+                                                        error = true,
+                                                    )
                                                 }
                                             }
                                             OrbisSelectionIndicator(runtime.runtimeId in selectedIds, selecting && canClose)
@@ -1404,22 +1580,24 @@ private fun HistoryPagingHeader(
         }
         return
     }
-    when {
-        phase == SessionReadPhase.FAILED && error != null -> WarningCard(feedback ?: error)
-        feedback != null -> WarningCard(feedback)
-    }
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            if (phase == SessionReadPhase.FAILED) L10n.tr("历史加载失败") else L10n.tr("还有更早的历史"),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        TextButton(onClick = onLoad) {
-            Text(if (phase == SessionReadPhase.FAILED) L10n.tr("重试") else L10n.tr("加载"))
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        when {
+            phase == SessionReadPhase.FAILED && error != null -> WarningCard(feedback ?: error)
+            feedback != null -> WarningCard(feedback)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                if (phase == SessionReadPhase.FAILED) L10n.tr("历史加载失败") else L10n.tr("还有更早的历史"),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            TextButton(onClick = onLoad) {
+                Text(if (phase == SessionReadPhase.FAILED) L10n.tr("重试") else L10n.tr("加载"))
+            }
         }
     }
 }
@@ -1432,7 +1610,7 @@ internal fun OfflineHistoryScreen(
     model: RemoteViewModel,
     onBack: () -> Unit,
 ) {
-    val graph = sessionId?.let(state.sessionGraphs::get)
+    val graph = sessionId?.let(state::sessionGraphForSession)
     val projection = rememberChatPresentation(ChatPresentationRequest(
         ChatPresentationIdentity(state.hostId, "offline:$sessionId", sessionId, 0),
         emptyList(), emptyMap(), emptyMap(), emptyMap(), graph))
@@ -1530,16 +1708,20 @@ internal fun OfflineHistoryScreen(
             }
             if (firstRead?.phase?.active == true) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             if (firstRead?.phase == SessionReadPhase.FAILED) item {
-                WarningCard(firstRead.error ?: L10n.tr("本地首屏读取失败"))
-                TextButton(onClick = { model.selectOfflineSession(sessionId) }) { Text(L10n.tr("重试读取")) }
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    WarningCard(firstRead.error ?: L10n.tr("本地首屏读取失败"))
+                    TextButton(onClick = { model.selectOfflineSession(sessionId) }) { Text(L10n.tr("重试读取")) }
+                }
             } else if (firstRead?.phase?.active != true) {
                 (projection?.error ?: if (graph == null) L10n.tr("本地没有可用的历史缓存") else null)?.let {
                     item { WarningCard(L10n.tr("历史记录加载失败：{0}", it)) }
                 }
             }
             if (historyRead?.phase == HistoryReadPhase.FAILED && historyState?.hasOlder != true) item {
-                WarningCard(historyPagingFeedback ?: historyRead.error ?: L10n.tr("历史记录加载失败"))
-                TextButton(onClick = { loadHistoryPage() }) { Text(L10n.tr("重试历史加载")) }
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    WarningCard(historyPagingFeedback ?: historyRead.error ?: L10n.tr("历史记录加载失败"))
+                    TextButton(onClick = { loadHistoryPage() }) { Text(L10n.tr("重试历史加载")) }
+                }
             }
             if (historyPagingFeedback != null && historyState?.hasOlder != true && historyRead?.phase != HistoryReadPhase.FAILED) {
                 item { WarningCard(historyPagingFeedback!!) }
@@ -1589,16 +1771,16 @@ internal fun ChatScreen(
     val runtime = state.runtimes[runtimeId]
     // ADR-0049 §6.8：启动中的会话用占位身份进入聊天页，可以写草稿和发送，消息等会话上线后再提交。
     val launch = state.launchPage
-    val launchOpen = launch != null && launch.failure == null
+    val launchOpen = launch != null && launch.failure == null && !launch.endingWait
     val kimiCode = isKimiCode(runtime?.agentKind ?: launch?.target?.get("agentKind"), runtimeId)
     val sessionId = runtime?.sessionId
     // 启动页还没有 Runtime：本地行与发送飞入按启动请求的会话归属（恢复时是原会话，新建时是占位身份）。
     val pageSessionId = sessionId ?: launch?.let { it.resumed ?: it.placeholder }
     val conversation = state.conversations[runtimeId] ?: RuntimeConversation()
     // V13：恢复已有会话的启动页先显示本地缓存的历史（与 iOS 沿用缓存会话页一致），会话上线后由真实会话接替。
-    val launchCache = launch?.resumed?.let(state.sessionGraphs::get)
+    val launchCache = launch?.resumed?.let(state::sessionGraphForSession)
     val rewindCommands = state.capabilities[runtimeId]?.commands.orEmpty()
-    val rewindGraph = sessionId?.let(state.sessionGraphs::get)
+    val rewindGraph = state.sessionGraphForRuntime(runtimeId) ?: sessionId?.let(state::sessionGraphForSession)
     val rewindOptions = remember(rewindCommands, rewindGraph?.display) { userMessageRewindOptions(rewindCommands, rewindGraph) }
     val actionEntries = remember(rewindGraph) { rewindGraph?.messageActionEntries().orEmpty() }
     val activeTurn = conversation.activeTurnId?.let(conversation.turnTimings::get)
@@ -1610,6 +1792,14 @@ internal fun ChatScreen(
         }
     }
     val presentationIdentity = ChatPresentationIdentity(state.hostId, runtimeId, pageSessionId, state.sessionBranchGenerations[runtimeId] ?: 0)
+    val previewConnection = model.filePreviewConnection(state.hostId).takeIf { runtime != null }
+    val previewActions = remember(previewConnection, presentationIdentity) {
+        previewConnection?.let { owner ->
+            FilePreviewActions(owner.browserPreview, "$runtimeId\u0000$pageSessionId\u0000${state.sessionBranchGenerations[runtimeId] ?: 0}") { key ->
+                if (model.filePreviewConnection(owner.hostId) === owner) owner.openFilePreview(runtimeId, sessionId, key)
+            }
+        }
+    }
     val projection = rememberChatPresentation(ChatPresentationRequest(
         presentationIdentity,
         conversation.messages, conversation.turnTimings, conversation.tools, state.pendingSends,
@@ -1658,7 +1848,7 @@ internal fun ChatScreen(
     val historyState = state.sessionHistory[runtimeId]
     val historyRead = state.historyReadForWindow(runtimeId)
     val rangeError = state.sessionRangeFailures[sessionRangeFailureKey(runtimeId, "catchup")]
-    // One reserved status slot: sync, paging and error updates never insert transcript rows.
+    // One reserved status slot: display sync and error updates never insert transcript rows.
     val chatHeaderCount = 1
     val viewportMotion = remember(runtimeId, sessionId) { ChatViewportMotion() }
     // A catch-up can connect a large cached prefix in one projection. LazyColumn's nearby-key
@@ -1681,7 +1871,6 @@ internal fun ChatScreen(
     var historyAnchorOffset by remember(presentationIdentity) { mutableStateOf(0) }
     var historyAnchorGeneration by remember(presentationIdentity) { mutableStateOf(0L) }
     var historyPagingFeedback by remember(presentationIdentity) { mutableStateOf<String?>(null) }
-    var retryingHistory by remember(presentationIdentity) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val sendFlight = remember(state.hostId, runtimeId, sessionId) { MessageSendFlightState(scope) }
     LaunchedEffect(firstDraftSend?.send?.messageId, runtimeId, sessionId) {
@@ -1755,17 +1944,25 @@ internal fun ChatScreen(
                 }
             }
     }
-    var input by remember(runtimeId, sessionId, state.deviceId) {
-        mutableStateOf(model.loadDraft(runtimeId))
+    var composerValue by remember(runtimeId, sessionId, state.deviceId) {
+        val draft = model.loadDraft(runtimeId)
+        mutableStateOf(TextFieldValue(draft, selection = TextRange(draft.length)))
     }
-    var fieldValue by remember(runtimeId, sessionId, state.deviceId) {
-        mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(input, androidx.compose.ui.text.TextRange(input.length)))
+    val input = composerValue.text
+    fun setComposerInput(text: String, selectionUtf16: Int = text.length) {
+        composerValue = TextFieldValue(text, selection = TextRange(selectionUtf16.coerceIn(0, text.length)))
     }
-    val composerFocus = remember(runtimeId, sessionId) { FocusRequester() }
-    val composerKeyboard = LocalSoftwareKeyboardController.current
-    fun focusComposer() { composerFocus.requestFocus(); composerKeyboard?.show() }
-    val composerField = if (fieldValue.text == input) fieldValue
-        else androidx.compose.ui.text.input.TextFieldValue(input, androidx.compose.ui.text.TextRange(input.length))
+    var computerPathPickerOpen by remember(runtimeId, sessionId) { mutableStateOf(false) }
+    var pendingPathTriggerIndex by remember(runtimeId, sessionId) { mutableStateOf<Int?>(null) }
+    var restoreComposerFocus by remember(runtimeId, sessionId) { mutableStateOf(false) }
+    val composerFocusRequester = remember(runtimeId, sessionId) { FocusRequester() }
+    LaunchedEffect(computerPathPickerOpen) {
+        if (!computerPathPickerOpen && restoreComposerFocus) {
+            restoreComposerFocus = false
+            composerFocusRequester.requestFocus()
+        }
+    }
+    val openClawComposer = (runtime?.agentKind ?: state.launchPage?.agentKind) == "openclaw"
     var selectedSlashCommandName by remember(runtimeId) { mutableStateOf<String?>(null) }
     var modelConfigurationOpen by remember(runtimeId) { mutableStateOf(false) }
     var modelConfigurationSetting by remember(runtimeId) { mutableStateOf<String?>(null) }
@@ -1774,6 +1971,7 @@ internal fun ChatScreen(
     // 历史与分支整页：顶栏入口和输入 /tree 进的是同一页。动作（跳分支）走 /tree 命令，
     // 节点 ID 只在页面内部流转，不会再被拼进输入框。
     var historyOpen by remember(runtimeId, sessionId) { mutableStateOf(false) }
+    val canReturnToLaunchDraft by rememberUpdatedState(LocalPageActive.current && !historyOpen && !downloadManagerOpen)
     val optionCommand = if (historyOpen) "tree" else if (modelConfigurationOpen) modelConfigurationSetting else selectedSlashCommandName
     val optionCatalogId = state.capabilities[runtimeId]?.commands?.find { it.name == optionCommand }?.argument?.optionCatalog?.id
     DisposableEffect(model, state.hostId, runtimeId, optionCommand, optionCatalogId) {
@@ -1807,6 +2005,116 @@ internal fun ChatScreen(
         commandFeedback = message
     }
     var showDeliveryChoices by remember(runtimeId, sessionId) { mutableStateOf(false) }
+    var pendingClose by remember(state.hostId, runtimeId, sessionId, state.ledger.connection, state.agentModelEpoch, state.e2eReady) { mutableStateOf<RuntimeClosePlan?>(null) }
+    val slashCommands = state.capabilities[runtimeId]?.commands.orEmpty().visibleSlashCommands()
+    pendingClose?.let { plan ->
+        RuntimeCloseDialog(plan, onDismiss = { pendingClose = null }) {
+            pendingClose = null
+            if (model.closeSessionFromChat(plan.hostId, runtimeId, plan, confirmed = true)) actionHaptic()
+        }
+    }
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val voiceInput = remember(context, runtimeId, sessionId) { VoiceInputController(context) }
+    DisposableEffect(voiceInput) { onDispose { voiceInput.destroy() } }
+    val voiceLifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(voiceLifecycle, voiceInput) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE && voiceInput.phase == VoiceCapturePhase.Listening) {
+                voiceInput.stop()
+            }
+        }
+        voiceLifecycle.addObserver(observer)
+        onDispose { voiceLifecycle.removeObserver(observer) }
+    }
+    val voiceApiStore = remember(context) { VoiceCleanupApiStore(context) }
+    var voiceCleanupJob by remember(state.hostId, runtimeId, sessionId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var voiceCleanupInProgress by remember(runtimeId, sessionId) { mutableStateOf(false) }
+    var voiceCleanupStatus by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
+    var voiceCleanupRawDraft by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
+    var voiceCleanupCleanedDraft by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
+    var voicePermissionError by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
+    var showVoicePrivacyNotice by remember { mutableStateOf(false) }
+    var systemSpeechExplained by rememberSaveable { mutableStateOf(false) }
+    fun cancelVoiceCleanup() {
+        voiceCleanupJob?.cancel()
+        voiceCleanupJob = null
+        voiceCleanupInProgress = false
+        voiceCleanupStatus = null
+        voiceCleanupRawDraft = null
+        voiceCleanupCleanedDraft = null
+    }
+    DisposableEffect(state.hostId, runtimeId, sessionId) {
+        onDispose { cancelVoiceCleanup() }
+    }
+    val beginVoiceRecognition: () -> Unit = {
+        voicePermissionError = null
+        showDeliveryChoices = false
+        focusManager.clearFocus()
+        cancelVoiceCleanup()
+        val expectedHost = state.hostId
+        voiceInput.start { recognized ->
+            if (model.state.value.hostId == expectedHost && model.state.value.selectedRuntimeId == runtimeId) {
+                val base = input
+                val prefix = base + if (base.isBlank() || base.endsWith("\n")) "" else "\n"
+                val rawDraft = prefix + recognized
+                setComposerInput(rawDraft)
+                model.saveDraft(runtimeId, rawDraft)
+                if (!matchesSelectedSlashCommand(rawDraft, selectedSlashCommandName)) selectedSlashCommandName = null
+                voiceCleanupJob = scope.launch {
+                    val config = try { voiceApiStore.load() }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                    if (input != rawDraft || model.state.value.hostId != expectedHost) return@launch
+                    voiceCleanupInProgress = config != null
+                    val provider = config?.provider
+                    val result = if (provider != null) {
+                        try {
+                            val reply = model.requestVoiceProvider(provider, "clean", config.model, recognized)
+                            val text = (reply["text"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+                            VoiceTextCleanupResult(requireNotNull(text?.takeIf { it.isNotBlank() }), VoiceCleanupMethod.Api)
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (_: Exception) { VoiceTextCleanupResult(VoiceTextCleanupRules.clean(recognized), VoiceCleanupMethod.ApiFallback) }
+                    } else VoiceTextCleanupApi.shared.clean(recognized, config)
+                    voiceCleanupInProgress = false
+                    val current = model.state.value
+                    if (current.hostId != expectedHost || current.selectedRuntimeId != runtimeId ||
+                        current.runtimes[runtimeId]?.sessionId != sessionId || input != rawDraft) return@launch
+                    if (result.text != recognized) {
+                        val cleanedDraft = prefix + result.text
+                        setComposerInput(cleanedDraft)
+                        model.saveDraft(runtimeId, cleanedDraft)
+                        voiceCleanupRawDraft = rawDraft
+                        voiceCleanupCleanedDraft = cleanedDraft
+                    }
+                    voiceCleanupStatus = when (result.method) {
+                        VoiceCleanupMethod.ApiFallback -> "模型不可用，已使用手机本地规则"
+                        VoiceCleanupMethod.Api -> "已用自定义模型清理口述".takeIf { result.text != recognized }
+                        VoiceCleanupMethod.Rules -> "已去除明显口癖".takeIf { result.text != recognized }
+                    }
+                }
+            }
+        }
+    }
+    val voicePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) beginVoiceRecognition() else voicePermissionError = "请在系统设置中允许麦克风权限"
+    }
+    val requestVoicePermission: () -> Unit = {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            beginVoiceRecognition()
+        } else {
+            voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+    val startVoiceInput: () -> Unit = {
+        if (!VoiceInputController.hasOnDeviceRecognition(context) && !systemSpeechExplained) {
+            showVoicePrivacyNotice = true
+        } else {
+            requestVoicePermission()
+        }
+    }
     // 这个 composer 上挂着的上传任务（taskId）。只有传完的才能随消息发出。
     // 关联记在 ViewModel（按会话）：退出会话窗口再回来，chip 原样恢复——上传不因退出窗口取消。
     val sessionKey = "$runtimeId/$sessionId"
@@ -1823,15 +2131,6 @@ internal fun ChatScreen(
     val runtimeUploads = state.uploads.values.filter { it.runtimeId == runtimeId }
     val attachedUploads = runtimeUploads.filter { it.taskId in attachedTaskIds }
     val attachablePaths = attachedUploads.filter { it.status == "completed" }.mapNotNull(UploadTask::remotePath)
-    val composerMode = composerAction(isWorking = runtime?.status == "running",
-        input = if (kimiCode) "" else if (input.isBlank() && attachedUploads.isNotEmpty()) "+" else input)
-    fun sendComposerMessage(delivery: String? = null): String? {
-        val id = model.sendMessage(input, delivery, attachablePaths, attachedTaskIds.toList()) ?: return null
-        updateAttachedTaskIds(emptySet())
-        return id
-    }
-    // 基础协议支持附件路径，不使用 `messageAttachments` 能力位（ADR-0012）。
-    val canAttachFiles = !kimiCode && runtime != null && state.hostId != null
     val composerCommands = state.capabilities[runtimeId]?.commands.orEmpty()
     var editEntryId by rememberSaveable(runtimeId, sessionId) { mutableStateOf<String?>(null) }
     var editText by rememberSaveable(runtimeId, sessionId) { mutableStateOf("") }
@@ -1888,30 +2187,39 @@ internal fun ChatScreen(
         }
     }
     val canPickSkill = runtime?.isCodex == true && composerCommands.any { it.source == "skill" }
-    fun queueAttachments(uris: List<android.net.Uri>) {
-        val remaining = (MAX_ATTACHMENTS_PER_MESSAGE - attachedTaskIds.size - reservedAttachmentSlots).coerceAtLeast(0)
-        val selected = uris.distinct().take(remaining)
-        reservedAttachmentSlots += selected.size
-        selected.forEach { uri ->
-            model.queueUpload(uri, runtimeId, { taskId ->
+    val canAttachFiles = !kimiCode && !openClawComposer && runtime != null && state.hostId != null
+    val hasComposerAttachments = canAttachFiles && attachedTaskIds.isNotEmpty()
+    val composerMode = composerAction(
+        isWorking = runtime?.status == "running",
+        input = if (openClawComposer || kimiCode) "" else input,
+        hasAttachments = hasComposerAttachments,
+    )
+    var attachmentMenuExpanded by remember(runtimeId, sessionId) { mutableStateOf(false) }
+    LaunchedEffect(canAttachFiles) {
+        if (!canAttachFiles) attachmentMenuExpanded = false
+    }
+    val queueSelectedAttachments: (List<android.net.Uri>) -> Unit = queueAttachments@{ uris ->
+        if (!canAttachFiles || uris.isEmpty()) return@queueAttachments
+        val remaining = (MAX_ATTACHMENTS_PER_MESSAGE - attachedTaskIds.size).coerceAtLeast(0)
+        uris.take(remaining).forEach { uri ->
+            // 登记完立刻把任务挂到 composer 的附件 chip 上——上传进度必须可见，
+            // 否则用户不知道文件正在传、也不知道为什么发送键是灰的。
+            model.queueUpload(uri, runtimeId, onQueued = { taskId ->
                 updateAttachedTaskIds(model.attachedTaskIds(sessionKey) + taskId)
-            }, { reservedAttachmentSlots = (reservedAttachmentSlots - 1).coerceAtLeast(0) })
+            })
         }
         if (uris.size > remaining) {
-            commandFeedbackTransient = false
-            commandFeedback = L10n.tr("一次最多发送 {0} 个文件", MAX_ATTACHMENTS_PER_MESSAGE)
+            model.setComposerError(runtimeId, L10n.tr("一次最多发送 {0} 个文件", MAX_ATTACHMENTS_PER_MESSAGE))
         }
     }
-    fun applyComposerText(value: String) {
-        showDeliveryChoices = false
-        input = value
-        model.saveDraft(runtimeId, value)
-        if (!matchesSelectedSlashCommand(value, selectedSlashCommandName)) selectedSlashCommandName = null
-    }
-    fun applyComposerField(value: androidx.compose.ui.text.input.TextFieldValue) {
-        fieldValue = value
-        if (input != value.text) applyComposerText(value.text)
-    }
+    val filePicker = rememberLauncherForActivityResult(
+        LocalDocumentsPicker(),
+        onResult = queueSelectedAttachments,
+    )
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(MAX_ATTACHMENTS_PER_MESSAGE),
+        onResult = queueSelectedAttachments,
+    )
     // Refresh replaces the visible conversation with a fresh projection. Remember the row the
     // user is looking at so the viewport can stay put instead of jumping to the newest message.
     var refreshAnchorMessageId by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
@@ -1929,25 +2237,40 @@ internal fun ChatScreen(
     }
     fun submitMessage(commandId: String?) {
         if (commandId == null) return
+        cancelVoiceCleanup()
         animateSend(commandId)
         actionHaptic()
-        commandFeedback = null
-        input = ""
+        model.clearComposerError(runtimeId)
+        setComposerInput("")
         selectedSlashCommandName = null
         model.clearDraft(runtimeId)
     }
+    fun submitComposerMessage(delivery: String? = null) {
+        showDeliveryChoices = false
+        val commandId = model.sendMessage(
+            input,
+            delivery = delivery,
+            attachments = attachablePaths,
+            uploadTaskIds = attachedTaskIds.toList(),
+        )
+        // 附件已经交给消息，chip 就不该继续挂在输入框上；仍在上传的继续上传，
+        // 写入通道后再从上传列表移走（ADR-0049 §6.2）。
+        if (commandId != null) {
+            if (attachedUploads.all { it.status == "completed" }) model.detachUploads(attachedTaskIds)
+            updateAttachedTaskIds(emptySet())
+        }
+        submitMessage(commandId)
+    }
     fun trackSubmission(commandId: String?) {
         if (commandId == null) return
+        cancelVoiceCleanup()
         actionHaptic()
         val submittedText = input
-        commandFeedback = null
+        model.clearComposerError(runtimeId)
         pendingMessageCommandId = commandId
         pendingMessageText = submittedText
         // Keep command arguments recoverable until a definite success. A channel write
         // cannot prove that a prompt/skill or configuration action completed.
-    }
-    LaunchedEffect(commandFeedback, commandFeedbackTransient) {
-        if (commandFeedback != null && commandFeedbackTransient) { delay(2_500); commandFeedback = null }
     }
     LaunchedEffect(runtime?.status) {
         if (runtime?.status != "running") showDeliveryChoices = false
@@ -1973,13 +2296,23 @@ internal fun ChatScreen(
         }
     }
     val historyFailure = historyPagingFeedback != null || historyRead?.phase == HistoryReadPhase.FAILED
+    val historyOwner = presentationIdentity to state.deviceId
+    val currentHistoryOwner by rememberUpdatedState(historyOwner)
+    val historyPull = remember(historyOwner) { ChatHistoryPullVisual() }
+    DisposableEffect(historyPull, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) historyPull.update(0f)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     // Business admission also runs immediately before the load, not just at gesture start.
     fun canLoadHistory(retrying: Boolean = false): Boolean = initialPositioned && !historyOpen &&
         projection != null && sessionId != null && historyState?.hasOlder == true && historyState.oldestEntryId != null && !displayReadPending &&
         !historyAnchorPending && historyRead?.phase?.active != true &&
         (if (retrying) historyFailure else !historyFailure)
 
-    fun loadHistoryPage(retrying: Boolean = false): Boolean {
+    fun loadHistoryPage(retrying: Boolean = false, hapticOnAcceptance: Boolean = false): Boolean {
         if (!canLoadHistory(retrying)) return false
         val anchor = listState.layoutInfo.visibleItemsInfo.firstOrNull { projection?.byKey?.containsKey(it.key) == true }
         historyAnchorMessageId = anchor?.key as? String
@@ -1989,7 +2322,6 @@ internal fun ChatScreen(
         // Lock before crossing to the worker. Do not let a short, non-scrollable window
         // reacquire tail following while that worker is prepending rows.
         historyAnchorPending = true
-        if (retrying) retryingHistory = true
         val wasFollowing = following
         val viewportGeneration = viewportMotion.generation
         following = false
@@ -1998,17 +2330,24 @@ internal fun ChatScreen(
             if (accepted.operationId != null) {
                 historyPagingFeedback = null
                 historyAnchorOperationId = accepted.operationId
+                if (hapticOnAcceptance && !accepted.merged && historyOwner == currentHistoryOwner &&
+                    lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) actionHaptic()
             } else {
                 if (accepted.rejection != null) historyPagingFeedback = accepted.rejection
                 historyAnchorPending = false
-                retryingHistory = false
                 if (viewportMotion.generation == viewportGeneration) following = wasFollowing
             }
         }
         return true
     }
-    val currentCanPage by rememberUpdatedState { canLoadHistory() }
+    val currentCanPage by rememberUpdatedState {
+        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && canLoadHistory()
+    }
+    LaunchedEffect(historyPull, canLoadHistory()) {
+        if (!currentCanPage()) historyPull.update(0f)
+    }
     val currentLoadPage by rememberUpdatedState { loadHistoryPage() }
+    val currentLoadPageAccessibly by rememberUpdatedState { loadHistoryPage(hapticOnAcceptance = true) }
     val nearHistoryTopPx = with(LocalDensity.current) { 44.dp.roundToPx() }
     LaunchedEffect(presentationIdentity, projection, state.historyReads, historyAnchorOperationId) {
         val operation = historyAnchorOperationId?.let(state.historyReads::get) ?: return@LaunchedEffect
@@ -2028,7 +2367,6 @@ internal fun ChatScreen(
             historyAnchorIndex = null
             historyAnchorPending = false
             historyAnchorOperationId = null
-            retryingHistory = false
         }
     }
 
@@ -2055,7 +2393,7 @@ internal fun ChatScreen(
                 if (branchSessionId != null) {
                     model.saveDraft(branchSessionId, text)
                 } else {
-                    input = text
+                    setComposerInput(text)
                     selectedSlashCommandName = null
                     model.saveDraft(runtimeId, text)
                 }
@@ -2098,12 +2436,13 @@ internal fun ChatScreen(
                 runHistoryAction(
                     HistoryTreeAction.EditAndRestart(
                         nodeId = node.nodeId,
-                        fallbackText = sessionId?.let(state.sessionGraphs::get)?.historyNodeText(node.nodeId),
+                        fallbackText = (state.sessionGraphForRuntime(runtimeId) ?: sessionId?.let(state::sessionGraphForSession))?.historyNodeText(node.nodeId),
                     ),
                 )
             },
             downloadArtifact = { artifact -> model.downloadArtifact(artifact) },
             downloadFile = { path -> model.downloadFile(path) },
+            onRetryTree = { model.setMenuOptionInterest(state.hostId, runtimeId, "tree") },
         )
     }
 
@@ -2186,16 +2525,17 @@ internal fun ChatScreen(
         val commandId = pendingMessageCommandId ?: return@LaunchedEffect
         val result = state.commandResults[commandId] ?: return@LaunchedEffect
         if (result.ok && input == pendingMessageText) {
-            input = ""
+            setComposerInput("")
             selectedSlashCommandName = null
             model.clearDraft(runtimeId)
         }
-        // 失败也必须落在 composer 上方：斜杠命令不再像以前那样「发完没动静」，
-        // 而是明确说出是中断失败、电脑端拒绝，还是连接把请求丢了。
         if (pendingMessageText.trim().startsWith("/")) {
-            commandFeedbackTransient = result.ok
-            commandFeedback = if (result.ok) slashCommandFeedback(pendingMessageText, result)
-                else slashCommandError(pendingMessageText, result)
+            if (result.ok) {
+                model.clearComposerError(runtimeId)
+                model.showShortFeedback(slashCommandFeedback(pendingMessageText, result), "slash:$commandId")
+            } else {
+                model.setComposerError(runtimeId, slashCommandError(pendingMessageText, result))
+            }
         }
         model.consumeCommandResult(commandId)
         pendingMessageCommandId = null
@@ -2225,10 +2565,27 @@ internal fun ChatScreen(
             }, enabled = canEditMessage && !busy && !editOutcomeUnconfirmed && payload != null, filled = true, dismissOnClick = false) },
         )
     }
+    val chatFeedbackGeometry = LocalFeedbackGeometry.current
+    LaunchedEffect(chatFeedbackGeometry, historyOpen, downloadManagerOpen) {
+        chatFeedbackGeometry.chatNestedPage = when {
+            historyOpen -> "history"
+            downloadManagerOpen -> "downloads"
+            else -> null
+        }
+    }
+    DisposableEffect(chatFeedbackGeometry) {
+        onDispose {
+            chatFeedbackGeometry.composerTop = null
+            chatFeedbackGeometry.chatOverlayTop = null
+            chatFeedbackGeometry.chatNestedPage = null
+        }
+    }
+
     if (modelConfigurationOpen) SessionModelConfigurationSheet(state, runtimeId,
         onClose = { modelConfigurationOpen = false; modelConfigurationSetting = null },
         setting = modelConfigurationSetting, onSettingChange = { modelConfigurationSetting = it },
-        onSelect = { name, value -> executeSlash(name, value) }, onVerify = ::refreshConversation)
+        onSelect = { name, value -> executeSlash(name, value) }, onVerify = ::refreshConversation,
+        onRetryOptions = { settingName -> model.setMenuOptionInterest(state.hostId, runtimeId, settingName) })
 
     // 历史与分支和下载页一样盖在原聊天实例上，右滑时露出原聊天，保留列表、草稿与展开状态。
     OrbisPageHost(
@@ -2242,13 +2599,14 @@ internal fun ChatScreen(
         open = downloadManagerOpen,
         underlay = { DownloadFlightHost(chatFlight) { MessageSendFlightHost(sendFlight,
             active = !historyOpen && !downloadManagerOpen && LocalPageActive.current) {
+    ChatFilePreviewHost(previewActions) {
     Scaffold(
         topBar = {
             Column {
             TopAppBar(
                 title = {
                     BoxWithConstraints(Modifier.testTag("session-model-entry").clickable(enabled = runtime != null,
-                        onClickLabel = L10n.tr("模型与深度")) { modelConfigurationOpen = true }) {
+                        onClickLabel = if (runtime?.agentKind == "opencode") L10n.tr("会话配置") else L10n.tr("模型与深度")) { modelConfigurationOpen = true }) {
                         val compactConfiguration = maxWidth < 200.dp * LocalDensity.current.fontScale
                         Column {
                         Row(
@@ -2331,7 +2689,7 @@ internal fun ChatScreen(
                         allowCancel = !kimiCode,
                         onCancel = model::cancelQueuedMessage,
                     )
-                    OrbisCollapse(expanded = !kimiCode && deliveryChoicesVisible(showDeliveryChoices, runtime?.status)) {
+                    OrbisCollapse(expanded = !kimiCode && !openClawComposer && deliveryChoicesVisible(showDeliveryChoices, runtime?.status)) {
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = RemoteUi.PagePadding, vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2339,8 +2697,7 @@ internal fun ChatScreen(
                             NeumorphTextButton(
                                 text = queuedMessageDeliveryText("followUp"),
                                 onClick = {
-                                    showDeliveryChoices = false
-                                    submitMessage(sendComposerMessage("followUp"))
+                                    submitComposerMessage("followUp")
                                 },
                                 enabled = pendingMessageCommandId == null,
                                 filled = true,
@@ -2349,8 +2706,7 @@ internal fun ChatScreen(
                             NeumorphTextButton(
                                 text = queuedMessageDeliveryText("steer"),
                                 onClick = {
-                                    showDeliveryChoices = false
-                                    submitMessage(sendComposerMessage("steer"))
+                                    submitComposerMessage("steer")
                                 },
                                 enabled = pendingMessageCommandId == null,
                                 filled = true,
@@ -2358,9 +2714,9 @@ internal fun ChatScreen(
                             )
                         }
                     }
-                    SlashCommandPicker(
+                    if (!openClawComposer) SlashCommandPicker(
                         input = input,
-                        commands = state.capabilities[runtimeId]?.commands.orEmpty(),
+                        commands = slashCommands,
                         selectedCommandName = selectedSlashCommandName,
                         // 命令词表的 source 在 Pi 与 Codex 下都叫 "builtin"，但徽标文案不同：
                         // Codex 的命令来自 app-server，标成 "Pi" 会让用户以为点错了后端。
@@ -2369,7 +2725,7 @@ internal fun ChatScreen(
                         onOpenTree = {
                             // /tree 不再把候选铺在输入框下面：整页打开，命令词也一并清掉，
                             // 免得节点 ID 落到聊天输入框里。
-                            input = ""
+                            setComposerInput("")
                             selectedSlashCommandName = null
                             model.clearDraft(runtimeId)
                             historyActionError = null
@@ -2378,16 +2734,29 @@ internal fun ChatScreen(
                         onCommandSelected = { command, invocation ->
                             showDeliveryChoices = false
                             selectedSlashCommandName = command.name
-                            input = invocation
+                            setComposerInput(invocation)
                             model.saveDraft(runtimeId, invocation)
                         },
                     )
-                    if (canPickSkill) ComposerSkillPicker(composerField, composerCommands) { value ->
-                        applyComposerField(value)
-                        focusComposer()
+                    if (canPickSkill) ComposerSkillPicker(composerValue, composerCommands) { value ->
+                        composerValue = value
+                        selectedSlashCommandName = null
+                        model.saveDraft(runtimeId, value.text)
+                        composerFocusRequester.requestFocus()
                     }
-                    conversation.operationError?.takeIf(String::isNotBlank)?.let { InlineFeedbackError(it) }
-                    optionCommand?.let { state.menuOptionErrors[runtimeId + ":" + it] }?.let { InlineFeedbackError(it) }
+                    conversation.operationError?.takeIf(String::isNotBlank)?.let {
+                        InlineFeedbackError(it, Modifier.padding(horizontal = 20.dp).testTag("composer-error"))
+                    }
+                    optionCommand?.let { commandName ->
+                        state.menuOptionErrors[runtimeId + ":" + commandName]?.let { error ->
+                            InlineFeedbackError(
+                                error,
+                                modifier = Modifier.padding(horizontal = 20.dp).testTag("composer-menu-error"),
+                                actionLabel = L10n.tr("重试"),
+                                onAction = { model.setMenuOptionInterest(state.hostId, runtimeId, commandName) },
+                            )
+                        }
+                    }
                     ComposerContextNotice(composerStatus(runtime))
                     // 目录、分支和权限组成同一组会话信息；附件属于待发送消息，紧贴输入框。
                     // 输入斜杠命令时让位给命令列表，命令紧贴输入框（与 iOS 一致）。
@@ -2421,6 +2790,56 @@ internal fun ChatScreen(
                             },
                         )
                     }
+                    if (voiceInput.phase != VoiceCapturePhase.Idle || voicePermissionError != null || voiceInput.errorKey != null || voiceCleanupInProgress || voiceCleanupStatus != null) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Box(
+                                Modifier.padding(top = 6.dp).size(8.dp).clip(CircleShape)
+                                    .background(if (voicePermissionError != null || voiceInput.errorKey != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary),
+                            )
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                val status = when {
+                                    voicePermissionError != null -> voicePermissionError!!
+                                    voiceInput.errorKey != null -> voiceInput.errorKey!!
+                                    voiceInput.phase == VoiceCapturePhase.Finishing -> "正在整理语音"
+                                    voiceCleanupInProgress -> "正在去除口癖"
+                                    voiceCleanupStatus != null -> voiceCleanupStatus!!
+                                    voiceInput.isOnDevice -> "正在聆听 · 本机识别，不会自动发送"
+                                    else -> "正在聆听 · 系统识别，不会自动发送"
+                                }
+                                Text(L10n.tr(status), Modifier.semantics {
+                                    liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
+                                }, style = MaterialTheme.typography.labelSmall,
+                                    color = if (voicePermissionError != null || voiceInput.errorKey != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (voiceCleanupInProgress) {
+                                    Text(L10n.tr("仅将本次识别文字发送到自定义 API"),
+                                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                } else if (voiceInput.phase != VoiceCapturePhase.Idle) {
+                                    Text(L10n.tr("请勿口述密码等敏感信息"), style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                if (voiceInput.phase == VoiceCapturePhase.Listening && voiceInput.transcript.isNotBlank()) {
+                                    Text(voiceInput.transcript, style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (voiceCleanupCleanedDraft == input && voiceCleanupRawDraft != null) {
+                                    TextButton(onClick = {
+                                        val original = voiceCleanupRawDraft ?: return@TextButton
+                                        setComposerInput(original)
+                                        model.saveDraft(runtimeId, original)
+                                        voiceCleanupStatus = null
+                                        voiceCleanupRawDraft = null
+                                        voiceCleanupCleanedDraft = null
+                                    }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                                        Text(L10n.tr("还原识别原文"), style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Row(
                         Modifier.fillMaxWidth().navigationBarsPadding()
                             .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 12.dp),
@@ -2428,37 +2847,97 @@ internal fun ChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                     if (canAttachFiles) {
-                        ComposerAddMenu(
-                            attachmentEnabled = attachedTaskIds.size + reservedAttachmentSlots < MAX_ATTACHMENTS_PER_MESSAGE,
-                            conversationKey = sessionKey,
-                            onPick = ::queueAttachments,
-                            onError = { commandFeedbackTransient = false; commandFeedback = it },
-                            onSkills = if (canPickSkill && !input.trimStart().startsWith("/")) ({
-                                applyComposerText(input.trimEnd().let { if (it.isEmpty()) "$" else "$it $" })
-                                focusComposer()
-                            }) else null,
-                            onCommands = if (composerCommands.isNotEmpty() && input.isBlank()) ({
-                                applyComposerText("/")
-                                focusComposer()
-                            }) else null,
-                            modifier = Modifier.padding(bottom = 4.dp),
-                        )
+                        Box(Modifier.padding(bottom = 4.dp)) {
+                            NeumorphIconButton(
+                                onClick = { attachmentMenuExpanded = true },
+                                icon = OrbisSymbols.AttachFile,
+                                contentDescription = L10n.tr("添加附件"),
+                                enabled = attachedTaskIds.size < MAX_ATTACHMENTS_PER_MESSAGE,
+                            )
+                            DropdownMenu(
+                                expanded = attachmentMenuExpanded,
+                                onDismissRequest = { attachmentMenuExpanded = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(L10n.tr("照片")) },
+                                    onClick = {
+                                        attachmentMenuExpanded = false
+                                        photoPicker.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                                        )
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(L10n.tr("文件")) },
+                                    onClick = {
+                                        attachmentMenuExpanded = false
+                                        filePicker.launch(arrayOf("*/*"))
+                                    },
+                                )
+                            }
+                        }
                     }
                     OutlinedTextField(
-                        value = composerField,
-                        onValueChange = ::applyComposerField,
-                        modifier = Modifier.weight(1f).focusRequester(composerFocus).onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
-                        placeholder = { Text(if (canPickSkill) L10n.tr("发给 {0}，/ 命令，$ 技能", LocalAgentBrand.current.title) else L10n.tr("发给 {0}，/ 命令", LocalAgentBrand.current.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        enabled = runtime != null || launchOpen,
+                        value = composerValue,
+                        onValueChange = { value ->
+                            val triggerIndex = insertedComputerPathTriggerIndex(
+                                previous = input,
+                                current = value.text,
+                                caretUtf16 = value.selection.end,
+                                markedText = value.composition != null,
+                            )
+                            showDeliveryChoices = false
+                            cancelVoiceCleanup()
+                            if (conversation.operationError != null) model.clearComposerError(runtimeId)
+                            composerValue = value
+                            model.saveDraft(runtimeId, value.text)
+                            if (!matchesSelectedSlashCommand(value.text, selectedSlashCommandName)) {
+                                selectedSlashCommandName = null
+                            }
+                            if (triggerIndex != null && !computerPathPickerOpen && state.e2eReady) {
+                                pendingPathTriggerIndex = triggerIndex
+                                restoreComposerFocus = true
+                                computerPathPickerOpen = true
+                                focusManager.clearFocus()
+                            }
+                        },
+                        modifier = Modifier.weight(1f).focusRequester(composerFocusRequester)
+                            .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
+                        placeholder = { Text(L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        trailingIcon = {
+                            NeumorphIconButton(
+                                onClick = {
+                                    when (voiceInput.phase) {
+                                        VoiceCapturePhase.Listening -> voiceInput.stop()
+                                        VoiceCapturePhase.Idle -> startVoiceInput()
+                                        VoiceCapturePhase.Finishing -> Unit
+                                    }
+                                },
+                                icon = if (voiceInput.phase == VoiceCapturePhase.Listening) Icons.Rounded.StopCircle else Icons.Rounded.Mic,
+                                contentDescription = L10n.tr(when (voiceInput.phase) {
+                                    VoiceCapturePhase.Listening -> "结束语音输入"
+                                    VoiceCapturePhase.Finishing -> "正在整理语音"
+                                    VoiceCapturePhase.Idle -> "开始语音输入"
+                                }),
+                                enabled = (runtime != null || launchOpen) && voiceInput.phase != VoiceCapturePhase.Finishing,
+                                tint = if (voiceInput.phase == VoiceCapturePhase.Listening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                compact = true,
+                                modifier = Modifier.testTag("chat-voice-input"),
+                            )
+                        },
+                        enabled = (runtime != null || launchOpen) && voiceInput.phase == VoiceCapturePhase.Idle,
                         minLines = 1,
                         maxLines = 5,
                     )
                     // 两侧按钮保持 48dp 触控区；输入框承担剩余宽度，多行输入时按钮贴底对齐。
                     val sendEnabled = when (composerMode) {
                         ComposerAction.Abort -> runtime != null
-                        ComposerAction.Send -> (runtime != null || launchOpen) &&
-                            (canSubmitInput(input, composerCommands, selectedSlashCommandName) ||
-                                input.isBlank() && attachedUploads.isNotEmpty()) && pendingMessageCommandId == null &&
+                        ComposerAction.Send -> (runtime != null || launchOpen) && (!openClawComposer || runtime?.status != "running") && canSubmitInput(
+                            input,
+                            slashCommands,
+                            selectedSlashCommandName,
+                            hasAttachments = hasComposerAttachments,
+                        ) && pendingMessageCommandId == null &&
                             // ADR-0049 §6.2：附件还在上传也可以发送，消息先等上传完成；失败或取消的附件需要先处理。
                             attachedUploads.none { it.status == "failed" || it.status == "cancelled" }
                     }
@@ -2477,13 +2956,18 @@ internal fun ChatScreen(
                                     }
 
                                     ComposerAction.Send -> {
-                                        val selectedCommand = state.capabilities[runtimeId]?.commands
-                                            ?.find { it.name == selectedSlashCommandName }
+                                        val selectedCommand = slashCommands.find { it.name == selectedSlashCommandName }
                                         val slash = parseSlashInvocation(input)
                                         if (selectedCommand != null && slash?.first == selectedCommand.name) {
                                             showDeliveryChoices = false
                                             // ADR-0049 §6.1：产生对话的 Slash 与消息一样，气泡立即出现、输入框清空。
-                                            if (model.producesMessage(selectedCommand, runtime)) {
+                                            if (selectedCommand.name == "quit" && slash.second.isBlank()) {
+                                                val plan = state.closePlan(setOf(runtimeId))
+                                                if (plan?.requiresConfirmation == true) pendingClose = plan
+                                                else state.hostId?.let { host ->
+                                                    if (model.closeSessionFromChat(host, runtimeId, plan, confirmed = false)) actionHaptic()
+                                                }
+                                            } else if (model.producesMessage(selectedCommand, runtime)) {
                                                 submitMessage(executeSlash(selectedCommand.name, slash.second))
                                             } else if (OperationKinds.isConfigSetting(selectedCommand.name) && slash.second.isNotBlank()) {
                                                 // Config owns its receipt and confirmation in the ledger. It can also
@@ -2491,23 +2975,20 @@ internal fun ChatScreen(
                                                 // Leave the composer usable; new messages wait on the config ledger.
                                                 if (executeSlash(selectedCommand.name, slash.second) != null) {
                                                     actionHaptic()
-                                                    commandFeedback = null
-                                                    input = ""
+                                                    model.clearComposerError(runtimeId)
+                                                    setComposerInput("")
                                                     selectedSlashCommandName = null
                                                     model.clearDraft(runtimeId)
                                                 }
                                             } else trackSubmission(
                                                 executeSlash(selectedCommand.name, slash.second),
                                             )
-                                        } else if (runtime?.status == "running" && runtime.agentKind == "claude") {
-                                            // Claude Code 只有「等当前回合结束后提交」，没有 Steer 可选。
-                                            showDeliveryChoices = false
-                                            submitMessage(sendComposerMessage("followUp"))
+                                        } else if (runtime?.status == "running" && runtime.agentKind == "claude" && runtime.steerSupported != true) {
+                                            submitComposerMessage("followUp")
                                         } else if (runtime?.status == "running") {
                                             showDeliveryChoices = true
                                         } else {
-                                            showDeliveryChoices = false
-                                            submitMessage(sendComposerMessage())
+                                            submitComposerMessage()
                                         }
                                     }
                                 }
@@ -2540,41 +3021,52 @@ internal fun ChatScreen(
             }
         }
         },
-        floatingActionButton = {
-            AnimatedVisibility(visible = initialPositioned && !following && distanceToBottom > lineHeightPx * 3) {
-                // 回到最新是可交互控件：凸起圆钮（平铺 FAB 会变成一块无影的染色圆）。
-                NeumorphIconButton(
-                    onClick = {
-                        scope.launch {
-                            val lastIndex = listState.layoutInfo.totalItemsCount - 1
-                            if (lastIndex >= 0) {
-                                userScrolling = false
-                                hasBrowsed = false
-                                following = true
-                                listState.animateScrollToItem(lastIndex, Int.MAX_VALUE)
-                            }
-                        }
-                    },
-                    icon = Icons.Rounded.KeyboardArrowDown,
-                    contentDescription = L10n.tr("回到最新消息"),
-                    size = 44.dp,
-                )
-            }
-        },
     ) { padding ->
+        val chatStatusErrors = listOfNotNull(
+            if (runtime == null && launch == null) L10n.tr("会话已离线") else null,
+            historyActionError,
+            firstReadError,
+            rangeError,
+            state.sessionSyncFailures[runtimeId] ?: conversation.chatSyncError,
+        ).distinct()
+        val chatStatusNotice = conversation.systemNotice ?: conversation.interactionNotice
+        var statusDetailsOpen by remember(runtimeId, sessionId) { mutableStateOf(false) }
+        var fullContentDialogOpen by remember(runtimeId, sessionId) { mutableStateOf(false) }
+        if (statusDetailsOpen || fullContentDialogOpen) {
+            val showingErrors = statusDetailsOpen && chatStatusErrors.isNotEmpty()
+            AlertDialog(
+                onDismissRequest = { statusDetailsOpen = false; fullContentDialogOpen = false },
+                title = { Text(if (showingErrors) L10n.tr("会话状态") else L10n.tr("完整内容")) },
+                text = {
+                    val full = if (showingErrors) null else truncatedContent?.let { state.fullEntries[it.first] }?.let(::fullEntryText)
+                    Box(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                        SelectionContainer { Text(full ?: chatStatusErrors.joinToString("\n").ifEmpty { L10n.tr("正在读取…") }) }
+                    }
+                },
+                confirmButton = { NeumorphTextButton(L10n.tr("关闭"), { statusDetailsOpen = false; fullContentDialogOpen = false }) },
+                dismissButton = {
+                    if (showingErrors && runtime != null) NeumorphTextButton(L10n.tr("重试"), {
+                        statusDetailsOpen = false
+                        model.refreshRuntime(runtimeId, explicitRetry = true)
+                    })
+                },
+            )
+        }
         Box(Modifier.fillMaxSize().padding(padding)) {
         Box(Modifier.fillMaxSize()) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize()
-                    .chatHistoryPull(presentationIdentity,
+                    .chatHistoryPull(historyOwner,
                         nearTop = { listState.firstVisibleItemIndex < chatHeaderCount ||
                             (listState.firstVisibleItemIndex == chatHeaderCount && listState.firstVisibleItemScrollOffset <= nearHistoryTopPx) },
-                        canLoad = { currentCanPage() }, onLoad = { currentLoadPage() })
+                        canLoad = { currentCanPage() }, onLoad = { currentLoadPage() },
+                        onProgress = historyPull::update,
+                        onArmed = { if (historyOwner == currentHistoryOwner) actionHaptic() })
                     .nestedScroll(scrollIntent)
                     .semantics {
                         if (canLoadHistory()) customActions = listOf(CustomAccessibilityAction(L10n.tr("更早的消息")) {
-                            currentLoadPage()
+                            currentLoadPageAccessibly()
                         })
                     }.testTag("chat-transcript")
                     .onGloballyPositioned { sendFlight.viewport = it.boundsInWindow() },
@@ -2583,42 +3075,18 @@ internal fun ChatScreen(
                 verticalArrangement = Arrangement.spacedBy(24.dp),
             ) {
                 item(key = "chat-status") {
-                    val errors = listOfNotNull(
-                        if (runtime == null && launch == null) L10n.tr("会话已离线") else null,
-                        historyActionError,
-                        firstReadError, rangeError, state.sessionSyncFailures[runtimeId] ?: conversation.chatSyncError,
-                        if (conversation.waitingLocalInteraction) L10n.tr("请在电脑端完成交互") else null,
-                        conversation.interactionNotice, conversation.systemNotice,
-                    ).distinct()
-                    var detailsOpen by remember { mutableStateOf(false) }
                     Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
                             if (chatLoadIndicatorPending || historyRead?.phase?.active == true)
                                 CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                         }
-                        when {
-                            errors.isNotEmpty() -> NeumorphTextButton(errors.first(), { detailsOpen = true }, Modifier.weight(1f))
-                            else -> Spacer(Modifier.weight(1f))
-                        }
+                        Spacer(Modifier.weight(1f))
                         if (truncatedContent != null) NeumorphTextButton(L10n.tr("完整内容"), {
                             model.requestFullEntry(runtimeId, truncatedContent.first)
-                            detailsOpen = true
+                            fullContentDialogOpen = true
                         })
                     }
-                    if (detailsOpen) AlertDialog(onDismissRequest = { detailsOpen = false },
-                        title = { Text(if (errors.isEmpty()) L10n.tr("完整内容") else L10n.tr("会话状态")) },
-                        text = {
-                            val full = truncatedContent?.let { state.fullEntries[it.first] }?.let(::fullEntryText)
-                            Box(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-                                SelectionContainer { Text(full ?: errors.joinToString("\n").ifEmpty { L10n.tr("正在读取…") }) }
-                            }
-                        },
-                        confirmButton = { NeumorphTextButton(L10n.tr("关闭"), { detailsOpen = false }) },
-                        dismissButton = { if (errors.isNotEmpty()) NeumorphTextButton(L10n.tr("重试"), {
-                            detailsOpen = false
-                            model.refreshRuntime(runtimeId, explicitRetry = true)
-                        }) })
                 }
                 items(chatItems, key = ChatListItem::key, contentType = { it::class }) { item ->
                     when (item) {
@@ -2626,6 +3094,7 @@ internal fun ChatScreen(
                             runtimeId = runtimeId,
                             message = item.message,
                             pending = state.pendingSends[item.message.messageId]?.state,
+                            pendingSubmissionConfirmed = state.pendingSends[item.message.messageId]?.submissionConfirmed == true,
                             uploads = state.pendingSends[item.message.messageId]?.uploadIds.orEmpty().mapNotNull(state.uploads::get),
                             canResend = state.e2eReady && runtime != null,
                             onPendingAction = { action ->
@@ -2635,7 +3104,7 @@ internal fun ChatScreen(
                                         // 附件没传成：正文和附件都回到输入框（ADR-0049 §6.1）。
                                         val uploads = model.uploadsOf(item.message.messageId)
                                         model.restorePendingSend(item.message.messageId)?.let { text ->
-                                            input = if (input.isBlank()) text else input + "\n" + text
+                                            setComposerInput(if (input.isBlank()) text else input + "\n" + text)
                                             if (uploads.isNotEmpty()) updateAttachedTaskIds(attachedTaskIds + uploads)
                                         }
                                     }
@@ -2719,91 +3188,198 @@ internal fun ChatScreen(
                 items(orphanTools, key = ToolActivity::toolCallId) { tool -> ToolCard(tool) }
             }
             // 通知与待处理交互都浮在正文上：出现、消失都不移动阅读位置，也不推动输入框（与 iOS 一致）。
-            val notices = state.visibleNotificationProjection(runtimeId)?.takeIf { it.sessionId == sessionId }
+            val notices = state.chatNoticeProjection(runtimeId, sessionId)
             val noticesSupported = runtime?.agentKind in setOf("codex", "codexDesktop")
             val hasNotices = notices != null && (notices.items.isNotEmpty() || (noticesSupported && !notices.complete))
             val failedLaunch = launch?.takeIf { it.failure != null || it.unconfirmed }
-            val showHistoryRetry = (historyState?.hasOlder == true && historyFailure) || retryingHistory
-            // One top slot: no outgoing question animation remains when retry takes over.
+            // Keep the loading state through local admission and the visible prepend.
+            val historyLoading = historyAnchorPending || historyRead?.phase?.active == true
+            val showHistoryRetry = historyState?.hasOlder == true && historyFailure
+            val hasStatusErrors = chatStatusErrors.isNotEmpty()
+            val historyStatus = when {
+                historyLoading -> ChatHistoryStatus.Loading
+                historyPull.showing && canLoadHistory() -> ChatHistoryStatus.Pull
+                showHistoryRetry -> ChatHistoryStatus.Retry
+                else -> ChatHistoryStatus.Hidden
+            }
+            // The overlay can finish a history exit without holding the question or transcript layout.
             Column(Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
                 if (failedLaunch != null) {
                     LaunchNotice(failedLaunch, onRetry = model::retryLaunch, onBack = { model.selectRuntime(null) },
+                        rejected = model.isRejectedConfiguredLaunch(failedLaunch.requestId),
                         onAbandon = if (model.canAbandonConfiguredLaunch(failedLaunch.requestId)) {
-                            { model.abandonConfiguredLaunch()?.let(onAbandonLaunch); Unit }
-                        } else null)
-                } else if (showHistoryRetry) {
-                    ChatHistoryRetry(loading = retryingHistory || historyRead?.phase?.active == true,
-                        enabled = canLoadHistory(retrying = true), onRetry = { loadHistoryPage(retrying = true) },
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
-                } else if (!hasNotices) {
-                    val readingRowId by remember(listState, projection) {
-                        derivedStateOf {
-                            val layout = listState.layoutInfo
-                            val row = layout.visibleItemsInfo.firstOrNull {
-                                it.offset + it.size > layout.viewportStartOffset && it.offset < layout.viewportEndOffset &&
-                                    projection?.byKey?.containsKey(it.key) == true
+                            {
+                                scope.launch {
+                                    if (model.abandonConfiguredLaunch(state.hostId, failedLaunch.requestId) { canReturnToLaunchDraft }) {
+                                        onAbandonLaunch(failedLaunch.requestId)
+                                    }
+                                }
                             }
-                            row?.key as? String
+                        } else null)
+                } else {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                        if (historyStatus == ChatHistoryStatus.Hidden && hasStatusErrors) {
+                            NoticeBanner(
+                                text = chatStatusErrors.first(),
+                                severity = "error",
+                                recheck = runtime != null,
+                                onRecheck = { model.refreshRuntime(runtimeId, explicitRetry = true) },
+                                onClose = null,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).testTag("chat-status-error"),
+                                onClick = { statusDetailsOpen = true },
+                                showRecheckHint = false,
+                            )
+                        } else if (historyStatus == ChatHistoryStatus.Hidden && chatStatusNotice != null) {
+                            NoticeBanner(text = chatStatusNotice, recheck = false, onRecheck = null, onClose = null,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).testTag("chat-status-info"))
+                        } else if (historyStatus == ChatHistoryStatus.Hidden && !hasNotices) {
+                            val readingRowId by remember(listState, projection) {
+                                derivedStateOf {
+                                    val layout = listState.layoutInfo
+                                    val row = layout.visibleItemsInfo.firstOrNull {
+                                        it.offset + it.size > layout.viewportStartOffset && it.offset < layout.viewportEndOffset &&
+                                            projection?.byKey?.containsKey(it.key) == true
+                                    }
+                                    row?.key as? String
+                                }
+                            }
+                            val readingQuestion = remember(projection, readingRowId) {
+                                readingRowId?.let { projection?.readingQuestions?.get(it) }
+                            }
+                            AnimatedChatQuestionReminder(
+                                question = readingQuestion,
+                                visible = initialPositioned && hasBrowsed && lastScrollTowardEarlier && !following && distanceToBottom > lineHeightPx * 3,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                onClick = { question ->
+                                    chatItemIndexById[question.messageId]?.let { index ->
+                                        userScrolling = false
+                                        following = false
+                                        viewportMotion.moved()
+                                        scope.launch { listState.animateScrollToItem(chatHeaderCount + index) }
+                                    }
+                                },
+                            )
+                        }
+                        key(historyOwner) {
+                            AnimatedChatHistoryStatus(historyStatus, historyPull,
+                                retryEnabled = canLoadHistory(retrying = true),
+                                onRetry = { loadHistoryPage(retrying = true, hapticOnAcceptance = true) })
                         }
                     }
-                    val readingQuestion = remember(projection, readingRowId) {
-                        readingRowId?.let { projection?.readingQuestions?.get(it) }
-                    }
-                    AnimatedChatQuestionReminder(
-                        question = readingQuestion,
-                        visible = initialPositioned && hasBrowsed && lastScrollTowardEarlier && !following && distanceToBottom > lineHeightPx * 3,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                        onClick = { question ->
-                            chatItemIndexById[question.messageId]?.let { index ->
-                                userScrolling = false
-                                following = false
-                                viewportMotion.moved()
-                                scope.launch { listState.animateScrollToItem(chatHeaderCount + index) }
-                            }
-                        },
-                    )
                 }
                 if (hasNotices && notices != null) {
                     RuntimeNotifications(notices, state.notificationEpoch, supported = noticesSupported,
                         onRecheck = { model.syncNotifications(runtimeId) }) { model.dismissNotification(runtimeId, it) }
                 }
             }
-            androidx.compose.runtime.key(runtimeId, sessionId) {
-                Box(Modifier.align(Alignment.BottomCenter)) {
-                    InteractionWorkspace(
-                        requests = conversation.interactions.values.toList(), connected = state.e2eReady && runtime != null,
-                        pendingCommands = state.pendingCommands.keys, error = null,
-                        respondConfirm = { request, approved ->
-                            if (model.respondConfirm(request, approved) == true) actionHaptic()
+            val showJumpToLatest = initialPositioned && !following && distanceToBottom > lineHeightPx * 3
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .onGloballyPositioned { coords ->
+                        chatFeedbackGeometry.chatOverlayTop = if (coords.size.height > 0) coords.boundsInWindow().top else null
+                    },
+                horizontalAlignment = Alignment.End,
+            ) {
+                AnimatedVisibility(
+                    visible = showJumpToLatest,
+                    modifier = Modifier.padding(end = 16.dp, bottom = 12.dp),
+                ) {
+                    // 回到最新是可交互控件：凸起圆钮（平铺 FAB 会变成一块无影的染色圆）。
+                    NeumorphIconButton(
+                        onClick = {
+                            scope.launch {
+                                val lastIndex = listState.layoutInfo.totalItemsCount - 1
+                                if (lastIndex >= 0) {
+                                    userScrolling = false
+                                    hasBrowsed = false
+                                    following = true
+                                    listState.animateScrollToItem(lastIndex, Int.MAX_VALUE)
+                                }
+                            }
                         },
-                        respondValue = { request, value ->
-                            if (model.respondValue(request, value) == true) actionHaptic()
-                        },
-                        respondValues = { request, values ->
-                            if (model.respondValues(request, values) == true) actionHaptic()
-                        },
-                        respondQuestionnaire = { request, answers ->
-                            if (model.respondQuestionnaire(request, answers) == true && answers != null) actionHaptic()
-                        },
-                        onCancel = model::cancelInteraction,
-                        responding = OperationKinds.respondingRequestIds(state.ledger, runtimeId),
-                        status = state.interactionStatus(runtimeId),
+                        icon = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = L10n.tr("回到最新消息"),
+                        size = 44.dp,
                     )
+                }
+                androidx.compose.runtime.key(runtimeId, sessionId) {
+                    Box(Modifier.fillMaxWidth()) {
+                        InteractionWorkspace(
+                            requests = conversation.interactions.values.toList(),
+                            connected = state.e2eReady && runtime?.domainAvailability?.get("interactions") == "ready",
+                            pendingCommands = state.pendingCommands.keys,
+                            availabilityHint = if (state.e2eReady && runtime != null) L10n.tr("交互状态待核对") else null,
+                            respondConfirm = { request, approved ->
+                                if (model.respondConfirm(request, approved) == true) actionHaptic()
+                            },
+                            respondValue = { request, value ->
+                                if (model.respondValue(request, value) == true) actionHaptic()
+                            },
+                            respondValues = { request, values ->
+                                if (model.respondValues(request, values) == true) actionHaptic()
+                            },
+                            respondQuestionnaire = { request, answers ->
+                                if (model.respondQuestionnaire(request, answers) == true && answers != null) actionHaptic()
+                            },
+                            onCancel = model::cancelInteraction,
+                            responding = OperationKinds.respondingRequestIds(state.ledger, runtimeId),
+                            status = state.interactionStatus(runtimeId),
+                        )
+                    }
                 }
             }
         }
-        commandFeedback?.let { feedback ->
-            Text(feedback, Modifier.align(Alignment.BottomCenter).padding(12.dp)
-                .background(rememberNeumorphColors().layer(2), RemoteUi.ControlShape).padding(12.dp),
-                style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
         }
     }
-        } } },
+        } } } },
     ) { HostDownloadsScreen(state, model, onBack = { downloadManagerOpen = false }) }
         },
         content = historyPage,
     )
+    if (computerPathPickerOpen) {
+        val owner = state.hostId?.let(model::connectionFor)
+        DownloadFileSheet(
+            state = state,
+            onDismiss = {
+                computerPathPickerOpen = false
+                pendingPathTriggerIndex = null
+                owner?.dismissBrowse(forDownload = true)
+            },
+            onBrowse = { owner?.browseDownloadDirectory(it) },
+            onBrowseInto = { owner?.browseInto(it, forDownload = true) },
+            onBrowseUp = { owner?.browseUp(forDownload = true) },
+            onDownload = {},
+            onOpen = { owner?.openDownloadBrowser() },
+            onSelectPath = { path ->
+                val insertion = pendingPathTriggerIndex?.let { index ->
+                    insertComputerPathMention(composerValue.text, index, path)
+                }
+                if (insertion != null) {
+                    setComposerInput(insertion.text, insertion.caretUtf16)
+                    model.saveDraft(runtimeId, insertion.text)
+                    selectedSlashCommandName = null
+                    showDeliveryChoices = false
+                }
+            },
+        )
+    }
+    if (showVoicePrivacyNotice) {
+        AlertDialog(
+            onDismissRequest = { showVoicePrivacyNotice = false },
+            title = { Text(L10n.tr("语音识别说明")) },
+            text = { Text(L10n.tr("此设备没有可用的本机语音识别服务。继续后，Android 系统语音服务可能通过网络处理音频。请勿口述密码等敏感信息。识别结果只写入当前草稿，不会自动发送。")) },
+            confirmButton = {
+                TextButton(onClick = {
+                    systemSpeechExplained = true
+                    showVoicePrivacyNotice = false
+                    requestVoicePermission()
+                }) { Text(L10n.tr("继续")) }
+            },
+            dismissButton = { TextButton(onClick = { showVoicePrivacyNotice = false }) { Text(L10n.tr("取消")) } },
+        )
+    }
 
 }
 
@@ -2922,9 +3498,10 @@ internal fun canSubmitInput(
     input: String,
     commands: List<RuntimeSlashCommand>,
     selectedSlashCommandName: String?,
+    hasAttachments: Boolean = false,
 ): Boolean {
     val trimmed = input.trim()
-    if (trimmed.isBlank()) return false
+    if (trimmed.isBlank()) return hasAttachments
     if (!trimmed.startsWith("/")) return true
     val (name, args) = parseSlashInvocation(trimmed) ?: return false
     if (name != selectedSlashCommandName) return false
@@ -3021,8 +3598,13 @@ internal fun AllDownloadsScreen(
     onRetry: (String) -> Unit,
     onCancel: (String) -> Unit,
     onDelete: (Set<String>) -> Unit,
+    onOpenBrowse: () -> Unit = { onBrowse(null) },
+    onOpen: (String) -> Unit = {},
 ) {
-    var filePickerOpen by rememberSaveable { mutableStateOf(false) }
+    var filePickerOpen by rememberSaveable(state.hostId) { mutableStateOf(false) }
+    var directDownloadPath by rememberSaveable(state.hostId) { mutableStateOf("") }
+    val focusManager = LocalFocusManager.current
+    val directPath = directDownloadPath.trim()
     var selectedTaskIds by remember(state.hostId) { mutableStateOf<Set<String>>(emptySet()) }
     val selectionHaptic = LocalHapticFeedback.current
     var pendingDeletion by remember(state.hostId) { mutableStateOf<Set<String>>(emptySet()) }
@@ -3066,11 +3648,45 @@ internal fun AllDownloadsScreen(
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
+            // FILE-BROWSER-01: let the downloads screen fetch a known computer path without browsing.
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = RemoteUi.PagePadding).padding(top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = directDownloadPath,
+                    onValueChange = { directDownloadPath = it },
+                    modifier = Modifier.weight(1f).testTag("download-path"),
+                    placeholder = { Text(L10n.tr("电脑文件的完整路径")) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go, autoCorrectEnabled = false),
+                    keyboardActions = KeyboardActions(onGo = {
+                        if (directPath.isNotEmpty() && state.e2eReady) {
+                            focusManager.clearFocus()
+                            onDownload(directPath)
+                            directDownloadPath = ""
+                        }
+                    }),
+                )
+                NeumorphIconButton(
+                    onClick = {
+                        if (directPath.isNotEmpty() && state.e2eReady) {
+                            focusManager.clearFocus()
+                            onDownload(directPath)
+                            directDownloadPath = ""
+                        }
+                    },
+                    icon = OrbisSymbols.Download,
+                    contentDescription = L10n.tr("按路径下载"),
+                    enabled = directPath.isNotEmpty() && state.e2eReady,
+                )
+            }
             NeumorphActionButton(
                 text = L10n.tr("浏览电脑文件"),
                 icon = OrbisSymbols.Folder,
                 onClick = { onDismissBrowse(); filePickerOpen = true },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = RemoteUi.PagePadding).padding(top = 12.dp, bottom = 20.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = RemoteUi.PagePadding).padding(top = 8.dp, bottom = 16.dp),
             )
             HorizontalDivider()
             if (downloads.isEmpty()) {
@@ -3097,6 +3713,7 @@ internal fun AllDownloadsScreen(
                             connected = state.e2eReady,
                             selected = task.taskId in effectiveSelectedTaskIds,
                             selectionMode = selectionMode,
+                            onOpen = { onOpen(task.taskId) },
                             onClick = {
                                 selectionHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 selectedTaskIds = if (task.taskId in selectedTaskIds) {
@@ -3139,6 +3756,7 @@ internal fun AllDownloadsScreen(
             onBrowseInto = onBrowseInto,
             onBrowseUp = onBrowseUp,
             onDownload = onDownload,
+            onOpen = onOpenBrowse,
         )
     }
 }
@@ -3154,6 +3772,7 @@ private fun DownloadTaskCard(
     selectionMode: Boolean = false,
     onClick: () -> Unit = {},
     onLongClick: () -> Unit = {},
+    onOpen: () -> Unit = {},
 ) {
     val total = task.artifact?.size
     val progress = total?.takeIf { it > 0 }?.let { (task.receivedBytes.toFloat() / it).coerceIn(0f, 1f) }
@@ -3161,7 +3780,9 @@ private fun DownloadTaskCard(
     // 重试不看 runtime 在不在：文件在电脑磁盘上，Host 会直接读盘发分片（spec §8.1）。
     val canRetry = !active && task.status != "completed" &&
         (task.sourcePath != null || task.sourceArtifactId != null)
+    val canOpen = task.status == "completed" && task.savedLocation != null
     val actionHint = when {
+        canOpen -> L10n.tr("打开")
         !active && !canRetry -> null
         active -> L10n.tr("暂停")
         !connected -> L10n.tr("连接电脑后继续")
@@ -3180,6 +3801,7 @@ private fun DownloadTaskCard(
         onClick = {
             when {
                 selectionMode -> onClick()
+                canOpen -> onOpen()
                 active -> onCancel(task.taskId)
                 canRetry && connected -> onRetry(task.taskId)
             }
@@ -3378,8 +4000,10 @@ internal fun StatusScreen(
     pairing: PairingStatus,
     onBack: () -> Unit,
     root: Boolean = false,
+    onOpenAgent: () -> Unit = {},
+    onOpenResources: (() -> Unit)? = null,
 ) {
-    DesignSettingsScreen(state, onBack, root, model::setRelayTransportMode)
+    DesignSettingsScreen(state, onBack, root, model, onOpenAgent, onOpenResources)
 }
 
 
@@ -3494,7 +4118,7 @@ internal fun AgentProvidersContent(
                                 val label = if (window.name == "five_hour") L10n.tr("5 小时配额") else L10n.tr("周配额")
                                 Text(label + L10n.tr("：") + (window.remainingPercent?.let { L10n.tr("剩余 ") + String.format(L10n.locale, "%.1f", it) + "%" } ?: L10n.tr("暂不可用")))
                                 window.remainingPercent?.let { remaining -> LinearProgressIndicator(progress = { (remaining / 100).toFloat() }, modifier = Modifier.fillMaxWidth()) }
-                                window.resetsAt?.let { Text(L10n.tr("重置时间：") + dateFormat.format(java.util.Date(it)), style = MaterialTheme.typography.bodySmall) }
+                                window.resetsAt?.let { Text(subscriptionQuotaResetCountdownLabel(it).orEmpty(), style = MaterialTheme.typography.bodySmall) }
                             }
                             Text(L10n.tr("查询时间：") + dateFormat.format(java.util.Date(quota.checkedAt)), style = MaterialTheme.typography.bodySmall)
                         }
@@ -3553,17 +4177,8 @@ internal fun connectionMethodTone(state: RemoteState): StatusTone = when (state.
     else -> StatusTone.Neutral
 }
 
-internal fun connectionProtocolText(state: RemoteState): String = when {
-    !state.e2eReady -> L10n.tr("暂不可用")
-    state.path == "lan" -> "WS"
-    else -> state.relayTransportKind?.name ?: L10n.tr("暂不可用")
-}
-
-internal fun relayTransportModeDescription(mode: RelayTransportMode): String = when (mode) {
-    RelayTransportMode.AUTO -> L10n.tr("自动模式使用 WS")
-    RelayTransportMode.WS -> L10n.tr("强制使用 WS")
-    RelayTransportMode.QUIC -> L10n.tr("强制使用 QUIC；准备失败时保留当前连接并报告错误")
-}
+internal fun connectionProtocolText(state: RemoteState): String =
+    if (state.e2eReady) "WS" else L10n.tr("暂不可用")
 
 internal fun connectionLatencyText(state: RemoteState): String =
     state.pathRttMs?.takeIf { state.e2eReady && it >= 0 }?.let { "$it ms" } ?: L10n.tr("暂不可用")
@@ -3615,7 +4230,7 @@ internal fun pairingText(pairing: PairingStatus): String = when {
 }
 
 /**
- * Codex 桌面版 app-server 的接入分档（ADR-0022）。
+ * Codex Desktop app-server 的接入分档（ADR-0022）。
  *
  * Host 没下发（未启用 Codex、电脑离线、旧版本）时只能是「未知」：把未知说成未接入
  * 会让人去重开桌面版，而真正的问题在别处。
@@ -3901,6 +4516,7 @@ internal fun UserMessageCard(
     rewindEnabled: Boolean = false,
     /** ADR-0049：本地待确认发送的状态；权威行为 null。 */
     pending: PendingSendState? = null,
+    pendingSubmissionConfirmed: Boolean = false,
     /** ADR-0049 §6.1：本地待发送消息带的附件（上传任务），气泡内显示缩略图 / 文件名与上传进度。 */
     uploads: List<UploadTask> = emptyList(),
     canResend: Boolean = false,
@@ -3932,8 +4548,8 @@ internal fun UserMessageCard(
                 }
             }
             }
-            if (pending != null) {
-                PendingSendStatus(pending, canResend, onPendingAction)
+            if (shouldShowPendingStatus(pending, pendingSubmissionConfirmed)) {
+                PendingSendStatus(requireNotNull(pending), canResend, onPendingAction)
             }
         }
     }
@@ -3947,9 +4563,13 @@ private fun PendingSendStatus(state: PendingSendState, canResend: Boolean, onAct
     Row(Modifier.testTag("pending-send-status"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         val muted = MaterialTheme.colorScheme.onSurfaceVariant
         when (state) {
-            PendingSendState.Sending, PendingSendState.Accepted -> {
+            PendingSendState.Sending -> {
                 CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp, color = muted)
                 Text(L10n.tr("发送中"), style = MaterialTheme.typography.labelSmall, color = muted)
+            }
+            PendingSendState.Accepted -> {
+                CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp, color = muted)
+                Text(L10n.tr("电脑已接收，等待处理"), style = MaterialTheme.typography.labelSmall, color = muted)
             }
             is PendingSendState.Waiting -> {
                 // ADR-0049 §6.2：标明在等什么（上传中的附件名、等待前一条）。
@@ -4168,11 +4788,16 @@ private fun MessageBlocks(
                         style = MaterialTheme.typography.labelMedium, modifier = Modifier.testTag("message-content-placeholder"))
                 }
             } else if (block.type == "artifact" && block.artifact != null) {
-                ArtifactCard(
-                    artifact = block.artifact,
-                    download = downloads[artifactDownloadKey(block.artifact)],
-                    onDownload = { downloadArtifact(block.artifact) },
-                )
+                val download = downloads[artifactDownloadKey(block.artifact)]
+                ChatFilePreviewCard("${message.messageId}:$index", ChatFilePreview.Source(artifactId = block.artifact.artifactId), block.artifact.fileName,
+                    downloading = download?.status == "downloading" || download?.status == "queued", downloadTag = "message-artifact",
+                    onDownload = { downloadArtifact(block.artifact) }) {
+                    ArtifactCard(
+                        artifact = block.artifact,
+                        download = download,
+                        onDownload = { downloadArtifact(block.artifact) },
+                    )
+                }
             } else when (contentPresentation(message.role, block.type)) {
                 ContentPresentation.MESSAGE -> MarkdownText(block.text.orEmpty(), downloadFile)
                 ContentPresentation.THINKING -> CollapsedThinking(block.text.orEmpty())
@@ -4496,7 +5121,7 @@ private fun QueuedMessageRow(message: QueuedMessage, unconfirmed: Boolean, canSe
             Text(
                 L10n.tr("{0}，{1}{2}", queuedMessageDeliveryText(message.delivery), queuedMessageStateText(message.state), message.error?.let { "：$it" }.orEmpty()),
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (message.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         // 只有还没送进上下文的消息能撤回；结果由队列事件回报（与 iOS 一致）。
@@ -4525,20 +5150,61 @@ private fun queuedMessageStateText(state: String): String = when (state) {
 }
 
 
-/** SC92: overlays retain the page geometry and never consume touches outside the Notice surface. */
+/** Docked F4 connection banner: occupies its own top strip so TopAppBar and navigation controls stay reachable. */
 @Composable
-internal fun FeedbackOverlay(notice: AppFeedback?, bottom: Boolean, anchor: Float? = null, onDismiss: () -> Unit, onAction: (FeedbackAction) -> Unit) {
-    var rootBottom by remember { mutableFloatStateOf(0f) }
-    val density = LocalDensity.current
-    val bottomPadding = if (bottom && anchor != null && rootBottom > 0f) with(density) { (rootBottom - anchor).coerceAtLeast(0f).toDp() } else 0.dp
-    LaunchedEffect(notice?.id) {
-        if (notice?.level == FeedbackLevel.F3 && notice.action == null) {
-            delay(InteractionMotion.ToastHold)
-            onDismiss()
+internal fun FeedbackBannerSlot(
+    notice: AppFeedback?,
+    visibleState: MutableTransitionState<Boolean>,
+    onDismiss: () -> Unit,
+    onAction: (FeedbackAction) -> Unit,
+) {
+    var last by remember { mutableStateOf(notice) }
+    if (notice != null) last = notice
+    AnimatedVisibility(
+        visibleState = visibleState,
+        enter = fadeIn(tween(InteractionMotion.duration(InteractionMotion.Panel))) +
+            expandVertically(tween(InteractionMotion.duration(InteractionMotion.Panel)), expandFrom = Alignment.Top),
+        exit = fadeOut(tween(InteractionMotion.duration(InteractionMotion.Exit))) +
+            shrinkVertically(tween(InteractionMotion.duration(InteractionMotion.Exit)), shrinkTowards = Alignment.Top),
+        label = "connection-banner",
+    ) {
+        last?.let { shown ->
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .statusBarsPadding(),
+            ) {
+                FeedbackNoticeCard(shown, bottom = false, onDismiss = onDismiss, onAction = onAction)
+            }
         }
     }
-    Box(Modifier.fillMaxSize().onGloballyPositioned { rootBottom = it.boundsInWindow().bottom }.then(if (bottom) Modifier.padding(bottom = bottomPadding).then(if (anchor == null) Modifier.imePadding().navigationBarsPadding() else Modifier) else Modifier.statusBarsPadding()),
-        contentAlignment = if (bottom) Alignment.BottomCenter else Alignment.TopCenter) {
+}
+
+/** SC92: overlays retain the page geometry and never consume touches outside the Notice surface. */
+@Composable
+internal fun FeedbackOverlay(notice: AppFeedback?, bottom: Boolean, anchor: Float? = null, onDismiss: (String) -> Unit, onAction: (FeedbackAction) -> Unit) {
+    var rootBottom by remember { mutableFloatStateOf(0f) }
+    var rootHeight by remember { mutableFloatStateOf(0f) }
+    val density = LocalDensity.current
+    val maxOffsetPx = (rootHeight - with(density) { 96.dp.toPx() }).coerceAtLeast(0f)
+    val bottomPadding = if (bottom && anchor != null && rootBottom > 0f) {
+        with(density) { (rootBottom - anchor).coerceIn(0f, maxOffsetPx).toDp() }
+    } else 0.dp
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onGloballyPositioned {
+                val bounds = it.boundsInWindow()
+                rootBottom = bounds.bottom
+                rootHeight = bounds.height
+            }
+            .then(
+                if (bottom) Modifier.padding(bottom = bottomPadding).then(if (anchor == null) Modifier.imePadding().navigationBarsPadding() else Modifier)
+                else Modifier.statusBarsPadding()
+            ),
+        contentAlignment = if (bottom) Alignment.BottomCenter else Alignment.TopCenter,
+    ) {
         androidx.compose.animation.AnimatedContent(targetState = notice, transitionSpec = {
             (fadeIn(tween(InteractionMotion.duration(InteractionMotion.Panel))) +
                 androidx.compose.animation.slideInVertically(tween(InteractionMotion.duration(InteractionMotion.Panel))) {
@@ -4546,22 +5212,42 @@ internal fun FeedbackOverlay(notice: AppFeedback?, bottom: Boolean, anchor: Floa
                 }).togetherWith(fadeOut(tween(InteractionMotion.duration(InteractionMotion.Exit))))
                 .using(null)
         }, label = if (bottom) "short-feedback" else "connection-banner") { shown ->
-            shown?.let {
-                NeumorphSurface(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
-                    .testTag(if (bottom) "feedback-f3" else "feedback-f4")
-                    .semantics(mergeDescendants = true) { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite },
-                    shape = RemoteUi.ControlShape, shadowScale = 0.6f, contentPadding = 12.dp) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(if (bottom) OrbisSymbols.Info else OrbisSymbols.Error, null, modifier = Modifier.size(20.dp),
-                            tint = if (bottom) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
-                        Text(shown.message, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                        shown.action?.let { action ->
-                            NeumorphTextButton(feedbackActionText(action, shown.condition), { onAction(action); if (bottom) onDismiss() })
-                        }
-                        NeumorphIconButton(onClick = onDismiss, icon = OrbisSymbols.Close, contentDescription = L10n.tr("关闭通知"), size = 28.dp)
-                    }
-                }
+            // An exiting toast cannot dismiss or invoke the action of its replacement.
+            shown?.let { FeedbackNoticeCard(it, bottom = bottom, onDismiss = { onDismiss(it.id) },
+                onAction = { action -> if (it.id == notice?.id) onAction(action) }) }
+        }
+    }
+}
+
+@Composable
+private fun FeedbackNoticeCard(
+    notice: AppFeedback,
+    bottom: Boolean,
+    onDismiss: () -> Unit,
+    onAction: (FeedbackAction) -> Unit,
+) {
+    NeumorphSurface(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .testTag(if (bottom) "feedback-f3" else "feedback-f4")
+            .semantics(mergeDescendants = true) { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite },
+        shape = RemoteUi.ControlShape,
+        shadowScale = 0.6f,
+        contentPadding = 12.dp,
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                if (bottom) OrbisSymbols.Info else OrbisSymbols.Error,
+                null,
+                modifier = Modifier.size(20.dp),
+                tint = if (bottom) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+            )
+            Text(notice.message, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            notice.action?.let { action ->
+                NeumorphTextButton(feedbackActionText(action, notice.condition), { onAction(action); if (bottom) onDismiss() })
             }
+            NeumorphIconButton(onClick = onDismiss, icon = OrbisSymbols.Close, contentDescription = L10n.tr("关闭通知"), size = 28.dp)
         }
     }
 }
@@ -4587,9 +5273,9 @@ internal fun RuntimeNotifications(
     Column(Modifier.fillMaxWidth().heightIn(max = 200.dp)
         .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (projection.items.isEmpty()) NoticeBanner(L10n.tr("通知状态待核对"), isError = false, recheck = unverified, onRecheck = onRecheck, onClose = null)
+        if (projection.items.isEmpty()) NoticeBanner(L10n.tr("通知状态待核对"), recheck = unverified, onRecheck = onRecheck, onClose = null)
         projection.items.forEachIndexed { index, notice ->
-            NoticeBanner(notice.message, isError = notice.severity != "info",
+            NoticeBanner(notice.displayMessage, severity = notice.displaySeverity,
                 recheck = index == 0 && (unverified || (supported && notice.verification == "unknown")), onRecheck = onRecheck,
                 onClose = { onDismiss(notice.notificationId) })
         }
@@ -4597,16 +5283,34 @@ internal fun RuntimeNotifications(
 }
 
 @Composable
-private fun NoticeBanner(text: String, isError: Boolean, recheck: Boolean, onRecheck: (() -> Unit)?, onClose: (() -> Unit)?) {
-    NeumorphSurface(Modifier.fillMaxWidth(), shape = RemoteUi.ControlShape, shadowScale = 0.6f, contentPadding = 12.dp) {
+private fun NoticeBanner(
+    text: String,
+    severity: String = "info",
+    recheck: Boolean,
+    onRecheck: (() -> Unit)?,
+    onClose: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    showRecheckHint: Boolean = true,
+) {
+    NeumorphSurface(
+        modifier.fillMaxWidth(),
+        shape = RemoteUi.ControlShape,
+        shadowScale = 0.6f,
+        contentPadding = 12.dp,
+        onClick = onClick,
+    ) {
+        val (symbol, tint) = when (severity) {
+            "error" -> OrbisSymbols.Error to MaterialTheme.colorScheme.error
+            "warning" -> OrbisSymbols.Warning to LocalOrbisPalette.current.warning
+            else -> OrbisSymbols.Info to MaterialTheme.colorScheme.onSurfaceVariant
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
-            Icon(if (isError) OrbisSymbols.Error else OrbisSymbols.Info, contentDescription = null,
-                tint = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(20.dp).padding(top = 1.dp))
+            Icon(symbol, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp).padding(top = 1.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(text, style = MaterialTheme.typography.bodyMedium,
-                    color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
-                if (recheck && text != L10n.tr("通知状态待核对")) {
+                    color = if (severity == "info") MaterialTheme.colorScheme.onSurface else tint)
+                if (recheck && showRecheckHint && text != L10n.tr("通知状态待核对")) {
                     Text(L10n.tr("通知状态待核对"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (recheck && onRecheck != null) {
@@ -4652,7 +5356,18 @@ internal fun InteractionPanel(
     onCancel: (() -> Unit)? = null,
     /** Inline above the composer: the card wraps its content instead of filling a sheet. */
     compact: Boolean = false,
+    availabilityHint: String? = null,
 ) {
+    if (!isMobileSupportedInteractionKind(request.kind)) {
+        NeumorphSurface(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("interaction-unsupported"),
+            shape = RemoteUi.CardShape, contentPadding = 12.dp) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(request.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(L10n.tr("当前版本不支持此交互"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        return
+    }
     val localDraft = remember(request.requestId) { InteractionDraft(InteractionDraftValue(input = request.initialValue.orEmpty())) }
     val form = draftState ?: localDraft
     val input = form.value.input
@@ -4671,8 +5386,7 @@ internal fun InteractionPanel(
     val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     var fullPreview by remember(request.requestId) { mutableStateOf(false) }
     var summaryOverflows by remember(request.requestId) { mutableStateOf(false) }
-    var linkError by remember(request.requestId) { mutableStateOf<String?>(null) }
-    val knownKind = request.kind == "confirm" || request.kind == "select" || request.kind == "multi-select" || request.kind == "input"
+    var linkError by remember(request.requestId, request.externalUrl) { mutableStateOf<String?>(null) }
 
     Column(
         modifier = modifier.fillMaxWidth().padding(horizontal = if (compact) 16.dp else 12.dp, vertical = 8.dp),
@@ -4688,13 +5402,13 @@ internal fun InteractionPanel(
                         overflow = TextOverflow.Ellipsis)
                     Text(
                         when {
+                            expired -> L10n.tr("已过期")
                             request.submitted -> L10n.tr("已提交")
                             submitting -> L10n.tr("正在发送…")
-                            expired -> L10n.tr("已过期")
                             else -> L10n.tr("待确认")
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (expired) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        color = if (expired) LocalOrbisPalette.current.warning else MaterialTheme.colorScheme.primary,
                         maxLines = 1,
                     )
                 }
@@ -4732,14 +5446,14 @@ internal fun InteractionPanel(
                     request.externalUrl?.let { url ->
                         Text(url, style = MaterialTheme.typography.bodySmall)
                         NeumorphTextButton(L10n.tr("打开网页"), enabled = responseEnabled, onClick = {
-                            runCatching { uriHandler.openUri(url) }.onFailure { linkError = L10n.tr("无法打开网页，请在电脑端完成操作。") }
+                            linkError = null
+                            runCatching { uriHandler.openUri(url) }.onFailure { linkError = L10n.tr("无法打开链接，请重试") }
                         })
+                        linkError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     }
-                    linkError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (interactionHasDeadline(request) && !expired) {
                         Text(L10n.tr("剩余 {0} 秒", interactionRemainingSeconds(request, nowMs)), color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.labelMedium)
                     }
-                    if (!knownKind) WarningCard(L10n.tr("手机无法安全渲染此交互，请在电脑端处理。"))
                     when (request.kind) {
                         "select" -> request.options.forEach { option ->
                             NeumorphSurface(
@@ -4751,7 +5465,7 @@ internal fun InteractionPanel(
                                 contentInset = 12.dp,
                             ) {
                                 Column(Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget).padding(12.dp)) {
-                                    Text(option.label)
+                                    Text(if (request.extensionId == "claude-code") L10n.hostText(option.label) else option.label)
                                     option.description?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                                 }
                             }
@@ -4762,7 +5476,6 @@ internal fun InteractionPanel(
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text(request.placeholder ?: L10n.tr("输入内容")) },
                             supportingText = { interactionInputConstraintText(request)?.let { Text(it) } },
-                            isError = !isInteractionInputValid(input, request),
                             enabled = responseEnabled,
                             visualTransformation = if (request.secret) PasswordVisualTransformation() else VisualTransformation.None,
                             keyboardOptions = if (request.secret) KeyboardOptions(keyboardType = KeyboardType.Password) else KeyboardOptions.Default,
@@ -4797,14 +5510,17 @@ internal fun InteractionPanel(
                         }
                     }
                 }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (!expired && !request.submitted && !submitting) {
+                    error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("interaction-response-error")) }
+                    if (!connected) Text(availabilityHint ?: L10n.tr("连接后可提交"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (onCancel != null && request.kind != "confirm") {
                         NeumorphTextButton(L10n.tr("取消请求"), enabled = responseEnabled, onClick = onCancel)
                     }
                     if (request.kind == "confirm") {
                         NeumorphTextButton(
-                            text = request.cancelLabel ?: L10n.tr("拒绝"),
+                            text = if (request.extensionId == "opencode.permission") L10n.tr("拒绝") else request.cancelLabel ?: L10n.tr("拒绝"),
                             danger = true,
                             enabled = responseEnabled,
                             modifier = Modifier.weight(1f),
@@ -4813,7 +5529,7 @@ internal fun InteractionPanel(
                     }
                     when (request.kind) {
                         "confirm" -> NeumorphTextButton(
-                            text = request.confirmLabel ?: L10n.tr("允许"),
+                            text = if (request.extensionId == "opencode.permission") L10n.tr("允许一次") else request.confirmLabel ?: L10n.tr("允许"),
                             modifier = Modifier.weight(1f),
                             filled = true,
                             enabled = responseEnabled,
@@ -4924,40 +5640,73 @@ private fun fullEntryText(entry: SessionGraphEntry): String {
 }
 
 /** ADR-0049 §6.8：启动失败或未确认时在聊天页原位说明，提供“重试”“返回”，草稿保留。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun LaunchNotice(launch: LaunchState, onRetry: () -> Unit, onBack: () -> Unit, onAbandon: (() -> Unit)? = null) {
-    var confirmAbandon by remember { mutableStateOf(false) }
+internal fun LaunchNotice(launch: LaunchState, onRetry: () -> Unit, onBack: () -> Unit,
+    onAbandon: (() -> Unit)? = null, rejected: Boolean = false) {
+    var confirmAbandon by remember(launch.requestId) { mutableStateOf(false) }
     if (confirmAbandon) AlertDialog(onDismissRequest = { confirmAbandon = false },
         title = { Text(L10n.tr("结束本次等待？")) },
         text = { Text(L10n.tr("电脑上的会话可能仍在启动。结束等待后首句会保留为草稿；再次创建可能打开另一个会话。")) },
-        confirmButton = { TextButton(onClick = { confirmAbandon = false; onAbandon?.invoke() }) { Text(L10n.tr("结束等待")) } },
+        confirmButton = { TextButton(enabled = !launch.endingWait, onClick = { confirmAbandon = false; onAbandon?.invoke() }) { Text(L10n.tr("结束等待")) } },
         dismissButton = { TextButton(onClick = { confirmAbandon = false }) { Text(L10n.tr("取消")) } })
     NeumorphSurface(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).testTag("launch-notice"),
         shape = RemoteUi.ControlShape, style = NeumorphStyle.Pressed,
     ) {
         Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            StatusWithInfo(L10n.tr(if (launch.failure != null) "启动失败" else "启动未确认"),
-                launch.failure ?: L10n.tr("启动未确认：电脑端尚未报告会话上线，请稍后在会话列表中查看。"), error = launch.failure != null)
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                NeumorphTextButton(L10n.tr("重试"), onClick = onRetry, icon = OrbisSymbols.Refresh, modifier = Modifier.testTag("launch-retry"))
+            val unconfirmed = launch.unconfirmed && !rejected
+            val title = L10n.tr(if (unconfirmed) "启动未确认" else "启动失败")
+            val inlineDetail = openClawInlineLaunchDetail(launch.agentKind, launch.failure, unconfirmed)
+            if (inlineDetail == null) {
+                StatusWithInfo(title, launch.failure ?: L10n.tr("启动未确认：电脑端尚未报告会话上线，请稍后在会话列表中查看。"), error = !unconfirmed)
+            } else {
+                Text(title, style = MaterialTheme.typography.labelMedium,
+                    color = if (unconfirmed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
+                Text(inlineDetail, Modifier.fillMaxWidth().testTag("launch-openclaw-detail")
+                    .semantics { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (rejected && onAbandon != null) {
+                    NeumorphTextButton(L10n.tr("返回新建"), onClick = onAbandon, enabled = !launch.endingWait, modifier = Modifier.testTag("launch-abandon"))
+                } else {
+                    NeumorphTextButton(if (onAbandon == null) L10n.tr("重试") else L10n.tr("核对原启动"),
+                        onClick = onRetry, enabled = !launch.endingWait, icon = OrbisSymbols.Refresh, modifier = Modifier.testTag("launch-retry"))
+                    if (onAbandon != null) NeumorphTextButton(L10n.tr("结束等待"), onClick = { confirmAbandon = true },
+                        enabled = !launch.endingWait, modifier = Modifier.testTag("launch-abandon"))
+                }
                 NeumorphTextButton(L10n.tr("返回"), onClick = onBack, modifier = Modifier.testTag("launch-back"))
-                if (onAbandon != null) NeumorphTextButton(L10n.tr("结束等待"), onClick = { confirmAbandon = true }, modifier = Modifier.testTag("launch-abandon"))
             }
         }
     }
 }
 
 @Composable
-internal fun InlineFeedbackError(message: String) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+internal fun InlineFeedbackError(
+    message: String,
+    modifier: Modifier = Modifier,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    Row(
+        modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Icon(OrbisSymbols.Error, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
-        Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        Text(message, Modifier.weight(1f), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        if (actionLabel != null && onAction != null) {
+            NeumorphTextButton(actionLabel, onClick = onAction, dismissOnClick = false)
+        }
     }
 }
 
 internal class FeedbackGeometry {
     var composerTop by mutableStateOf<Float?>(null)
+    var chatOverlayTop by mutableStateOf<Float?>(null)
     var tabsTop by mutableStateOf<Float?>(null)
+    var historyPreviewTop by mutableStateOf<Float?>(null)
+    var chatNestedPage by mutableStateOf<String?>(null)
 }
 internal val LocalFeedbackGeometry = staticCompositionLocalOf { FeedbackGeometry() }

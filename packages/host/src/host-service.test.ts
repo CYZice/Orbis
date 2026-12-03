@@ -9,12 +9,14 @@
  * 假手机同时是**手机侧行为的参考实现**：它按 `device.path` 的宣布切换出站路径、
  * 自动回声 `ping` 探针。Android 侧要做的也是这两件事。
  */
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createServer, connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { inflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { type RawData } from "ws";
 
@@ -38,7 +40,15 @@ import {
   applyStateDelta, type AgentStateDomainSnapshot, type CatalogQueryPage,
   LOOPBACK_PATH,
   DEVICE_FEATURE_MESSAGE_RENDER,
+  DEVICE_FEATURE_AGY,
+  DEVICE_FEATURE_COMPACT_BOOTSTRAP,
+  DEVICE_FEATURE_CLAUDE_SEND_NOW,
+  DEVICE_FEATURE_EXPLICIT_TUI,
+  RUNTIME_CLOSE_FEATURE, RUNTIME_VIEW_CLOSE_FEATURE,
+  CODEX_UNIFIED_HISTORY,
   PROTOCOL_VERSION,
+  HOST_FEATURE_IMPORT_TARGET,
+  HOST_FEATURE_WEB_PREVIEW, HOST_FEATURE_NATIVE_FILE_PREVIEW, HOST_FEATURE_RESOURCES, NATIVE_FILE_PREVIEW_BYTES, FILE_PREVIEW_CHUNK_BYTES,
   RelayToDeviceMessageSchema,
   ToolInventorySource, createToolSummary, createToolContentPage,
   selectSessionSyncSnapshot,
@@ -46,22 +56,28 @@ import {
   fragmentEnvelope,
   decodeArtifactChunkFrame,
   encodeArtifactChunkFrame,
+  type ChatMessage,
   type CodexDesktopAttach,
   type EnvelopeV2,
   type PathKind,
+  type RuntimeCommand,
   type RuntimeEvent,
   type RuntimeMetadata,
   type ToolContentReadRequest, type ToolInventorySnapshot,
 } from "@orbis/protocol";
 import { type RelayServer } from "@orbis/relay";
-import { createBusinessRelayServer as createRelayServer, relayBusinessHostOptions, restartBusinessHostQUIC } from "./fixtures/relay-business-transport.js";
+import { createBusinessRelayServer as createRelayServer, relayBusinessHostOptions } from "./fixtures/relay-business-transport.js";
 
+import type { HermesGatewayRpcClient } from "./hermes-gateway-rpc.js";
 import { HostService, channelForDeviceMessage } from "./host-service.js";
 import { HostRelayClient } from "./relay-client.js";
 import * as pushRelayConfig from "./config.js";
 import type { ActivePathChange } from "./device-link.js";
 import { CodexAppServer } from "./codex-daemon.js";
 import { CodexRuntime } from "./codex-runtime.js";
+import { codexHistoryId } from "./codex-history-catalog.js";
+import { AgyRuntime } from "./agy-runtime.js";
+import type { AcpConnection } from "./acp-client.js";
 import { KimiRuntime } from "./kimi-runtime.js";
 import { KimiWebClient } from "./kimi-web-client.js";
 import { DshRuntime } from "./dsh-runtime.js";
@@ -70,7 +86,27 @@ import type { DshConnection } from "./dsh-client.js";
 import type { DshWebConnection } from "./dsh-web-client.js";
 import { ActivationError, type SessionSpawner } from "./spawner.js";
 import { ProviderManager } from "./provider-manager.js";
+import { SessionConfigurationStore } from "./session-configuration-store.js";
+import { AgentEnablementController, AgentEnablementStore } from "./agent-enablement.js";
+import { AGENT_ENABLEMENT_FEATURE } from "@orbis/protocol";
+import { OpenCodeServiceConnection, type OpenCodeClient } from "./opencode-service-connection.js";
+import { OpenClawBackend, type OpenClawConnection } from "./openclaw-backend.js";
+import { openClawAdvice } from "./openclaw-diagnostics.js";
 import { relayBusinessDeviceURL, stopRelayBusinessTransports } from "./fixtures/relay-business-transport.js";
+
+// HERMES-COMPAT-01 / HOST-AGENT-START-01: optional independent release builds with their own dependencies.
+const hermesCompatReleaseRoot = process.env.ORBIS_HERMES_COMPAT_RELEASE_ROOT;
+const agentStartCompatReleaseRoot = process.env.ORBIS_AGENT_START_COMPAT_RELEASE_ROOT;
+const interactionCompatReleaseRoot = process.env.ORBIS_INTERACTION_COMPAT_RELEASE_ROOT;
+const releasedInteractionProtocol = interactionCompatReleaseRoot
+  ? await import(/* @vite-ignore */ pathToFileURL(join(interactionCompatReleaseRoot, "packages/protocol/dist/index.js")).href) as typeof import("@orbis/protocol")
+  : undefined;
+async function startAgentCompatRelay(dir: string, releaseRoot: string | undefined): Promise<RelayServer> {
+  const startRelay = releaseRoot
+    ? (await import(pathToFileURL(join(releaseRoot, "packages/relay/dist/index.js")).href) as typeof import("@orbis/relay")).createRelayServer
+    : createRelayServer;
+  return startRelay({ port: 0, runtimeCredentials: ["runtime-secret"], adminToken: "owner-secret", stateFile: join(dir, "relay-state.json") });
+}
 
 type EnvelopeFrame = { type?: unknown; envelope?: unknown };
 
@@ -420,8 +456,8 @@ class TestDevice {
   }
 
   /** Reference-phone handover: prepare unauthed, join old socket, then authenticate with the same identity. */
-  async replaceRelay(mode: "ws" | "quic", pskRoot: Buffer, hostId: string): Promise<void> {
-    const socket = new WebSocket(await relayBusinessDeviceURL(this.relayURL, mode));
+  async replaceRelay(pskRoot: Buffer, hostId: string): Promise<void> {
+    const socket = new WebSocket(await relayBusinessDeviceURL(this.relayURL));
     try {
       await new Promise<void>((resolve, reject) => {
         socket.once("open", resolve); socket.once("error", reject);
@@ -756,21 +792,52 @@ describe("host end-to-end over relay", () => {
 
   it("lists and switches local provider profiles over an authenticated encrypted channel without exposing secrets", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-provider-e2e-"));
-    relay = await startRelay(stateDir);
+    const releasedRelay = process.env.ORBIS_AGY_QUOTA_COMPAT_RELEASE_ROOT;
+    relay = releasedRelay ? await startAgentCompatRelay(stateDir, releasedRelay) : await startRelay(stateDir);
     const paths = { pi: join(stateDir, "pi"), codex: join(stateDir, "codex"), dsh: join(stateDir, "dsh") };
     const providers = new ProviderManager(stateDir, paths);
     await providers.save("pi", "custom", "Custom", { apiKey: "never-send-this", baseUrl: "https://example.com/v1", api: "openai-completions", models: [{ id: "model" }] }, true, false, { notes: "private-notes-never-send", usageScript: { enabled: false, language: "javascript", timeout: 10, code: "private-script-never-send" } });
-    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false, providers });
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false, providers,
+      createAgyRuntime: () => new AgyRuntime(async () => { throw new Error("fixture AGY process is not started"); }),
+      agyCredentialConfigured: () => true, agyCredentialVerified: () => true,
+      agyAuthenticationMethod: () => "native_oauth" });
     await host.start();
-    const paired = await pairDevice({ relay, host }); device = paired.device;
-    await device.openChannel("relay", paired.pskRoot, paired.payload.hostId, paired.payload.hostId);
+    const opened = await host!.openPairingWindow();
+    const connected = await TestDevice.connect({ relayUrl: relay!.url, relayHttpBase: relay!.url.replace(/^ws/u, "http"),
+      qrText: encodePairingQrText(opened.payload), deviceName: "Kimi source fixture" });
+    const pskRoot = await connected.device.pair(connected.payload); device = connected.device;
+    await device.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
     await device.receiveMessage(); await device.receiveMessage();
+    device.sendData(JSON.stringify({ type: "provider.list", protocolVersion: PROTOCOL_VERSION, requestId: "agy-hidden", kind: "agy" }));
+    expect(await device.receiveReply("agy-hidden")).toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
+    device.sendData(JSON.stringify({ type: "device.features", protocolVersion: PROTOCOL_VERSION, features: [DEVICE_FEATURE_AGY] }));
+    expect(await device.receiveMessage()).toMatchObject({ type: "device.ready" });
     device.sendData(JSON.stringify({ type: "provider.list", protocolVersion: PROTOCOL_VERSION, requestId: "list", kind: "pi" }));
     const list = await device.receiveReply("list");
     expect(list).toMatchObject({ type: "provider.result", requestId: "list", providers: [{ id: "custom", enabled: false }] });
     expect(JSON.stringify(list)).not.toContain("never-send-this");
     expect(JSON.stringify(list)).not.toContain("private-notes-never-send");
     expect(JSON.stringify(list)).not.toContain("private-script-never-send");
+    // AGY-18: even a verified OAuth login advertises no quota; stale clients get a terminal reply.
+    device.sendData(JSON.stringify({ type: "provider.list", protocolVersion: PROTOCOL_VERSION, requestId: "agy-list", kind: "agy" }));
+    expect(await device.receiveReply("agy-list")).toMatchObject({ type: "provider.result", kind: "agy",
+      providers: [{ id: "antigravity", enabled: true, subscriptionSupported: false }] });
+    device.sendData(JSON.stringify({ type: "agent.state.request", protocolVersion: PROTOCOL_VERSION, requestId: "agy-provider-state", scope: "host", domains: ["providers"] }));
+    expect(await device.receiveReply("agy-provider-state")).toMatchObject({ type: "agent.state.snapshot", domains: [
+      { domain: "providers", value: { providers: expect.arrayContaining([expect.objectContaining({
+        agentKind: "agy", authenticated: true, profiles: [expect.objectContaining({ id: "antigravity", subscriptionSupported: false })],
+      })]) } },
+    ] });
+    device.sendData(JSON.stringify({ type: "provider.subscription", protocolVersion: PROTOCOL_VERSION, requestId: "agy-quota", kind: "agy", id: "antigravity" }));
+    const agyQuotaReply = await device.receiveReply("agy-quota");
+    expect(agyQuotaReply).toMatchObject({ type: "provider.subscription.result", requestId: "agy-quota", kind: "agy", id: "antigravity",
+      error: "Antigravity 不支持查询订阅配额" });
+    expect(agyQuotaReply).not.toHaveProperty("quota");
+    // FT-VOICE-PROVIDER-01: authenticated discovery returns only saved profile identity, not credentials.
+    device.sendData(JSON.stringify({ type: "voice.cleanup.provider.request", protocolVersion: PROTOCOL_VERSION, requestId: "voice-providers", action: "providers" }));
+    expect(await device.receiveReply("voice-providers")).toMatchObject({ type: "voice.cleanup.provider.result", providers: [{ id: "custom", kind: "pi", name: "Custom" }] });
+    device.sendData(JSON.stringify({ type: "voice.cleanup.provider.request", protocolVersion: PROTOCOL_VERSION, requestId: "voice-injected", action: "models", kind: "pi", id: "custom", endpoint: "https://another.test/" }));
+    expect(await device.receiveReply("voice-injected")).toMatchObject({ type: "protocol.error", code: "invalid_request" });
     device.sendData(JSON.stringify({ type: "provider.switch", protocolVersion: PROTOCOL_VERSION, requestId: "switch", kind: "pi", id: "custom", enabled: true }));
     const switched = await device.receiveReply("switch");
     expect(switched).toMatchObject({ type: "provider.result", requestId: "switch", providers: [{ id: "custom", enabled: true }] });
@@ -842,17 +909,15 @@ describe("host end-to-end over relay", () => {
     return { device: connected.device, payload: opened.payload, pskRoot };
   };
 
-  // Default runs exercise WS reconnection; the QUIC run exercises QUIC→WS→QUIC
-  // with the same assertions. These are real Host tests, not native mobile/UI tests.
-  const handoverModes = (side: "device" | "host"): ("ws" | "quic")[] => ["ws",
-    (side === "host" ? process.env.ORBIS_TEST_HOST_TRANSPORT : process.env.ORBIS_TEST_RELAY_TRANSPORT) === "quic" ? "quic" : "ws"];
-  const handover = async (side: "device" | "host", mode: "ws" | "quic", psk: Buffer, hostId: string): Promise<void> => {
-    if (side === "device") await device!.replaceRelay(mode, psk, hostId);
-    else {
-      await host!.setRelayTransportMode(mode);
-      expect(host!.relayTransportKind).toBe(mode);
-      await device!.openChannel("relay", psk, hostId, hostId);
-    }
+  const handover = async (psk: Buffer, hostId: string): Promise<void> => {
+    await device!.replaceRelay(psk, hostId);
+  };
+  // Optional independent release Relay and strict decoder; no version negotiation or mobile UI is simulated here.
+  const startInteractionRelay = (dir: string): Promise<RelayServer> => interactionCompatReleaseRoot
+    ? startAgentCompatRelay(dir, interactionCompatReleaseRoot) : startRelay(dir);
+  const parseInteractionFrame = (frame: Record<string, unknown>) => {
+    releasedInteractionProtocol?.RelayToDeviceMessageSchema.parse(frame);
+    return RelayToDeviceMessageSchema.parse(frame);
   };
   const readMatching = async (phone: TestDevice, predicate: (message: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> => {
     for (let count = 0; count < 100; count++) {
@@ -863,7 +928,81 @@ describe("host end-to-end over relay", () => {
     throw new Error("Expected handover business message did not arrive");
   };
 
-  it.each(["device", "host"] as const)("keeps accepted commands and pending interaction results across Relay handovers without dispatching twice (%s)", async side => {
+  // IMPORT-06: use the real paired link and loopback adapter. A target mismatch must stop both
+  // the Host file write and the agent message, even when the supplied runtime ID is valid.
+  it("fences external imports at the paired Host and retains legacy command dispatch", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-import-target-")); relay = await startRelay(stateDir);
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret",
+      adminToken: "owner-secret", stateDir, reconnect: false, lan: false });
+    await host.start(); const paired = await pairDevice({ relay, host }); device = paired.device;
+    await device.openChannel("relay", paired.pskRoot, paired.payload.hostId, paired.payload.hostId);
+    expect(await readMatching(device, message => message.type === "device.ready"))
+      .toMatchObject({ hostFeatures: expect.arrayContaining([HOST_FEATURE_IMPORT_TARGET]) });
+    await readMatching(device, message => message.type === "device.path");
+    const descriptor = host.loopback!.descriptor!;
+    const target = { sessionId: "intended", cwd: stateDir };
+    const runtimeId = "pi-import";
+    runtime = await TestRuntime.connect({ url: descriptor.url, token: descriptor.token,
+      metadata: { runtimeId, name: "Import target", status: "idle", ...target } });
+    await runtime.next(); await readMatching(device, message => message.type === "runtime.online");
+    const receive = async (key: string, id: string) => {
+      for (let i = 0; i < 40; ++i) {
+        const message = await device!.receiveMessage();
+        if (message[key] === id || (message.event as Record<string, unknown> | undefined)?.[key] === id) return message;
+      }
+      throw new Error(`No correlated reply (${id})`);
+    };
+    const command = { type: "user_message", text: "Synthetic imported text", messageId: "import-message" } as const;
+    const submit = (commandId: string, importTarget: typeof target, body: RuntimeCommand = command) => device!.sendData(JSON.stringify({
+      type: "runtime.command", protocolVersion: PROTOCOL_VERSION, runtimeId, commandId, command: body, importTarget,
+    }));
+    submit("wrong-session", { ...target, sessionId: "different" });
+    expect(await receive("commandId", "wrong-session")).toMatchObject({ type: "protocol.error", code: "import_target_changed" });
+    submit("steer", target, { ...command, delivery: "steer" });
+    expect(await receive("commandId", "steer")).toMatchObject({ type: "protocol.error", code: "invalid_command" });
+    submit("unverified-file", target, { ...command, attachments: [join(stateDir, "unverified.txt")] });
+    expect(await receive("commandId", "unverified-file")).toMatchObject({ type: "protocol.error", code: "import_attachments_unverified" });
+    const bytes = Buffer.from("local fixture file");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const invalidDirectory = join(stateDir, "outside-import-folder");
+    device.sendData(JSON.stringify({ type: "file.upload.init", protocolVersion: PROTOCOL_VERSION, runtimeId, requestId: "wrong-directory",
+      importTarget: target, fileName: "fixture.txt", directory: invalidDirectory, size: bytes.length, sha256 }));
+    expect(await receive("requestId", "wrong-directory")).toMatchObject({ type: "file.upload.failed", code: "import_target_changed" });
+    expect(existsSync(invalidDirectory)).toBe(false);
+
+    const directory = join(target.cwd, ".orbis-uploads", sha256);
+    device.sendData(JSON.stringify({ type: "file.upload.init", protocolVersion: PROTOCOL_VERSION, runtimeId, requestId: "safe-file",
+      importTarget: target, fileName: "fixture.txt", directory, size: bytes.length, sha256 }));
+    const { uploadId } = await receive("requestId", "safe-file");
+    expect(await readMatching(device, message => message.type === "file.upload.read")).toMatchObject({ uploadId, offset: 0 });
+    device.sendBinary(encodeArtifactChunkFrame({ runtimeId, transferId: uploadId as string, offset: 0, data: bytes }));
+    const finished = await readMatching(device, message => message.type === "file.upload.finished");
+    expect(finished).toMatchObject({ uploadId, sha256, fileName: "fixture.txt" });
+    const path = finished.path as string;
+    expect(await readFile(path)).toEqual(bytes);
+    const withFile = { ...command, attachments: [path] };
+    submit("confirmed-import", target, withFile);
+    await expect(runtime.next()).resolves.toMatchObject({ commandId: "confirmed-import", command: withFile });
+    runtime.publish(1, { type: "command.result", commandId: "confirmed-import", ok: true, status: "success" });
+    expect(await receive("commandId", "confirmed-import")).toMatchObject({ event: { ok: true, status: "success" } });
+    const read = (id: string, importTarget: typeof target) => device!.sendData(JSON.stringify({ type: "external-import.result.read",
+      protocolVersion: PROTOCOL_VERSION, runtimeId, commandId: id, importTarget }));
+    await handover(paired.pskRoot, paired.payload.hostId);
+    expect(await readMatching(device, message => message.type === "device.ready"))
+      .toMatchObject({ hostFeatures: expect.arrayContaining([HOST_FEATURE_IMPORT_TARGET]) });
+    await readMatching(device, message => message.type === "device.path");
+    await expect(runtime.next()).resolves.toMatchObject({ type: "runtime.resync", reason: "device_reconnected" });
+    read("confirmed-import", target);
+    expect(await receive("commandId", "confirmed-import")).toMatchObject({ type: "external-import.result", status: "accepted" });
+    read("confirmed-import", { ...target, sessionId: "different" });
+    expect(await receive("commandId", "confirmed-import")).toMatchObject({ type: "external-import.result", status: "unknown" });
+    read("unknown-import", target);
+    expect(await receive("commandId", "unknown-import")).toMatchObject({ type: "external-import.result", status: "unknown" });
+    device.sendCommand(runtimeId, "legacy-barrier", { type: "stop" });
+    await expect(runtime.next()).resolves.toMatchObject({ commandId: "legacy-barrier", command: { type: "stop" } });
+  });
+
+  it("keeps accepted commands and pending interaction results across Relay handovers without dispatching twice", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-handover-command-")); relay = await startRelay(stateDir);
     host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false });
     await host.start(); const paired = await pairDevice({ relay, host }); device = paired.device;
@@ -874,7 +1013,7 @@ describe("host end-to-end over relay", () => {
       metadata: { runtimeId: "pi-handover", name: "handover", cwd: stateDir, status: "idle", sessionId: "s" } });
     await runtime.next(); await readMatching(device, message => message.type === "runtime.online");
     let sequence = 0;
-    for (const [index, mode] of handoverModes(side).entries()) {
+    for (const index of [0, 1]) {
       const requestId = `question-${index}`; const commandId = `accepted-${index}`;
       runtime.publish(++sequence, { type: "interaction.requested", request: { runtimeId: "pi-handover", requestId,
         extensionId: "ask", kind: "confirm", title: "Continue?", expiresAt: Date.now() + 60_000 } });
@@ -882,7 +1021,7 @@ describe("host end-to-end over relay", () => {
       device.sendCommand("pi-handover", commandId, { type: "stop" });
       await expect(runtime.next()).resolves.toMatchObject({ commandId, command: { type: "stop" } });
       // The backend accepted the command, but neither its result nor the pending interaction's terminal event has been sent.
-      await handover(side, mode, paired.pskRoot, paired.payload.hostId);
+      await handover(paired.pskRoot, paired.payload.hostId);
       await readMatching(device, message => message.type === "device.path");
       await expect(runtime.next()).resolves.toMatchObject({ type: "runtime.resync", reason: "device_reconnected" });
       runtime.publish(++sequence, { type: "command.result", commandId, ok: true });
@@ -899,7 +1038,7 @@ describe("host end-to-end over relay", () => {
     }
   });
 
-  it.each(["device", "host"] as const)("recovers an unacknowledged snapshot across Relay handover without a permanently busy sync (%s)", async side => {
+  it("recovers an unacknowledged snapshot across Relay handover without a permanently busy sync", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-handover-sync-")); relay = await startRelay(stateDir);
     host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false });
     await host.start(); const paired = await pairDevice({ relay, host }); device = paired.device;
@@ -919,8 +1058,8 @@ describe("host end-to-end over relay", () => {
       live: { complete: true, turn: null, messages: [], tools: [] } });
     const original = await readMatching(device, message => (message.event as Record<string, unknown>)?.type === "session.snapshot");
     // Deliberately withhold applied. The reference client only retries this read-only sync, never a user command.
-    for (const mode of handoverModes(side)) {
-      await handover(side, mode, paired.pskRoot, paired.payload.hostId);
+    for (let round = 0; round < 2; round++) {
+      await handover(paired.pskRoot, paired.payload.hostId);
       await readMatching(device, message => message.type === "device.path");
       device.sendCommand("pi-handover-sync", "sync-command", request);
       const recovered = await readMatching(device, message => (message.event as Record<string, unknown>)?.type === "session.snapshot");
@@ -1013,13 +1152,16 @@ describe("host end-to-end over relay", () => {
     } finally { second.device.close(); }
   });
 
+  // MOBILE-INTERACTION-FEEDBACK-01: terminal events keep distinct feedback without re-announcing a remote answer.
   it.each([
-    { terminal: { type: "interaction.resolved", requestId: "answer", source: "remote" }, message: undefined },
-    { terminal: { type: "interaction.resolved", requestId: "answer", source: "local" }, message: "交互已在电脑端完成" },
-    { terminal: { type: "interaction.cancelled", requestId: "answer", reason: "timeout" }, message: "交互已超时" },
-    { terminal: { type: "interaction.cancelled", requestId: "answer", reason: "cancelled" }, message: "交互已取消" },
-  ] as const)("keeps only the appropriate interaction feedback for $terminal", async ({ terminal, message }) => {
-    stateDir = await mkdtemp(join(tmpdir(), "orbis-interaction-notices-")); relay = await startRelay(stateDir);
+    { label: "remote resolution", terminal: { type: "interaction.resolved", requestId: "answer", source: "remote" }, feedback: undefined },
+    { label: "local resolution", terminal: { type: "interaction.resolved", requestId: "answer", source: "local" }, feedback: { message: "交互已在电脑端完成", severity: "info", displayMs: 8_000 } },
+    { label: "ordinary cancel", terminal: { type: "interaction.cancelled", requestId: "answer", reason: "cancelled" }, feedback: { message: "交互请求已取消", severity: "info", displayMs: 8_000 } },
+    { label: "timeout", terminal: { type: "interaction.cancelled", requestId: "answer", reason: "timeout" }, feedback: { message: "交互请求已超时", severity: "warning", displayMs: 30_000 } },
+    { label: "disconnect", terminal: { type: "interaction.cancelled", requestId: "answer", reason: "disconnected" }, feedback: { message: "交互请求因连接断开而取消", severity: "warning", displayMs: 8_000 } },
+    { label: "owner close", terminal: { type: "interaction.cancelled", requestId: "answer", reason: "owner_closed" }, feedback: { message: "电脑端已结束此交互", severity: "warning", displayMs: 8_000 } },
+  ] as const)("keeps only the appropriate interaction feedback for $label", async ({ terminal, feedback }) => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-interaction-notices-")); relay = await startInteractionRelay(stateDir);
     host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false });
     await host.start(); const paired = await pairDevice({ relay, host }); device = paired.device;
     await device.openChannel("relay", paired.pskRoot, paired.payload.hostId, paired.payload.hostId);
@@ -1036,19 +1178,99 @@ describe("host end-to-end over relay", () => {
       // Inspect every frame before the terminal event: a duplicate banner must never flash.
       for (;;) {
         const frame = await device.receiveMessage(true);
-        if (frame.type === "notification.snapshot" && message === undefined) expect(frame.notifications).toEqual([]);
+        if (frame.type === "notification.snapshot" && feedback === undefined) expect(frame.notifications).toEqual([]);
         if (frame.type === "runtime.event") { expect(frame.event).toEqual(terminal); break; }
       }
       device.sendData(JSON.stringify({ type: "notification.sync", protocolVersion: PROTOCOL_VERSION, runtimeId: "pi-answer" }));
       for (;;) {
         const frame = await device.receiveMessage(true);
         if (frame.type !== "notification.snapshot") continue;
-        if (message === undefined) expect(frame.notifications).toEqual([]);
-        else expect(frame.notifications).toEqual([expect.objectContaining({ code: "interaction.result", message,
-          scope: { requestId: "answer" }, severity: terminal.type === "interaction.cancelled" && terminal.reason === "timeout" ? "warning" : "info" })]);
+        parseInteractionFrame(frame);
+        if (feedback === undefined) expect(frame.notifications).toEqual([]);
+        else expect(frame.notifications).toEqual([expect.objectContaining({ code: "interaction.result",
+          scope: { requestId: "answer" }, ...feedback })]);
         break;
       }
     }
+  });
+
+  // The legacy fallback is device-private even when the request is absent. Only the receipt carries diagnostics.
+  it.each([
+    { label: "unconfirmed", receipt: { type: "command.result", commandId: "submit", ok: false, status: "unconfirmed", error: "Private unconfirmed detail" },
+      state: "unconfirmed", code: "interaction.submit", message: "回答结果未确认", severity: "warning" },
+    { label: "cancelled", receipt: { type: "command.result", commandId: "submit", ok: false, status: "cancelled", error: "Private cancelled detail" },
+      state: "cancelled", code: "interaction.submit", message: "回答结果未确认", severity: "warning" },
+    { label: "rejected", receipt: { type: "command.result", commandId: "submit", ok: false, status: "failure", error: "Private rejection detail" },
+      state: "failure", code: "interaction.submit.rejected", message: "提交失败", severity: "error" },
+    { label: "runtime error", receipt: { type: "runtime.error", commandId: "submit", recoverable: true, message: "Private runtime detail" },
+      state: "failure", code: "interaction.submit.rejected", message: "提交失败", severity: "error" },
+  ] as const)("keeps the interaction submission fallback concise for $label", async ({ receipt, state, code, message, severity }) => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-interaction-receipt-")); relay = await startInteractionRelay(stateDir);
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false });
+    await host.start(); const paired = await pairDevice({ relay, host }); device = paired.device;
+    await device.openChannel("relay", paired.pskRoot, paired.payload.hostId, paired.payload.hostId);
+    await readMatching(device, frame => frame.type === "device.path");
+    const peer = await pairDevice({ relay, host });
+    try {
+      await peer.device.openChannel("relay", peer.pskRoot, peer.payload.hostId, peer.payload.hostId);
+      await readMatching(peer.device, frame => frame.type === "device.path");
+      const runtimeId = "pi-receipt";
+      const descriptor = host.loopback!.descriptor!;
+      runtime = await TestRuntime.connect({ url: descriptor.url, token: descriptor.token,
+        metadata: { runtimeId, name: "receipt", cwd: stateDir, status: "idle", sessionId: "s" } });
+      await runtime.next();
+      for (const phone of [device, peer.device]) await readMatching(phone, frame => frame.type === "runtime.online");
+      const requestId = "missing-request";
+      const command = { type: "interaction.respond", requestId, extensionId: "ask", response: { kind: "confirm", value: true } };
+      device.sendCommand(runtimeId, receipt.commandId, command);
+      await expect(runtime.next()).resolves.toMatchObject({ commandId: receipt.commandId, command });
+      runtime.publish(1, receipt);
+      const received = parseInteractionFrame(await readMatching(device, frame => frame.type === "runtime.event"));
+      expect(received).toMatchObject({ event: receipt });
+      const sync = JSON.stringify({ type: "notification.sync", protocolVersion: PROTOCOL_VERSION, runtimeId });
+      const readNotices = async (phone: TestDevice) => {
+        let frame: Record<string, unknown>;
+        do { frame = await phone.receiveMessage(true); } while (frame.type !== "notification.snapshot" || frame.runtimeId !== runtimeId);
+        const snapshot = parseInteractionFrame(frame);
+        if (snapshot.type !== "notification.snapshot") throw new Error("Expected a notification snapshot");
+        return snapshot;
+      };
+      device.sendData(sync);
+      const initial = await readNotices(device);
+      expect(initial.notifications).toEqual([expect.objectContaining({ code,
+        scope: { requestId, commandId: receipt.commandId }, message, severity })]);
+      peer.device.sendData(sync);
+      for (;;) {
+        const frame = await readNotices(peer.device);
+        expect(frame.notifications).toEqual([]);
+        if (frame.revision >= initial.revision) break;
+      }
+
+      const expectReceipt = async (state: string, detail: string) => {
+        device!.sendData(JSON.stringify({ type: "agent.state.request", protocolVersion: PROTOCOL_VERSION, requestId: "receipts",
+          scope: "device", domains: ["operations"] }));
+        expect(await device!.receiveReply("receipts")).toMatchObject({ type: "agent.state.snapshot", scope: "device", domains: [
+          { domain: "operations", value: { [receipt.commandId]: { requestId, state, detail } } },
+        ] });
+      };
+      await expectReceipt(state, receipt.type === "runtime.error" ? receipt.message : receipt.error);
+
+      if (state === "unconfirmed") {
+        // Definite evidence updates the same live fallback instead of leaving stale uncertainty or adding a second card.
+        const later = { type: "command.result", commandId: receipt.commandId, ok: false, status: "failure", error: "Late rejection" } as const;
+        const updated = [{ ...initial.notifications[0]!, code: "interaction.submit.rejected", severity: "error", message: "提交失败",
+          updatedAt: expect.any(Number) }];
+        runtime.publish(2, later);
+        for (;;) {
+          const frame = await device.receiveMessage(true);
+          if (frame.type === "notification.snapshot" && frame.runtimeId === runtimeId) expect(frame.notifications).toEqual(updated);
+          if (frame.type === "runtime.event") { expect(frame.event).toEqual(later); break; }
+        }
+        device.sendData(sync);
+        expect((await readNotices(device)).notifications).toEqual(updated);
+        await expectReceipt("failure", later.error);
+      }
+    } finally { peer.device.close(); }
   });
 
   it.each(["shared", "background"] as const)("%s history mode preserves encrypted preview/history/catchup and applied ACKs", async historyMode => {
@@ -1782,6 +2004,133 @@ describe("host end-to-end over relay", () => {
     }
   });
 
+  // SC121: an actual local adapter's completed output must hand off a device-owned reference to the file receiver.
+  it("resolves an explicit workspace delivery from the authenticated model message", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-output-card-"));
+    relay = await startRelay(stateDir);
+    const cwd = join(stateDir, "workspace");
+    await mkdir(join(cwd, "reports"), { recursive: true });
+    const text = "A saved proof report";
+    await writeFile(join(cwd, "reports", "summary.txt"), text);
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret",
+      adminToken: "owner-secret", stateDir, reconnect: false, lan: false, probeIntervalMs: 0 });
+    await host.start();
+    const paired = await pairDevice({ relay, host });
+    device = paired.device;
+    await device.openChannel("relay", paired.pskRoot, host.hostId, host.hostId);
+    await readMatching(device, msg => msg.type === "device.path");
+    device.sendData(JSON.stringify({ type: "device.features", protocolVersion: PROTOCOL_VERSION, features: [DEVICE_FEATURE_MESSAGE_RENDER] }));
+    await readMatching(device, msg => msg.type === "device.ready");
+    const descriptor = host.loopback?.descriptor;
+    if (!descriptor) throw new Error("loopback descriptor missing");
+    runtime = await TestRuntime.connect({ url: descriptor.url, token: descriptor.token,
+      metadata: { runtimeId: "pi-output-fixture", name: "Pi", cwd, status: "idle", sessionId: "output-session" } });
+    await runtime.next();
+    await readMatching(device, msg => msg.type === "runtime.online");
+    const message: ChatMessage = { messageId: "delivery", role: "assistant", timestamp: 1,
+      content: [{ type: "text", text: "[报告](reports/summary.txt)" }] };
+    runtime.publish(1, { type: "message.finished", message });
+    const outcome = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => (msg.event as RuntimeEvent | undefined)?.type === "message.finished"));
+    if (outcome.type !== "runtime.event" || outcome.event.type !== "message.finished") throw new Error("completed reply missing");
+    const file = outcome.event.message.content.find(block => block.type === "render" && block.purpose === "output");
+    expect(file).toMatchObject({ renderKind: "file_reference", file: { fileName: "summary.txt", referenceId: expect.stringMatching(/^orbis-message-file:/) } });
+    if (file?.type !== "render" || !file.file?.referenceId) throw new Error("reference missing");
+    expect(JSON.stringify(outcome)).not.toContain(text);
+    await expect(device.nextIncoming(100)).rejects.toThrow("超时");
+    device.sendCommand(host.hostId, "preview:reply-card", { type: "file.download", path: file.file.referenceId,
+      maxBytes: NATIVE_FILE_PREVIEW_BYTES.text, previewFormat: "text" });
+    const reply = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => msg.type === "file.preview.started"));
+    if (reply.type !== "file.preview.started") throw new Error("offer missing");
+    expect(reply).toMatchObject({ referenceId: file.file.referenceId, format: "text", size: text.length });
+    device.sendData(JSON.stringify({ type: "artifact.read", protocolVersion: PROTOCOL_VERSION,
+      transferId: reply.transferId, requestId: "reply-card", offset: 0, length: reply.size }));
+    const data = await device.nextIncoming();
+    if (!("payload" in data)) throw new Error("preview chunk missing");
+    expect(data.channel).toEqual("bulk");
+    expect(Buffer.from(decodeArtifactChunkFrame(data.payload).data).toString()).toEqual(text);
+  }, 15_000);
+
+  // FILE-PREVIEW-02/03 / SC116, SC118, SC122, SC126: exercise actual E2E envelopes and the existing receiver-driven path.
+  it.each([
+    ["relay", "web"], ["lan", "web"], ["relay", "text"], ["lan", "text"],
+  ] as const)("serves selected preview ranges over %s (%s) on bulk only", async (path, format) => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-preview-wire-"));
+    relay = await startRelay(stateDir);
+    const artifactId = randomUUID();
+    const web = format === "web";
+    const fileName = web ? "report.html" : "report.txt";
+    const file = join(stateDir, fileName);
+    // Web bodies are compressed; random text still needs more than the range sent with the reply.
+    const body = web ? randomBytes(200 * 1024).toString("base64") : "x".repeat(FILE_PREVIEW_CHUNK_BYTES);
+    const original = web ? `<h1>Preview fixture</h1><pre>${body}</pre>` : `Preview fixture\n${body}`;
+    await writeFile(file, original);
+    await writeFile(join(stateDir, "artifacts.json"), JSON.stringify({ version: 1, artifacts: [{
+      artifactId, path: file, runtimeId: "fixture", seenAt: Date.now(), fileName, mimeType: web ? "text/html" : "text/plain",
+      size: Buffer.byteLength(original), sha256: createHash("sha256").update(original).digest("hex"),
+    }] }));
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret",
+      adminToken: "owner-secret", stateDir, reconnect: false, lan: path === "lan", lanPort: 0, probeIntervalMs: 0 });
+    await host.start();
+    const lanPort = host.lan?.port;
+    if (path === "lan" && lanPort === undefined) throw new Error("LAN fixture did not start");
+    const lan = path === "lan" && lanPort !== undefined ? [{ host: "127.0.0.1", port: lanPort }] : [];
+    const paired = await pairDevice({ relay, host, lan });
+    device = paired.device;
+    if (path === "lan") await device.openLanPath(`ws://127.0.0.1:${lan[0]!.port}/v1/lan`);
+    await device.openChannel(path, paired.pskRoot, host.hostId, host.hostId);
+    expect(await device.receiveMessage()).toMatchObject({ type: "device.ready", hostFeatures: expect.arrayContaining([HOST_FEATURE_WEB_PREVIEW, HOST_FEATURE_NATIVE_FILE_PREVIEW]) });
+    expect(await device.receiveMessage()).toMatchObject({ type: "device.path", path });
+    await expect(device.nextIncoming(100)).rejects.toThrow("超时");
+    const request = (message: Record<string, unknown>) => device!.sendData(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, ...message }));
+    device.sendCommand(host.hostId, "ordinary-before", { type: "artifact.download", artifactId });
+    const before = await device.receiveMessage();
+    expect(before).toMatchObject({ type: "runtime.event", sequence: expect.any(Number), event: { type: "artifact.started" } });
+    const transferId = randomUUID();
+    device.sendCommand(host.hostId, "preview:fixture", { type: "artifact.download", artifactId,
+      ...(web ? { web: { page: randomUUID(), transferId } } : { maxBytes: NATIVE_FILE_PREVIEW_BYTES.text, previewFormat: format }) });
+    const offer = await device.nextIncoming();
+    if (!("payload" in offer)) throw new Error("preview offer not received");
+    expect(offer.channel).toBe("ctl"); expect(offer.kind).toBe(path);
+    const ready = RelayToDeviceMessageSchema.parse(JSON.parse(offer.payload.toString()));
+    expect(ready).toMatchObject({ type: "file.preview.started", commandId: "preview:fixture", artifactId, format });
+    if (ready.type !== "file.preview.started") throw new Error("preview rejected");
+    const chunks: Uint8Array[] = [];
+    let start = 0;
+    if (web) {
+      // FILE-PREVIEW-03: the first range follows the reply on bulk, owned by the transfer id the device chose.
+      expect(ready).toMatchObject({ transferId, encoding: "deflate-raw", resource: fileName, contentSize: Buffer.byteLength(original) });
+      const pushed = await device.nextIncoming();
+      if (!("payload" in pushed)) throw new Error("first preview range not received");
+      expect(pushed.channel).toBe("bulk");
+      const chunk = decodeArtifactChunkFrame(pushed.payload);
+      expect(chunk).toMatchObject({ transferId, offset: 0 });
+      chunks.push(chunk.data); start = chunk.data.byteLength;
+      expect(start).toBe(FILE_PREVIEW_CHUNK_BYTES);
+    }
+    await expect(device.nextIncoming(100)).rejects.toThrow("超时");
+    for (let offset = start; offset < ready.size; offset += FILE_PREVIEW_CHUNK_BYTES) {
+      const length = Math.min(FILE_PREVIEW_CHUNK_BYTES, ready.size - offset);
+      request({ type: "artifact.read", transferId: ready.transferId, requestId: `range:${offset}`, offset, length });
+      const incoming = await device.nextIncoming();
+      if (!("payload" in incoming)) throw new Error("preview chunk not received");
+      expect(incoming.channel).toBe("bulk"); expect(incoming.kind).toBe(path);
+      const chunk = decodeArtifactChunkFrame(incoming.payload);
+      expect(chunk).toMatchObject({ runtimeId: host.hostId, transferId: ready.transferId, offset });
+      expect(chunk.data.byteLength).toBe(length);
+      chunks.push(chunk.data);
+    }
+    const received = Buffer.concat(chunks);
+    const prepared = web ? inflateRawSync(received) : received;
+    expect(createHash("sha256").update(prepared).digest("hex")).toBe(ready.sha256);
+    expect(prepared.toString()).toBe(original);
+    request({ type: "artifact.done", transferId: ready.transferId });
+    request({ type: "artifact.read", transferId: ready.transferId, requestId: "after-done", offset: 0, length: 1 });
+    expect(await device.receiveMessage()).toMatchObject({ type: "artifact.read.failed", reason: "unknown_transfer" });
+    device.sendCommand(host.hostId, "ordinary", { type: "artifact.download", artifactId });
+    expect(await device.receiveMessage()).toMatchObject({ type: "runtime.event", sequence: (before.sequence as number) + 1,
+      event: { type: "artifact.started", commandId: "ordinary", artifact: { artifactId, size: Buffer.byteLength(original) } } });
+  }, 30_000);
+
   it("pull 模式：设备按范围索取，Host 只回被请求的那一段", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-host-"));
     relay = await startRelay(stateDir);
@@ -1894,14 +2243,12 @@ describe("host end-to-end over relay", () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-host-"));
     relay = await startRelay(stateDir);
 
-    // WS 掐 TCP 代理；QUIC 关闭并重开独立 Host 接入端。Node Relay 与手机连接
-    // 均保持，验证 Host 断链后出口重挂，手机无需重新连接才能再次握手。
-    const quicHost = process.env.ORBIS_TEST_HOST_TRANSPORT === "quic";
-    if (!quicHost) proxy = await TcpProxy.listen(relay.url);
+    // 掐断 TCP 代理；Node Relay 与手机连接均保持，验证 Host 断链后出口重挂，手机无需重新连接才能再次握手。
+    proxy = await TcpProxy.listen(relay.url);
 
     const relayStates: string[] = [];
     host = await HostService.create({
-      relayUrl: proxy?.url ?? relay.url,
+      relayUrl: proxy.url,
       ...relayBusinessHostOptions(relay.url),
       credential: "runtime-secret",
       adminToken: "owner-secret",
@@ -1917,8 +2264,7 @@ describe("host end-to-end over relay", () => {
     await expect(device.receiveMessage()).resolves.toMatchObject({ type: "device.ready" });
     await expect(device.receiveMessage()).resolves.toMatchObject({ type: "device.path", path: "relay" });
 
-    if (quicHost) await restartBusinessHostQUIC(relay.url);
-    else proxy!.dropAll();
+    proxy.dropAll();
     await vi.waitFor(() => {
       expect(relayStates).toContain("reconnecting");
     }, { timeout: 5_000 });
@@ -2443,7 +2789,7 @@ describe("host end-to-end over relay", () => {
 
     // FT-G10: the scoped compact menu satisfies bootstrap. The delayed legacy
     // compatibility replay must not enqueue the same 634 KB-class catalog.
-    const deadline = Date.now() + 400;
+    const deadline = Date.now() + 1_200;
     const legacyMenuEvents: Record<string, unknown>[] = [];
     while (Date.now() < deadline) {
       try {
@@ -2576,6 +2922,77 @@ describe("host end-to-end over relay", () => {
       runtimeId: "pi-restart",
       reason: "device_reconnected",
     });
+  });
+
+  it("cancels legacy bootstrap replay on state.compact-bootstrap.v1 and gates steerSupported on claude.send-now.v1", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-host-"));
+    relay = await startRelay(stateDir);
+    host = await HostService.create({
+      relayUrl: relay.url, ...relayBusinessHostOptions(relay.url),
+      credential: "runtime-secret", adminToken: "owner-secret", stateDir,
+      reconnect: false, lan: false, bootstrapReplayDelayMs: 60,
+    });
+    await host.start();
+
+    const paired = await pairDevice({ relay, host });
+    device = paired.device;
+    const descriptor = host.loopback?.descriptor;
+    if (descriptor === undefined) throw new Error("loopback 端点没有启动");
+    runtime = await TestRuntime.connect({
+      url: descriptor.url, token: descriptor.token,
+      metadata: { runtimeId: "pi-compact", name: "pi", cwd: "/work/repo", status: "idle", hostname: "devbox" },
+    });
+    await expect(runtime.next()).resolves.toMatchObject({ type: "runtime.ready" });
+    runtime.publish(1, {
+      type: "runtime.capabilities",
+      capabilities: { commands: [{ name: "model", description: "切换模型", source: "builtin" }] },
+    });
+    const claudeHelloResponse = await fetch(descriptor.url.replace(/^ws/u, "http") + "/v1/claude/mods/hello", {
+      method: "POST",
+      headers: { authorization: `Bearer ${descriptor.token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        type: "hello", instanceId: "claude-inst", sessionId: "claude-send-now", cwd: "/work/repo",
+        claudeVersion: "2.1.312", bridgeVersion: "4", interactive: true,
+        capabilities: [
+          "prompt.submit", "prompt.sendNow", "turn.abort", "session.append",
+          "turn.start", "turn.complete", "turn.step.delta", "tool.call", "turn.step.identity", "agent.list",
+        ],
+      }),
+    });
+    expect(await claudeHelloResponse.json()).toMatchObject({ ok: true });
+
+    await device.openChannel("relay", paired.pskRoot, paired.payload.hostId, paired.payload.hostId);
+    const initialReady = await readMatching(device, message => message.type === "device.ready");
+    expect(initialReady.hostFeatures).toEqual(expect.arrayContaining([
+      DEVICE_FEATURE_COMPACT_BOOTSTRAP,
+      DEVICE_FEATURE_CLAUDE_SEND_NOW,
+    ]));
+    expect((initialReady.runtimes as Array<Record<string, unknown>>).find(r => r.runtimeId === "claude:claude-send-now"))
+      .not.toHaveProperty("steerSupported");
+
+    device.sendData(JSON.stringify({
+      type: "device.features", protocolVersion: PROTOCOL_VERSION,
+      features: [DEVICE_FEATURE_COMPACT_BOOTSTRAP, DEVICE_FEATURE_CLAUDE_SEND_NOW],
+    }));
+    const upgradedReady = await readMatching(device, message => message.type === "device.ready");
+    expect((upgradedReady.runtimes as Array<Record<string, unknown>>).find(r => r.runtimeId === "claude:claude-send-now"))
+      .toMatchObject({ steerSupported: true });
+
+    const deadline = Date.now() + 200;
+    const legacyMenuEvents: Record<string, unknown>[] = [];
+    while (Date.now() < deadline) {
+      try {
+        const incoming = await device.nextIncoming(deadline - Date.now());
+        if (!("payload" in incoming)) continue;
+        const message = JSON.parse(incoming.payload.toString("utf8")) as Record<string, unknown>;
+        const event = message.event as RuntimeEvent | undefined;
+        if (message.type === "runtime.event" && event?.type === "runtime.capabilities") legacyMenuEvents.push(message);
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("超时")) break;
+        throw error;
+      }
+    }
+    expect(legacyMenuEvents).toEqual([]);
   });
 
   it("同局域网的设备先握 LAN 就直接走 LAN，拔掉 LAN 立刻回落 Relay", async () => {
@@ -2811,7 +3228,7 @@ describe("host end-to-end over relay", () => {
       }
     };
 
-    it.each(["device", "host"] as const)("keeps an upload durable prefix and downloads only missing ranges across Relay handovers (%s)", async side => {
+    it("keeps an upload durable prefix and downloads only missing ranges across Relay handovers", async () => {
       stateDir = await mkdtemp(join(tmpdir(), "orbis-handover-files-")); relay = await startRelay(stateDir);
       host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false });
       await host.start(); const paired = await pairDevice({ relay, host }); device = paired.device;
@@ -2827,7 +3244,7 @@ describe("host end-to-end over relay", () => {
         data: bytes.subarray(0, first.length as number) }), "bulk");
       const pending = await readMatching(device, message => message.type === "file.upload.read");
       expect(pending.offset).toBe(first.length); // A second read proves the first prefix was durably written.
-      await handover(side, handoverModes(side)[0]!, paired.pskRoot, paired.payload.hostId);
+      await handover(paired.pskRoot, paired.payload.hostId);
       await readMatching(device, message => message.type === "device.path");
       device.sendBinary(encodeArtifactChunkFrame({ runtimeId: "runtime-a", transferId: uploadId, offset: pending.offset as number,
         data: bytes.subarray(pending.offset as number, (pending.offset as number) + (pending.length as number)) }), "bulk");
@@ -2848,7 +3265,7 @@ describe("host end-to-end over relay", () => {
         downloaded.set(chunk.data, offset);
       };
       await readRange(0);
-      await handover(side, handoverModes(side)[1]!, paired.pskRoot, paired.payload.hostId);
+      await handover(paired.pskRoot, paired.payload.hostId);
       await readMatching(device, message => message.type === "device.path");
       // Keep the saved prefix and request only the remaining holes using the same transfer identity.
       for (let offset = 16 * 1024; offset < bytes.length; offset += 16 * 1024) await readRange(offset);
@@ -2995,6 +3412,245 @@ describe("host 进程激活（spec §8 的 M3 验收）", () => {
   const sendRequest = (device: TestDevice, message: Record<string, unknown>): void => {
     device.sendPayload(Buffer.from(JSON.stringify(message), "utf8"));
   };
+
+  // HOST-AGENT-START-01: Host and phone use one local start and keep the original Gateway session identity.
+  it("starts OpenClaw only for admitted operations and resumes the original Gateway session", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-host-openclaw-start-"));
+    relay = await startAgentCompatRelay(stateDir, agentStartCompatReleaseRoot);
+    let online = false, reconnect: () => void = () => {};
+    const native = { key: "agent:main:fixture", sessionId: "native-fixture", agentId: "main", workspaceDir: stateDir,
+      archived: false, updatedAt: 10, displayName: "Original session" };
+    const config = { url: "ws://127.0.0.1:18789" };
+    const realCreate = OpenClawBackend.create.bind(OpenClawBackend);
+    const create = vi.spyOn(OpenClawBackend, "create").mockImplementation((claw, dir, id, callbacks) => realCreate(claw, dir, id, callbacks, async events => {
+      reconnect = () => { online = true; events.online(); };
+      const request = (async (method: string, args: { archived?: boolean }) => {
+        if (method === "sessions.list") return { hasMore: false, sessions: args.archived ? [] : [native] };
+        if (method === "sessions.subscribe" || method === "sessions.messages.subscribe") return { subscribed: true, key: native.key };
+        if (method === "chat.history") return { sessionKey: native.key, sessionId: native.sessionId, messages: [], hasMore: false, sessionInfo: { hasActiveRun: false } };
+        throw new Error("unexpected fixture method");
+      }) as OpenClawConnection["request"];
+      return { get ready() { return online; }, request, start() {}, async stop() { online = false; } };
+    }));
+    try {
+      const start = vi.fn(async (_url: string, guard: { check: () => void }, backend: { ready: () => boolean }) => {
+        guard.check(); reconnect(); await vi.waitFor(() => expect(backend.ready()).toBe(true));
+      });
+      host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret",
+        stateDir, sessionsRoot: join(stateDir, "sessions"), reconnect: false, lan: false, openClaw: config, openClawLauncher: { available: async () => true, start } });
+      await host.start();
+      device = await readyDevice({ host, relay });
+      const until = async (predicate: (m: Record<string, unknown>) => boolean) => {
+        for (let i = 0; i < 100; i++) {
+          const row = await device!.receiveMessage(true);
+          if (predicate(row)) return row;
+        }
+        throw new Error("OpenClaw E2E response missing");
+      };
+      const send = (message: Record<string, unknown>) => sendRequest(device!, { protocolVersion: PROTOCOL_VERSION, ...message });
+      const configuration = { type: "session.configuration.read", agentKind: "openclaw", cwd: stateDir };
+      send({ ...configuration, requestId: "claw-hidden" });
+      expect(await until(row => row.requestId === "claw-hidden")).toMatchObject({ code: "agent_feature_required" });
+      expect(start).not.toHaveBeenCalled();
+      send({ type: "device.features", features: ["agent.openclaw"] });
+      const available = await until(row => row.type === "device.ready" && (row.launchableAgents as string[]).includes("openclaw"));
+      expect(available.agents).not.toContain("openclaw");
+      // A bad directory on the same computer must not start the local service.
+      send({ ...configuration, cwd: join(stateDir, "missing"), requestId: "claw-cold-invalid-cwd" });
+      expect(await until(row => row.requestId === "claw-cold-invalid-cwd")).toMatchObject({ type: "protocol.error",
+        code: "configuration_unavailable", message: openClawAdvice.work_directory_unavailable });
+      expect(start).not.toHaveBeenCalled();
+      send({ type: "session.activate", requestId: "claw-wrong-source", target: { type: "resume", agentKind: "openclaw", sessionId: "openclaw:other:session" } });
+      expect(await until(row => row.requestId === "claw-wrong-source")).toMatchObject({ code: "session_not_found" });
+      expect(start).not.toHaveBeenCalled();
+      send({ ...configuration, requestId: "claw-cold-draft" });
+      const hostStart = host.startLocalAgent("openclaw");
+      expect(await until(row => row.requestId === "claw-cold-draft")).toMatchObject({ type: "session.configuration.result", agentKind: "openclaw" });
+      await hostStart;
+      expect(start).toHaveBeenCalledOnce();
+      send({ type: "session.list", requestId: "claw-existing" });
+      const listed = await until(row => row.requestId === "claw-existing");
+      const sessionId = (listed.sessions as Array<{ agentKind: string; sessionId: string }>).find(row => row.agentKind === "openclaw")?.sessionId;
+      expect(sessionId).toMatch(/^openclaw:/u);
+      send({ type: "session.activate", requestId: "claw-resume", target: { type: "resume", sessionId, agentKind: "openclaw" } });
+      expect(await until(row => row.requestId === "claw-resume")).toMatchObject({ type: "session.activated", sessionId });
+      expect(start).toHaveBeenCalledOnce();
+    } finally { create.mockRestore(); }
+  });
+
+  // OPENCLAW-RECOVERY-01: do not infer a missing CLI before discovery returns, or launch it to diagnose.
+  it("reports a closed OpenClaw port and confirmed CLI unavailability without starting Gateway", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-openclaw-unavailable-"));
+    relay = await startRelayLocal(stateDir);
+    const reserve = createServer();
+    await new Promise<void>((resolve, reject) => { reserve.once("error", reject); reserve.listen(0, "127.0.0.1", resolve); });
+    const address = reserve.address();
+    await new Promise<void>((resolve, reject) => reserve.close(error => error ? reject(error) : resolve()));
+    if (!address || typeof address === "string") throw new Error("No local fixture port");
+    let discovered: (installed: boolean) => void = () => {};
+    const discovery = new Promise<boolean>(resolve => { discovered = resolve; });
+    const start = vi.fn(async () => {});
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret",
+      stateDir, sessionsRoot: join(stateDir, "sessions"), reconnect: false, lan: false,
+      openClaw: { url: `ws://127.0.0.1:${address.port}` }, openClawLauncher: { available: () => discovery, start } });
+    await host.start();
+    const reports = async (reason: string) => vi.waitFor(() => expect(host!.readHostState(["backends"]).domains[0]?.value).toMatchObject({
+      backends: expect.arrayContaining([expect.objectContaining({ kind: "openclaw", ready: false, launchable: false, reason })]),
+    }));
+    try {
+      await reports(openClawAdvice.local_port_closed);
+      discovered(false);
+      await reports(openClawAdvice.local_cli_unavailable);
+      expect(start).not.toHaveBeenCalled();
+    } finally { discovered(false); }
+  });
+
+  // HOST-AGENT-START-01: a negotiated draft starts the shared service, without loosening receipt visibility.
+  it("gates OpenCode by device feature and keeps deduplicated command receipts private", async () => {
+    stateDir = await realpath(await mkdtemp(join(tmpdir(), "orbis-host-opencode-feature-")));
+    relay = await startAgentCompatRelay(stateDir, agentStartCompatReleaseRoot);
+    const info = { id: "oc-session", title: "OpenCode fixture", location: { directory: stateDir }, time: { created: 1000, updated: 2000 } };
+    const selected = { providerID: "fixture-provider", id: "fixture-model" };
+    const newId = "oc-configured";
+    let nativeSelection: typeof selected | undefined;
+    const get = vi.fn(async ({ sessionID }: { sessionID: string }) => sessionID === newId ? { ...info, id: newId, model: nativeSelection } : info);
+    const create = vi.fn(async () => ({ ...info, id: newId }));
+    const switchModel = vi.fn(async ({ model }: { model: typeof selected }) => { nativeSelection = model; });
+    const prompt = vi.fn(async ({ sessionID, text, metadata }: { sessionID: string; text: string; metadata?: unknown }) =>
+      ({ id: "oc-inbox", sessionID, type: "user", delivery: "queue", time: { created: 3000 }, payload: { text, metadata } }));
+    const client = {
+      server: { info: async () => ({ version: "2.3.2", pid: 1 }) },
+      location: { get: async ({ location }: { location: { directory: string } }) => location },
+      event: { async *subscribe({ signal }: { signal: AbortSignal }) {
+        yield { type: "server.connected", data: {} };
+        if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      } },
+      session: { get, create, switchModel, active: async () => ({}), list: async () => ({ data: [info], cursor: {} }), prompt,
+        form: { list: async () => [] }, inbox: { list: async () => [] } },
+      message: { list: async () => ({ data: [], cursor: {} }) }, permission: { list: async () => [] },
+      model: { list: async () => ({ data: [{ ...selected, enabled: true, name: "Fixture model", variants: [] }] }),
+        default: async () => ({ data: selected }) }, agent: { list: async () => ({ data: [] }) },
+    };
+    let serviceRunning = false;
+    const discover = vi.fn(async () => serviceRunning ? { url: "http://127.0.0.1:4096" } : undefined);
+    const startService = vi.fn(async (_guard: unknown, shouldStart: () => Promise<boolean>, confirm: (child: { pid: number; failed(): boolean; exited(): boolean }) => Promise<boolean>) => {
+      expect(await shouldStart()).toBe(true);
+      serviceRunning = true;
+      expect(await confirm({ pid: 1, failed: () => false, exited: () => false })).toBe(true);
+    });
+    const createOpenCodeConnection = vi.fn(() => new OpenCodeServiceConnection({ discover,
+      launcher: { available: async () => true, start: startService }, createClient: () => client as unknown as OpenCodeClient }));
+    const policy = new AgentEnablementController(new AgentEnablementStore(stateDir), () => {});
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret",
+      adminToken: "owner-secret", stateDir, sessionsRoot: join(stateDir, "sessions"), reconnect: false, lan: false, agentEnablement: policy, createOpenCodeConnection });
+    await host.start();
+    expect(createOpenCodeConnection).not.toHaveBeenCalled();
+    expect(discover).not.toHaveBeenCalled();
+    await policy.set({ kind: "pi", enabled: true, expectedRevision: 0 });
+    await policy.set({ kind: "opencode", enabled: true, expectedRevision: 1 });
+    await vi.waitFor(() => expect(host!.readHostState(["backends"]).domains).toContainEqual(expect.objectContaining({ domain: "backends",
+      value: expect.objectContaining({ launchableAgents: expect.arrayContaining(["opencode"]) }) })));
+    expect(host.opencodeServiceStatus.state).toBe("unavailable");
+    await expect(host.openCodeTerminalTarget(stateDir)).rejects.toThrow("共享服务尚未就绪");
+    expect(startService).not.toHaveBeenCalled();
+    device = await readyDevice({ host, relay });
+    const owner = device;
+    const other = await readyDevice({ host, relay });
+    try {
+      const until = async (phone: TestDevice, predicate: (message: Record<string, unknown>) => boolean) => {
+        for (let i = 0; i < 100; i++) {
+          const message = await phone.receiveMessage(true);
+          if (predicate(message)) return message;
+        }
+        throw new Error("OpenCode E2E response missing");
+      };
+      const request = (phone: TestDevice, payload: Record<string, unknown>) => sendRequest(phone, { protocolVersion: PROTOCOL_VERSION, ...payload });
+      const reply = (phone: TestDevice, requestId: string) => until(phone, message => message.requestId === requestId);
+      const runtimeId = "opencode:oc-session";
+      const kind = { agentKind: "opencode", cwd: stateDir };
+      const launches = new SessionConfigurationStore(join(stateDir, "opencode-session-configuration.json"));
+      await launches.begin(owner.deviceId, { type: "session.launch", requestId: "seed", launchId: "known-opencode-launch",
+        agentKind: "opencode", cwd: stateDir, binding: "fixture", revision: 0, values: {} });
+      await launches.update(owner.deviceId, "known-opencode-launch", { phase: "ready", sessionId: info.id, spawnMode: "headless" });
+
+      for (const [requestId, payload] of [
+        ["config-hidden", { type: "session.configuration.read", ...kind }],
+        ["launch-hidden", { type: "session.launch", ...kind, binding: "fixture", revision: 0, values: {}, launchId: "hidden-launch" }],
+        ["archive-hidden", { type: "session.archive", agentKind: "opencode", sessionId: info.id, archived: true }],
+        ["resume-hidden", { type: "session.activate", target: { type: "resume", sessionId: info.id, agentKind: "opencode" } }],
+      ] as const) {
+        request(owner, { requestId, ...payload });
+        await expect(reply(owner, requestId)).resolves.toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
+      }
+      request(owner, { type: "session.launch.read", requestId: "launch-read-hidden", launchId: "known-opencode-launch" });
+      await expect(reply(owner, "launch-read-hidden")).resolves.toMatchObject({ type: "session.launch.result", phase: "absent" });
+      request(owner, { type: "session.activate", requestId: "resume-legacy", target: { type: "resume", sessionId: info.id } });
+      await expect(reply(owner, "resume-legacy")).resolves.toMatchObject({ type: "protocol.error", code: "session_not_found" });
+      const input = { type: "runtime.command", runtimeId, commandId: "oc-input",
+        command: { type: "user_message", text: "Fixture prompt", messageId: "app-id" } };
+      request(owner, input);
+      await expect(until(owner, message => message.commandId === input.commandId)).resolves.toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
+      expect(get).not.toHaveBeenCalled();
+      expect(prompt).not.toHaveBeenCalled();
+      expect(startService).not.toHaveBeenCalled();
+
+      request(owner, { type: "device.features", features: ["agent.opencode"] });
+      const cold = await until(owner, message => message.type === "device.ready" && (message.launchableAgents as string[]).includes("opencode"));
+      expect(cold.agents).not.toContain("opencode");
+      request(owner, { type: "session.configuration.read", requestId: "config-visible", ...kind });
+      const config = await reply(owner, "config-visible");
+      expect(config).toMatchObject({ type: "session.configuration.result", agentKind: "opencode" });
+      expect(startService).toHaveBeenCalledTimes(1);
+      await expect(host.openCodeTerminalTarget(stateDir)).resolves.toEqual({ sessionId: info.id, directory: stateDir, workspace: stateDir,
+        service: { origin: "http://127.0.0.1:4096", pid: 1 } });
+      expect(startService).toHaveBeenCalledTimes(1);
+      expect(create).not.toHaveBeenCalled();
+      request(owner, { type: "session.launch", requestId: "launch-visible", launchId: "stable-opencode-launch", ...kind,
+        binding: config.binding, revision: config.revision, values: config.values });
+      const unknown = await until(owner, message => message.requestId === "launch-visible" && message.phase === "unknown");
+      expect(unknown).toMatchObject({ sessionId: newId, agentKind: "opencode" });
+      request(owner, { type: "session.launch.read", requestId: "restore-config", launchId: "stable-opencode-launch" });
+      await expect(reply(owner, "restore-config")).resolves.toMatchObject({ phase: "ready", sessionId: newId, agentKind: "opencode" });
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(switchModel).toHaveBeenCalledExactlyOnceWith({ sessionID: newId, model: selected }, expect.anything());
+      request(owner, { type: "session.launch.read", requestId: "lookup-visible", launchId: "known-opencode-launch" });
+      await expect(reply(owner, "lookup-visible")).resolves.toMatchObject({ phase: "ready", sessionId: info.id, agentKind: "opencode" });
+      const receipt = (phone: TestDevice) => until(phone, message =>
+        message.type === "runtime.event" && (message.event as { commandId?: string })?.commandId === input.commandId);
+      request(owner, input);
+      await expect(receipt(owner)).resolves.toMatchObject({ runtimeId, event: { type: "command.result", ok: true, status: "success" } });
+      request(owner, input);
+      await expect(receipt(owner)).resolves.toMatchObject({ runtimeId, event: { type: "command.result", ok: true, status: "success" } });
+      expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ metadata: { "orbis.clientMessageId": "app-id" } }), expect.anything());
+
+      // For the other device, the E2E payloads sent before opting in contain neither the runtime nor the private receipt.
+      request(other, { type: "session.list", requestId: "legacy-list" });
+      const legacy = await until(other, message => {
+        expect(JSON.stringify(message)).not.toMatch(/oc-session|oc-input|opencode/);
+        return message.requestId === "legacy-list";
+      });
+      expect(legacy.sessions).toEqual([]);
+      request(other, { type: "device.features", features: ["agent.opencode"] });
+      await until(other, message => message.type === "device.ready");
+      request(other, input);
+      const conflict = await until(other, message => {
+        expect((message.event as { commandId?: string } | undefined)?.commandId).not.toBe(input.commandId);
+        return message.commandId === input.commandId;
+      });
+      expect(conflict).toMatchObject({ type: "protocol.error", code: "command_id_conflict" });
+      expect(prompt).toHaveBeenCalledTimes(1);
+      await policy.set({ kind: "opencode", enabled: false, expectedRevision: 2, confirmDisable: true });
+      await vi.waitFor(() => expect(host!.opencodeServiceStatus.state).toBe("closed"));
+      await expect(host.openCodeTerminalTarget(stateDir)).rejects.toThrow("共享服务尚未就绪");
+      request(owner, { type: "session.configuration.read", requestId: "config-disabled", ...kind });
+      await expect(reply(owner, "config-disabled")).resolves.toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
+      expect(host.readHostState(["backends"]).domains[0]?.value).toMatchObject({ agents: expect.arrayContaining(["pi"]) });
+      await policy.set({ kind: "opencode", enabled: true, expectedRevision: 3 });
+      await vi.waitFor(() => expect(host!.opencodeServiceStatus.state).toBe("ready"));
+      expect(createOpenCodeConnection).toHaveBeenCalledTimes(2);
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally { other.close(); }
+  });
 
   it("session.browse 返回目录和可下载文件，并标出有会话历史的目录", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-host-"));
@@ -3317,7 +3973,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
   const readyDeviceCapturing = async (input: {
     host: HostService;
     relay: RelayServer;
-  }): Promise<{ device: TestDevice; ready: Record<string, unknown> }> => {
+  }): Promise<{ device: TestDevice; ready: Record<string, unknown>; rehandshake: () => Promise<void> }> => {
     const opened = await input.host.openPairingWindow();
     const connected = await TestDevice.connect({
       relayUrl: input.relay.url,
@@ -3328,7 +3984,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     const pskRoot = await connected.device.pair(opened.payload);
     await connected.device.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
     const ready = (await connected.device.receiveMessage()) as Record<string, unknown>;
-    return { device: connected.device, ready };
+    return { device: connected.device, ready, rehandshake: () => connected.device.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId) };
   };
 
   /** 配对 + 握手 + 吃掉 device.ready / device.path 两条欢迎消息。 */
@@ -3342,15 +3998,203 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     target.sendPayload(Buffer.from(JSON.stringify(message), "utf8"));
   };
 
+  // CODEX-UNIFIED-01/02/03: the encrypted device view, not just the adapter's
+  // raw list, must expose unopened history and select exactly one native route.
+  it("negotiates desktop-only Codex history, binds resume and archive to the same thread, and rolls back the view", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-codex-unified-"));
+    relay = await startRelayLocal(stateDir);
+    const historyHome = join(stateDir, "codex");
+    const id = "before-pairing";
+    const thread = { id, cwd: stateDir, name: "Before pairing", createdAt: 1_780_000_000, updatedAt: 1_780_000_001,
+      modelProvider: "fixture", status: { type: "notLoaded" } };
+    let archived = false, loaded = false;
+    const rpc = vi.fn(async (method: string, params?: { threadId?: string; archived?: boolean }) => {
+      const saved = { ...thread, path: join(historyHome, archived ? "archived_sessions" : "sessions", "rollout-fixture.jsonl") };
+      if (method === "thread/list") return { data: (params?.archived === true) === archived ? [saved] : [], nextCursor: null };
+      if (method === "thread/loaded/list") return { data: loaded ? [id] : [] };
+      if (method === "thread/read") return { thread: saved };
+      if (method === "thread/resume") { loaded = true; return { thread: { ...saved, turns: [], status: { type: "idle" } } }; }
+      if (method === "thread/archive" || method === "thread/unarchive") { archived = method === "thread/archive"; loaded = false; return {}; }
+      if (method === "config/read") return { config: { model_provider: "fixture" } };
+      return { data: [] };
+    });
+    const desktop = new CodexRuntime({ server: { mode: "desktop", historyHome, request: rpc, notify: vi.fn(), stop: vi.fn(async () => {}) } as unknown as CodexAppServer,
+      onEvent: () => {} });
+    const ensureCodexRuntime = vi.fn();
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret",
+      adminToken: "owner-secret", stateDir, sessionsRoot: join(stateDir, "pi"), reconnect: false, lan: false, codexDesktopRuntime: desktop, ensureCodexRuntime });
+    await host.start();
+    const connected = await readyDeviceCapturing({ host, relay }); device = connected.device;
+    const send = (message: Record<string, unknown>) => sendRequest(device!, { ...message, protocolVersion: PROTOCOL_VERSION });
+    const next = async (matches: (row: Record<string, unknown>) => boolean) => {
+      for (let i = 0; i < 55; i++) { const row = await device!.receiveMessage() as Record<string, unknown>; if (matches(row)) return row; }
+      throw new Error("Expected correlated Codex response");
+    };
+    const reply = (requestId: string) => next(row => row.requestId === requestId);
+    const idOnWire = codexHistoryId(host.hostId, `local:${historyHome}`, id);
+    const query = (requestId: string, archived: boolean) => send({ type: "session.catalog.query", requestId, format: "v1", limit: 1, cursor: null,
+      query: { text: "before", agentKind: "codex", provider: "provider:fixture", archived } });
+    expect(connected.ready.hostFeatures).toContain(CODEX_UNIFIED_HISTORY);
+    expect(connected.ready.deviceFeatures ?? []).not.toContain(CODEX_UNIFIED_HISTORY);
+    send({ type: "session.list", requestId: "legacy" });
+    expect(await reply("legacy")).toMatchObject({ sessions: [] });
+    send({ type: "device.features", features: [CODEX_UNIFIED_HISTORY] });
+    expect(await next(row => row.type === "device.ready")).toMatchObject({ deviceFeatures: [CODEX_UNIFIED_HISTORY], runtimes: [] });
+    send({ type: "session.catalog.capabilities.request", requestId: "capabilities" }); await reply("capabilities");
+    send({ type: "agent.state.range.request", requestId: "range", scope: "host", domain: "catalog", limit: 1 });
+    expect(await reply("range")).toMatchObject({ page: { sessions: [{ sessionId: idOnWire, agentKind: "codex", codexLaunchModes: ["desktop"] }] } });
+    query("query", false);
+    expect(await reply("query")).toMatchObject({ page: { totalSessions: 1, sessions: [{ sessionId: idOnWire }] } });
+    expect(rpc.mock.calls.some(([method]) => method === "thread/resume" || method === "thread/start")).toBe(false);
+    expect(ensureCodexRuntime).not.toHaveBeenCalled();
+    expect(existsSync(join(stateDir, "codex-desktop-threads.json"))).toBe(false);
+    send({ type: "session.archive", requestId: "archive", agentKind: "codex", sessionId: idOnWire, archived: true });
+    expect(await reply("archive")).toMatchObject({ type: "session.archive.changed", sessionId: idOnWire, archived: true });
+    query("archived", true);
+    expect(await reply("archived")).toMatchObject({ page: { sessions: [{ sessionId: idOnWire, archived: true }] } });
+    send({ type: "session.archive", requestId: "unarchive", agentKind: "codex", sessionId: idOnWire, archived: false });
+    await reply("unarchive");
+    const resume = (requestId: string, codexLaunchMode?: string) => send({ type: "session.activate", requestId,
+      target: { type: "resume", agentKind: "codex", sessionId: idOnWire }, spawnMode: "headless", codexLaunchMode });
+    resume("wrong-mode", "terminal");
+    expect(await reply("wrong-mode")).toMatchObject({ type: "protocol.error", code: "agent_unsupported" });
+    expect(ensureCodexRuntime).not.toHaveBeenCalled();
+    send({ type: "session.activate", requestId: "new-wrong-mode", spawnMode: "headless", codexLaunchMode: "terminal",
+      target: { type: "new", agentKind: "codexDesktop", cwd: stateDir } });
+    expect(await reply("new-wrong-mode")).toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
+    expect(rpc.mock.calls.some(([method]) => method === "thread/start")).toBe(false);
+    resume("resume", "desktop");
+    expect(await next(row => row.type === "runtime.online")).toMatchObject({ runtime: { sessionId: `codex-desktop:${id}`, codexCatalogId: idOnWire } });
+    expect(await reply("resume")).toMatchObject({ type: "session.activated", sessionId: `codex-desktop:${id}`, codexCatalogId: idOnWire });
+    resume("resume-again");
+    expect(await reply("resume-again")).toMatchObject({ type: "session.activated", codexCatalogId: idOnWire });
+    expect(rpc.mock.calls.filter(([method]) => method === "thread/resume").map(([, params]) => params)).toEqual([{ threadId: id }]);
+    send({ type: "device.features", features: [] });
+    const downgrade = await next(row => row.type === "device.ready");
+    expect(JSON.stringify(downgrade)).not.toContain("codexCatalogId");
+    send({ type: "session.list", requestId: "downgrade" });
+    expect(await reply("downgrade")).toMatchObject({ sessions: [{ agentKind: "codexDesktop", sessionId: `codex-desktop:${id}` }] });
+  });
+
+  // CODEX-SOURCE-04: the real Host/Relay must replace a capped Desktop checkpoint
+  // and its tool inventory together, including a history request racing native reconciliation.
+  it("recovers latest messages, history and live updates after the Desktop epoch budget is full", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-codex-epoch-cap-"));
+    relay = await startRelayLocal(stateDir);
+    const thread = { id: "capped", cwd: stateDir, status: { type: "idle" }, turns: [] };
+    const sessionId = `codex-desktop:${thread.id}`;
+    const route = { threadId: thread.id, turnId: "active" };
+    const turns = (version: number) => [
+      { id: "older", status: "completed", items: [{ type: "agentMessage", id: "ancestor", text: "older message" },
+        { type: "agentMessage", id: "tail", text: `verified version ${version}` }] },
+      { id: route.turnId, status: "inProgress", startedAt: 1, items: [{ id: "cmd", type: "commandExecution", status: "inProgress", command: "fixture" }] },
+    ];
+    let version = 0;
+    let holdNextRead = false;
+    let pendingRead: ((reply: unknown) => void) | undefined;
+    const request = vi.fn(async (method: string) => {
+      if (method === "thread/resume") return { thread };
+      if (method === "thread/loaded/list") return { data: [thread.id] };
+      if (method === "thread/turns/list") {
+        if (!holdNextRead) return { data: turns(version) };
+        holdNextRead = false;
+        return new Promise(resolve => { pendingRead = resolve; });
+      }
+      return { data: [] };
+    });
+    const server = { mode: "desktop", request, notify: vi.fn(), stop: vi.fn(async () => {}) } as unknown as CodexAppServer;
+    const codex = new CodexRuntime({ server, rolloutRoot: join(stateDir, "rollouts"), onEvent: () => {} });
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret",
+      stateDir, sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false, codexDesktopRuntime: codex });
+    try {
+      await host.start();
+      codex.seedDesktopThreads([thread.id]);
+      await codex.activate({ type: "resume", sessionId });
+      const runtimeId = codex.runtimeIdFor(thread.id);
+      device = await readyDeviceLocal({ host, relay });
+      const receive = async <Event extends RuntimeEvent>(label: string, matches: (event: RuntimeEvent) => event is Event): Promise<Event> => {
+        const deadline = Date.now() + 2_000;
+        for (let index = 0; index < 80; index++) {
+          const incoming = await device!.nextIncoming(Math.max(1, deadline - Date.now()))
+            .catch(cause => { throw new Error(`No Desktop session event: ${label}`, { cause }); });
+          if (!("payload" in incoming)) throw new Error("Expected a secured Desktop session event");
+          const message = JSON.parse(incoming.payload.toString()) as { type: string; runtimeId?: string; event?: RuntimeEvent };
+          if (message.type === "protocol.error") throw new Error(JSON.stringify(message));
+          if (message.runtimeId === runtimeId && message.event && matches(message.event)) return message.event;
+        }
+        throw new Error(`No Desktop session event: ${label}`);
+      };
+      type Snapshot = Extract<RuntimeEvent, { type: "session.snapshot" }>;
+      type Patch = Extract<RuntimeEvent, { type: "session.patch" }>;
+      const boundaryAfter = (priorEpoch: string) => receive("unverified source boundary", (event): event is Patch =>
+        event.type === "session.patch" && !event.source.ready && event.source.epoch !== priorEpoch);
+      const load = async (id: string, range: "preview" | "history") => {
+        device!.sendCommand(runtimeId, id, { type: "session.sync", sessionId, syncId: id, range, maxEntries: 1,
+          ...(range === "history" ? { beforeEntryId: "tail", targetLeafId: "tail" } : {}) });
+        const reply = await receive(id, (event): event is Snapshot => event.type === "session.snapshot" && event.syncId === id);
+        device!.sendCommand(runtimeId, `${id}-ack`, { type: "session.snapshot.ack", syncId: id, result: "applied" });
+        return reply;
+      };
+      let previous = await load("preview-0", "preview");
+      expect(previous).toMatchObject({ selection: "snapshot", live: { toolInventory: { totalCount: 1 } } });
+      for (version = 1; version <= 64; version++) {
+        const priorEpoch = previous.source!.epoch;
+        server.onNotification?.("thread/reverted", { threadId: thread.id });
+        await boundaryAfter(priorEpoch);
+        previous = await load(`preview-${version}`, "preview");
+        expect(previous).toMatchObject({ source: { ready: true }, hasOlder: true, entries: [{ entryId: "tail" }], live: { toolInventory: { totalCount: 1 } } });
+        expect(previous.source!.epoch).not.toBe(priorEpoch);
+      }
+
+      // This time history is the first request. Its private replacement preview
+      // must wait for the native read, then continue the original page request.
+      const dispatch = vi.spyOn(codex, "dispatchCommand");
+      // Arm before the notification: the native read can start before the
+      // encrypted boundary is observed on the device.
+      holdNextRead = true;
+      server.onNotification?.("thread/reverted", { threadId: thread.id });
+      const boundary = await boundaryAfter(previous.source!.epoch);
+      expect(host.readDiagnostics({ category: "recovery", sessionId }).records).not.toEqual(expect.arrayContaining([
+        expect.objectContaining({ detail: expect.objectContaining({ reason: "registry_source_epoch_limit:history" }) }),
+      ]));
+      const history = load("after-limit-history", "history");
+      // Attach a rejection handler while the native fixture deliberately waits.
+      void history.catch(() => undefined);
+      await vi.waitFor(() => expect(dispatch).toHaveBeenCalledWith(runtimeId, expect.any(String), expect.objectContaining({ range: "preview" })));
+      await vi.waitFor(() => expect(pendingRead).toBeDefined());
+      pendingRead!({ data: turns(version) });
+      expect(await history).toMatchObject({ range: "history", source: { epoch: boundary.source.epoch, ready: true },
+        entries: [{ entryId: "ancestor" }] });
+      const latest = await load("after-limit-preview", "preview");
+      expect(latest).toMatchObject({ source: { epoch: boundary.source.epoch, ready: true }, live: { toolInventory: { totalCount: 1 } },
+        entries: [{ entryId: "tail", data: { message: { content: [{ text: "verified version 65" }] } } }] });
+
+      server.onNotification?.("item/completed", { ...route, item: { type: "agentMessage", id: "progress", text: "new message" } });
+      const live = await receive("live progress", (event): event is Patch => event.type === "session.patch" &&
+        event.live.messages.some(item => item.message.messageId === "progress"));
+      expect(live).toMatchObject({ source: { epoch: latest.source!.epoch, ready: true }, baseSeq: latest.source!.seq,
+        head: { leafId: "tail" }, live: { messages: [{ message: { messageId: "progress", content: [{ text: "new message" }] } }] } });
+      // The reply initially waits behind the running tool, then both become canonical.
+      server.onNotification?.("item/completed", { ...route, item: { type: "commandExecution", id: "cmd", command: "fixture", status: "completed" } });
+      const patch = await receive("committed progress", (event): event is Patch => event.type === "session.patch" && event.head.leafId === "progress");
+      expect(patch).toMatchObject({ source: { epoch: latest.source!.epoch, ready: true }, baseSeq: live.seq,
+        entries: [{ entryId: "cmd", parentId: "tail" }, { entryId: "cmd:result", parentId: "cmd" }, { entryId: "progress", parentId: "cmd:result" }] });
+    } finally {
+      pendingRead?.({ data: turns(version) });
+      await codex.stop();
+    }
+  });
+
   // S51 / SC73: the durable snapshot precedes native create; lost receipts and
   // failed configuration recover the same native identity without a second start.
-  it("recovers configured launch by exact identity after a lost receipt and configuration refusal", async () => {
+  it.each(["codex", "codexDesktop"] as const)("recovers configured %s launch by exact identity after a lost receipt and configuration refusal", async kind => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-configured-host-"));
     relay = await startRelayLocal(stateDir);
     let refuse = true; let created = false;
     const settings = { model: "model-a", reasoningEffort: "high", modelProvider: "fixture", approvalPolicy: "never",
       approvalsReviewer: "user", sandboxPolicy: { type: "readOnly", networkAccess: false } };
     const thread = { id: "configured-thread", cwd: stateDir, status: { type: "idle" }, turns: [] };
+    const sessionId = kind === "codexDesktop" ? `codex-desktop:${thread.id}` : thread.id;
     const request = vi.fn(async (method: string) => {
       if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", displayName: "Fixture A", isDefault: true,
         defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }] }] };
@@ -3365,10 +4209,10 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       if (method === "thread/loaded/list") return { data: created ? [thread.id] : [] };
       return { data: [] };
     });
-    const runtime = new CodexRuntime({ server: { request, notify: vi.fn(), stop: vi.fn(async () => {}) } as unknown as CodexAppServer,
+    const runtime = new CodexRuntime({ server: { mode: kind === "codexDesktop" ? "desktop" : "owned", request, notify: vi.fn(), stop: vi.fn(async () => {}) } as unknown as CodexAppServer,
       onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts") });
     host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret",
-      stateDir, sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false, codexRuntime: runtime });
+      stateDir, sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false, ...(kind === "codexDesktop" ? { codexDesktopRuntime: runtime } : { codexRuntime: runtime }) });
     await host.start();
     const connected = await readyDeviceCapturing({ host, relay }); device = connected.device;
     expect(connected.ready.sessionConfiguration).toBe(1);
@@ -3379,17 +4223,17 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       }
       throw new Error(`missing configured launch result ${id} ${phase}`);
     };
-    sendRequest(device, { type: "session.configuration.read", protocolVersion: PROTOCOL_VERSION, requestId: "config", agentKind: "codex", cwd: stateDir });
+    sendRequest(device, { type: "session.configuration.read", protocolVersion: PROTOCOL_VERSION, requestId: "config", agentKind: kind, cwd: stateDir });
     const config = await response("config");
-    const launch = { type: "session.launch", protocolVersion: PROTOCOL_VERSION, requestId: "launch", launchId: "stable-launch", agentKind: "codex",
+    const launch = { type: "session.launch", protocolVersion: PROTOCOL_VERSION, requestId: "launch", launchId: "stable-launch", agentKind: kind,
       cwd: stateDir, binding: config.binding, revision: config.revision, values: config.values, spawnMode: "tui" };
     sendRequest(device, launch);
-    expect(await response("launch", "unknown")).toMatchObject({ sessionId: "configured-thread", error: "synthetic managed refusal" });
+    expect(await response("launch", "unknown")).toMatchObject({ sessionId, error: "synthetic managed refusal" });
     refuse = false;
     sendRequest(device, { type: "session.launch.read", protocolVersion: PROTOCOL_VERSION, requestId: "lost-receipt", launchId: "stable-launch" });
-    expect(await response("lost-receipt", "ready")).toMatchObject({ sessionId: "configured-thread", values: config.values });
+    expect(await response("lost-receipt", "ready")).toMatchObject({ sessionId, values: config.values });
     sendRequest(device, { ...launch, requestId: "duplicate" });
-    expect(await response("duplicate", "ready")).toMatchObject({ sessionId: "configured-thread" });
+    expect(await response("duplicate", "ready")).toMatchObject({ sessionId });
     expect(request.mock.calls.filter(([method]) => method === "thread/start")).toHaveLength(1);
     expect(request.mock.calls.filter(([method]) => method === "thread/resume")).toHaveLength(1);
     sendRequest(device, { type: "session.launch.read", protocolVersion: PROTOCOL_VERSION, requestId: "absent", launchId: "never-sent" });
@@ -3405,6 +4249,80 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     sendRequest(device, { ...launch, launchId: "refused-launch", requestId: "refused-changed" });
     expect(await response("refused-changed")).toMatchObject({ type: "protocol.error", code: "launch_id_conflict" });
     expect(request.mock.calls.filter(([method]) => method === "thread/start")).toHaveLength(1);
+  });
+
+  // LAUNCH-QUEUE-01: a native start that never answers held one Host-wide queue, so every later
+  // launch, legacy activation and read waited behind it even after the App ended its wait.
+  // Other launch identities proceed; the stuck launch's own read stays ordered after its create;
+  // a provider switch for that agent is refused instead of queueing behind the start.
+  it("keeps a stuck configured launch from holding other launches, and refuses provider switches meanwhile", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-launch-lanes-"));
+    relay = await startRelayLocal(stateDir);
+    let releaseFirst: (() => void) | undefined; let starts = 0;
+    const settings = { model: "model-a", reasoningEffort: "high", modelProvider: "fixture", approvalPolicy: "never",
+      approvalsReviewer: "user", sandboxPolicy: { type: "readOnly", networkAccess: false } };
+    const threads: Record<string, unknown>[] = [];
+    const request = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", displayName: "Fixture A", isDefault: true,
+        defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }] }] };
+      if (method === "config/read") return { config: { model: "model-a", model_reasoning_effort: "high", model_provider: "fixture" } };
+      if (method === "thread/start") {
+        const thread = { id: `lane-thread-${++starts}`, cwd: stateDir, status: { type: "idle" }, turns: [] };
+        threads.push(thread);
+        if (starts === 1) await new Promise<void>(resolve => { releaseFirst = resolve; });
+        return { thread, ...settings };
+      }
+      if (method === "thread/resume" || method === "thread/read") return { thread: threads.find(item => item.id === params?.threadId), ...settings };
+      if (method === "thread/loaded/list") return { data: threads.map(item => item.id) };
+      return { data: [] };
+    });
+    const runtime = new CodexRuntime({ server: { mode: "owned", request, notify: vi.fn(), stop: vi.fn(async () => {}) } as unknown as CodexAppServer,
+      onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts") });
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret",
+      stateDir, sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false, codexRuntime: runtime });
+    await host.start();
+    device = (await readyDeviceCapturing({ host, relay })).device;
+    const seen: Record<string, unknown>[] = [];
+    let reading = true;
+    void (async () => { while (reading) { try { seen.push(await device!.receiveMessage() as Record<string, unknown>); } catch { return; } } })();
+    const observe = async (predicate: (message: Record<string, unknown>) => boolean, ms: number) => {
+      for (const end = Date.now() + ms; Date.now() < end; await new Promise(resolve => setTimeout(resolve, 20))) {
+        const hit = seen.find(predicate);
+        if (hit) return hit;
+      }
+      return seen.find(predicate);
+    };
+    try {
+      sendRequest(device, { type: "session.configuration.read", protocolVersion: PROTOCOL_VERSION, requestId: "config", agentKind: "codex", cwd: stateDir });
+      const config = (await observe(message => message.requestId === "config", 5_000))!;
+      const launch = { type: "session.launch", protocolVersion: PROTOCOL_VERSION, agentKind: "codex", cwd: stateDir,
+        binding: config.binding, revision: config.revision, values: config.values, spawnMode: "tui" };
+      sendRequest(device, { ...launch, requestId: "first", launchId: "stuck-launch" });
+      expect(await observe(message => message.requestId === "first", 3_000)).toMatchObject({ phase: "preparing" });
+      await vi.waitFor(() => expect(releaseFirst).toBeDefined());
+
+      sendRequest(device, { ...launch, requestId: "second", launchId: "next-launch" });
+      sendRequest(device, { type: "session.activate", protocolVersion: PROTOCOL_VERSION, requestId: "legacy",
+        target: { type: "new", agentKind: "codex", cwd: stateDir }, spawnMode: "headless" });
+      sendRequest(device, { type: "session.launch.read", protocolVersion: PROTOCOL_VERSION, requestId: "read-stuck", launchId: "stuck-launch" });
+      const second = await observe(message => message.requestId === "second" && message.phase === "ready", 3_000);
+      const legacy = await observe(message => message.requestId === "legacy" && message.type === "session.activated", 3_000);
+      // Both start concurrently, so either may reach thread/start first.
+      expect(new Set([second?.sessionId, legacy?.sessionId])).toEqual(new Set(["lane-thread-2", "lane-thread-3"]));
+      // The read waits for its own create, so it reports the result instead of a stale phase or absence.
+      expect(seen.some(message => message.requestId === "read-stuck")).toBe(false);
+      await expect(host.changeProvider("codex", async () => "switched")).rejects.toThrow("有会话正在启动");
+
+      releaseFirst!();
+      expect(await observe(message => message.requestId === "first" && message.phase === "ready", 3_000)).toMatchObject({ sessionId: "lane-thread-1" });
+      expect(await observe(message => message.requestId === "read-stuck", 3_000)).toMatchObject({ phase: "ready", sessionId: "lane-thread-1" });
+      await expect(host.changeProvider("codex", async () => "switched")).resolves.toBe("switched");
+      expect(starts).toBe(3);
+    } finally {
+      reading = false;
+      releaseFirst?.();
+      await runtime.stop();
+    }
   });
 
   it("lets DSH saves reach provider validation while busy, but still blocks switches", async () => {
@@ -3578,7 +4496,168 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     } finally { await runtime.stop(); }
   });
 
-  // KIMI-06: use the real encrypted transport and verify both directions, including a same-device downgrade.
+  // HOST-RUNNING-01: a native-only row is desktop presence, not a mobile runtime.
+  it("merges read-only running facts by session identity and drops them on disconnect", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-host-running-"));
+    relay = await startRelayLocal(stateDir);
+    const kimi = new KimiRuntime({ stateDir });
+    const sessionId = "kimi-code:fixture:session_host_presence";
+    const runtimeId = "attached-kimi-runtime";
+    let attached: RuntimeMetadata[] = [];
+    const ready = vi.spyOn(kimi, "isReady").mockReturnValue(true);
+    vi.spyOn(kimi, "start").mockImplementation(() => {});
+    vi.spyOn(kimi, "directoryEntries").mockImplementation(() => attached);
+    const read = vi.spyOn(kimi, "readRunningSessions").mockResolvedValue([{ sessionId, name: "Native turn" }]);
+    const activate = vi.spyOn(kimi, "activate");
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir,
+      reconnect: false, lan: false, kimiCodeRuntime: kimi, openClaw: false });
+    host.refreshRunningAgentSessions();
+    host.refreshRunningAgentSessions();
+    await vi.waitFor(() => expect(host!.runningAgentSessions()).toMatchObject({ kimiCode: { sessions: ["Native turn"], total: 1 } }));
+    expect(read).toHaveBeenCalledOnce();
+    expect(activate).not.toHaveBeenCalled();
+    expect(host.readHostState(["backends"]).domains).toContainEqual(expect.objectContaining({ value: expect.objectContaining({
+      backends: expect.arrayContaining([expect.objectContaining({ kind: "kimiCode", runtimeCount: 0 })]),
+    }) }));
+    attached = [{ runtimeId, sessionId, name: "Kimi", sessionName: "Attached turn", cwd: stateDir, status: "running" }];
+    expect(host.runningAgentSessions()).toMatchObject({ kimiCode: { sessions: ["Attached turn"], total: 1 } });
+    attached = attached.map(entry => ({ ...entry, status: "idle" }));
+    expect(host.runningAgentSessions()).not.toHaveProperty("kimiCode");
+    attached = [];
+    ready.mockReturnValue(false);
+    expect(host.runningAgentSessions()).not.toHaveProperty("kimiCode");
+  });
+
+  // AGY-14/17: encrypted Relay framing, live permissions facts, and reconnect downgrade against an isolated ACP fixture.
+  it("negotiates Antigravity before exposing or admitting native sessions", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-agy-wire-"));
+    const releasedRelayPath = process.env.ORBIS_TEST_AGY_RELEASED_RELAY;
+    const releasedRelay = releasedRelayPath
+      ? await import(/* @vite-ignore */ releasedRelayPath) as { createRelayServer: typeof createRelayServer } : undefined;
+    relay = releasedRelay ? await releasedRelay.createRelayServer({ port: 0, runtimeCredentials: ["runtime-secret"],
+      adminToken: "owner-secret", stateFile: join(stateDir, "released-relay.json") }) : await startRelayLocal(stateDir);
+    const cwd = join(stateDir, "agy-only-workspace"); await mkdir(cwd);
+    const id = "agy:native";
+    const approve = vi.fn();
+    const client: AcpConnection = { onExit: undefined, onRequest: undefined, onNotification: undefined,
+      notify: vi.fn(), stop: vi.fn(async () => {}), request: vi.fn(async (method, params) => {
+        if (method === "session/list") return { sessions: [] };
+        if (method === "session/new") return { sessionId: "native" };
+        if (method === "session/prompt") {
+          client.onRequest?.({ method: "session/request_permission", params: { sessionId: params.sessionId,
+            toolCall: { toolCallId: "command-1", title: "Run local check", kind: "execute" },
+            options: [{ optionId: "always", name: "Allow always", kind: "allow_always" },
+              { optionId: "once", name: "Allow once", kind: "allow_once" }],
+          }, respond: approve, reject: vi.fn() });
+          client.onNotification?.("session/update", { sessionId: params.sessionId, update: {
+            sessionUpdate: "agent_message_chunk", content: { type: "text", text: "native answer" },
+          } });
+          return { stopReason: "end_turn" };
+        }
+        throw new Error(method);
+      }) };
+    let configured = false;
+    let agy: AgyRuntime | undefined;
+    const enablement = new AgentEnablementController(new AgentEnablementStore(stateDir), () => {});
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir,
+      sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false, agentEnablement: enablement,
+      agyCredentialConfigured: () => configured,
+      createAgyRuntime: () => agy = new AgyRuntime(async () => {
+        if (!configured) throw new Error("Host local credentials required");
+        return client;
+      }),
+    });
+    await host.start();
+    const opened = await host.openPairingWindow();
+    const connected = await TestDevice.connect({ relayUrl: relay.url, relayHttpBase: relay.url.replace(/^ws/u, "http"),
+      qrText: encodePairingQrText(opened.payload), deviceName: "Antigravity fixture" });
+    device = connected.device;
+    const pskRoot = await device.pair(opened.payload);
+    const handshake = () => device!.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
+    const send = (type: string, params: object) => sendRequest(device!, { type, protocolVersion: PROTOCOL_VERSION, ...params });
+    const wait = async (predicate: (message: Record<string, unknown>) => boolean) => {
+      for (let i = 0; i < 100; i++) {
+        const message = await device!.receiveMessage() as Record<string, unknown>;
+        if (predicate(message)) return message;
+      }
+      throw new Error("Antigravity fixture did not receive expected message");
+    };
+    const launch = { requestId: "create", launchId: "agy-launch", agentKind: "agy", cwd, binding: "agy-acp-v1:isolated", revision: 0, values: {}, spawnMode: "headless" };
+    await handshake();
+    const hidden = await wait(message => message.type === "device.ready");
+    expect(hidden.hostFeatures).toContain("agent.agy");
+    expect(hidden.agents).not.toContain("agy");
+    send("session.launch", launch);
+    expect(await wait(message => message.requestId === "create")).toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
+    expect(vi.mocked(client.request).mock.calls.some(([method]) => method === "session/new")).toBe(false);
+    send("device.features", { features: ["agent.dshDesktop", "agent.agy", AGENT_ENABLEMENT_FEATURE] });
+    await wait(message => message.type === "device.ready" && (message.deviceFeatures as string[]).includes("agent.agy"));
+    const revision = (await enablement.read()).revision;
+    // A paired client may not authorize a credential-less Host, even when it
+    // understands the AGY source. Provisioning and permission start locally.
+    send("agent.enablement.write", { requestId: "unconfigured", kind: "agy", enabled: true, expectedRevision: revision });
+    expect(await wait(message => message.requestId === "unconfigured")).toMatchObject({ type: "protocol.error", code: "agent_enablement_unavailable" });
+    expect(agy).toBeUndefined();
+    configured = true;
+    await enablement.set({ kind: "agy", expectedRevision: revision, enabled: true });
+    const shown = await wait(message => message.type === "device.ready" && (message.agents as string[]).includes("agy"));
+    expect(shown.modelEpoch).not.toBe(hidden.modelEpoch);
+    expect(shown.deviceFeatures).toContain("agent.agy");
+    send("session.launch", launch);
+    expect(await wait(message => message.requestId === "create" && message.phase === "ready")).toMatchObject({ sessionId: id, spawnMode: "headless" });
+    send("session.launch", { ...launch, requestId: "duplicate-launch" });
+    expect(await wait(message => message.requestId === "duplicate-launch" && message.phase === "ready")).toMatchObject({ sessionId: id });
+    expect(vi.mocked(client.request).mock.calls.filter(([method]) => method === "session/new")).toHaveLength(1);
+    const permissionSetting = "agy-tool-approval";
+    const readPermission = async (requestId: string, value: string) => {
+      send("agent.state.request", { requestId, runtimeId: id, scope: "agent", domains: ["permissions"] });
+      expect(await wait(message => message.type === "agent.state.snapshot" && message.requestId === requestId)).toMatchObject({
+        domains: [{ domain: "permissions", value: { approvalPolicy: value, management: { settings: [{ id: permissionSetting, currentValue: value }] } } }],
+      });
+    };
+    await readPermission("permission-default", "ask");
+    send("runtime.command", { commandId: "permission-set", runtimeId: id,
+      command: { type: "permissions.update", settingId: permissionSetting, value: "auto-tools" } });
+    expect(await wait(message => (message.event as { commandId?: string } | undefined)?.commandId === "permission-set"))
+      .toMatchObject({ runtimeId: id, event: { type: "command.result", ok: true, status: "success" } });
+    await readPermission("permission-applied", "auto-tools");
+    send("runtime.command", { commandId: "prompt", runtimeId: id, command: { type: "user_message", text: "question", messageId: "first" } });
+    expect(await wait(message => (message.event as { commandId?: string; status?: string } | undefined)?.commandId === "prompt"
+      && (message.event as { status?: string }).status === "success")).toMatchObject({ runtimeId: id });
+    expect(approve).toHaveBeenCalledExactlyOnceWith({ outcome: { outcome: "selected", optionId: "once" } });
+    send("runtime.command", { commandId: "history", runtimeId: id, command: { type: "session.sync", sessionId: id, syncId: "history", range: "preview" } });
+    const history = await wait(message => (message.event as { type?: string } | undefined)?.type === "session.snapshot");
+    expect(JSON.stringify(history)).toContain("native answer");
+    // App reconnection renegotiates capabilities; the owned AGY session stays live.
+    await handshake();
+    await wait(message => message.type === "device.ready" && !(message.agents as string[]).includes("agy"));
+    send("device.features", { features: ["agent.agy", AGENT_ENABLEMENT_FEATURE] });
+    await wait(message => message.type === "device.ready" && (message.agents as string[]).includes("agy"));
+    await readPermission("permission-reconnected", "auto-tools");
+    // Replacing/removing credentials revokes the live generation, not the enabled
+    // choice or a different Agent. Outstanding sessions are not auto-replayed.
+    const previous = agy!;
+    configured = false;
+    const refresh = host.refreshAgyConnection();
+    expect(previous.isReady()).toBe(false);
+    await refresh;
+    const down = await wait(message => message.type === "device.ready" && !(message.agents as string[]).includes("agy"));
+    expect(down.agents).not.toContain("agy");
+    expect(await enablement.read()).toMatchObject({ agents: expect.arrayContaining([expect.objectContaining({ kind: "agy", enabled: true })]) });
+    expect(client.stop).toHaveBeenCalledOnce();
+    expect(vi.mocked(client.request).mock.calls.filter(([method]) => method === "session/prompt")).toHaveLength(1);
+    await handshake();
+    const downgraded = await wait(message => message.type === "device.ready" && message.modelEpoch !== shown.modelEpoch);
+    expect(JSON.stringify(downgraded)).not.toContain(id);
+    expect(downgraded.agents).not.toContain("agy");
+    send("session.launch.read", { requestId: "read-hidden", launchId: launch.launchId });
+    expect(await wait(message => message.requestId === "read-hidden")).toMatchObject({ phase: "absent" });
+    send("runtime.command", { commandId: "permission-hidden", runtimeId: id,
+      command: { type: "permissions.update", settingId: permissionSetting, value: "auto-tools" } });
+    expect(await wait(message => message.commandId === "permission-hidden")).toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
+  });
+
+  // KIMI-06/12: encrypted feature gate, phone-triggered cold start, and same-device downgrade.
   it("gates Kimi discovery, commands, scoped diagnostics, launch recovery and receipts on the current handshake", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-kimi-host-"));
     relay = await startRelayLocal(stateDir);
@@ -3587,10 +4666,18 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     const kimi = new KimiRuntime({ stateDir });
     let events: (event: RuntimeEvent, runtimeId: string) => void = () => {};
     let online = false;
+    let ready = false;
     const metadata = { name: "Kimi Code", runtimeId: id, sessionId: id, cwd, status: "idle" as const, sessionGraphSync: true };
     vi.spyOn(kimi, "start").mockImplementation(() => {});
     vi.spyOn(kimi, "setEventSink").mockImplementation(sink => { events = sink; });
-    vi.spyOn(kimi, "isReady").mockReturnValue(true);
+    vi.spyOn(kimi, "isReady").mockImplementation(() => ready);
+    vi.spyOn(kimi, "canLaunch").mockReturnValue(true);
+    const startKimi = vi.spyOn(kimi, "ensureReady").mockImplementation(async current => {
+      expect(current?.()).toBe(true);
+      ready = true;
+      kimi.onReadyChange?.(); kimi.onCatalogChange?.();
+    });
+    const resumeSource = vi.spyOn(kimi, "assertResumeSource").mockResolvedValue(undefined);
     vi.spyOn(kimi, "ownsRuntime").mockImplementation(runtimeId => online && runtimeId === id);
     vi.spyOn(kimi, "directoryEntries").mockImplementation(() => online ? [metadata] : []);
     vi.spyOn(kimi, "catalogCoverage").mockImplementation(async archived => ({ complete: true, sessions: archived ? [] : [
@@ -3631,7 +4718,23 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     const launch = { requestId: "launch", launchId: "kimi-launch", agentKind: "kimiCode", cwd, binding: "kimi-code:fixture:local", revision: 0, values: {}, spawnMode: "headless" };
     await handshake();
     const initial = await wait(message => message.type === "device.ready", true);
-    expect(initial.hostFeatures).toEqual(["device.features", "message.content-render.v1", "agent.kimiCode"]);
+    expect(initial.hostFeatures).toEqual([
+      "device.features",
+      HOST_FEATURE_IMPORT_TARGET,
+      HOST_FEATURE_WEB_PREVIEW,
+      HOST_FEATURE_NATIVE_FILE_PREVIEW,
+      HOST_FEATURE_RESOURCES,
+      DEVICE_FEATURE_EXPLICIT_TUI,
+      "message.content-render.v1",
+      "agent.openclaw",
+      "agent.hermes",
+      "agent.opencode",
+      "state.compact-bootstrap.v1",
+      "claude.send-now.v1",
+      RUNTIME_CLOSE_FEATURE,
+      RUNTIME_VIEW_CLOSE_FEATURE,
+      "agent.kimiCode",
+    ]);
     expect(initial.agents).not.toContain("kimiCode");
     const hidden = await read("host-hidden");
     for (const [type, body] of [
@@ -3646,11 +4749,18 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       const reply = await wait(message => message.requestId === ("requestId" in body ? body.requestId : body.commandId) || message.commandId === ("commandId" in body ? body.commandId : "never"), true);
       expect(reply).toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
     }
-    expect(activate).not.toHaveBeenCalled(); expect(dispatched).not.toHaveBeenCalled();
+    expect(activate).not.toHaveBeenCalled(); expect(dispatched).not.toHaveBeenCalled(); expect(startKimi).not.toHaveBeenCalled();
     send("device.features", { features: ["agent.kimiCode"] });
     const full = await wait(message => message.type === "device.ready" && (message.launchableAgents as string[]).includes("kimiCode"));
     expect(full.modelEpoch).not.toBe(initial.modelEpoch);
     expect(full).not.toHaveProperty("dshDesktop");
+    expect(full.agents).not.toContain("kimiCode");
+    send("session.launch.read", { launchId: "cold-passive-lookup", requestId: "read-without-start" });
+    expect(await wait(message => message.requestId === "read-without-start")).toMatchObject({ phase: "absent" });
+    expect(startKimi).not.toHaveBeenCalled();
+    send("session.configuration.read", { requestId: "cold-draft", agentKind: "kimiCode", cwd });
+    expect(await wait(message => message.requestId === "cold-draft")).toMatchObject({ type: "session.configuration.result", binding: launch.binding });
+    expect(startKimi).toHaveBeenCalledTimes(1);
     const known = (hidden.domains as AgentStateDomainSnapshot[]).map(({ domain, modelEpoch, revision }) => ({ domain, modelEpoch, revision }));
     const snapshot = await read("host-full", "host", known);
     expect(snapshot.unchanged).toBeUndefined();
@@ -3666,6 +4776,11 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     send("runtime.command", { commandId: "native-stop", runtimeId: id, command: { type: "stop" } });
     await wait(message => (message.event as { commandId?: string } | undefined)?.commandId === "native-stop");
     expect(dispatched).toHaveBeenCalledTimes(1);
+    ready = false;
+    send("session.activate", { requestId: "cold-resume", target: { type: "resume", sessionId: id } });
+    expect(await wait(message => message.requestId === "cold-resume")).toMatchObject({ type: "session.activated", sessionId: id });
+    expect(resumeSource).toHaveBeenCalledExactlyOnceWith(id);
+    expect(startKimi).toHaveBeenCalledTimes(2);
     await handshake();
     const downgraded = await wait(message => message.type === "device.ready" && message.modelEpoch !== full.modelEpoch, true);
     expect(downgraded.agents).not.toContain("kimiCode");
@@ -3674,24 +4789,97 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     await read("private-downgraded", "device");
     send("diagnostics.request", { requestId: "diagnostics-no", category: "fixture" });
     expect(await wait(message => message.requestId === "diagnostics-no", true)).toMatchObject({ page: { records: [] } });
-    expect(activate).toHaveBeenCalledTimes(1);
+    expect(activate).toHaveBeenCalledTimes(2);
   });
 
-  // KIMI-09: opt-in real Kimi Web and released Orbis runtime probes. The fixture owns the isolated native server.
+  it("runs Kimi Web and Desktop together while honoring independent feature and enablement gates", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-kimi-sources-e2e-"));
+    relay = await createRelayServer({ port: 0, runtimeCredentials: ["runtime-secret"], adminToken: "owner-secret", stateFile: join(stateDir, "relay-state.json") });
+    const enablement = new AgentEnablementController(new AgentEnablementStore(join(stateDir, "enablement")), () => {});
+    await enablement.read();
+    await enablement.set({ kind: "kimiCode", enabled: true, expectedRevision: 0 });
+    await enablement.set({ kind: "kimiCodeDesktop", enabled: true, expectedRevision: 1 });
+    const web = new KimiRuntime({ stateDir, source: "web" });
+    const desktop = new KimiRuntime({ stateDir, source: "desktop" });
+    const started: string[] = [], stopped: string[] = [];
+    vi.spyOn(KimiRuntime.prototype, "start").mockImplementation(function (this: KimiRuntime) { started.push(this.kind); });
+    vi.spyOn(KimiRuntime.prototype, "stop").mockImplementation(async function (this: KimiRuntime) { stopped.push(this.kind); });
+    vi.spyOn(KimiRuntime.prototype, "canLaunch").mockReturnValue(true);
+    const makeRuntime = vi.fn(async (kind: "kimiCode" | "kimiCodeDesktop") => kind === "kimiCode" ? web : desktop);
+    host = await HostService.create({ relayUrl: relay!.url, ...relayBusinessHostOptions(relay!.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir,
+      sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false, openClaw: false, agentEnablement: enablement,
+      createKimiCodeRuntime: makeRuntime, kimiCodeDesktopSupported: true });
+    await host.start();
+    await vi.waitFor(() => expect(started).toEqual(expect.arrayContaining(["kimiCode", "kimiCodeDesktop"])));
+    const opened = await host!.openPairingWindow();
+    const connected = await TestDevice.connect({ relayUrl: relay!.url, relayHttpBase: relay!.url.replace(/^ws/u, "http"),
+      qrText: encodePairingQrText(opened.payload), deviceName: "Kimi source fixture" });
+    const pskRoot = await connected.device.pair(connected.payload); device = connected.device;
+    const desktopLedger = new SessionConfigurationStore(join(stateDir, "kimi-desktop-session-configuration.json"));
+    const desktopLaunch = { type: "session.launch" as const, requestId: "desktop-receipt", launchId: "desktop-receipt",
+      agentKind: "kimiCodeDesktop" as const, cwd: "/fixture", binding: "kimi-desktop-binding", revision: 0, values: {}, spawnMode: "headless" as const };
+    await desktopLedger.begin(device!.deviceId, desktopLaunch);
+    await desktopLedger.update(device!.deviceId, desktopLaunch.launchId, {
+      phase: "failed", sessionId: "kimi-code-desktop:desktop-source:session_receipt", error: "fixture preflight",
+    });
+    await device!.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
+    const receiveReady = async (predicate: (message: Record<string, unknown>) => boolean) => {
+      for (let index = 0; index < 100; index++) {
+        const message = await device!.receiveMessage() as Record<string, unknown>;
+        if (predicate(message)) return message;
+      }
+      throw new Error("Kimi source fixture did not receive device.ready");
+    };
+    await receiveReady(message => message.type === "device.ready");
+    const sendFeatures = (features: string[]) => sendRequest(device!, { type: "device.features", protocolVersion: PROTOCOL_VERSION, features });
+    sendFeatures(["agent.kimiCode", "agent.enablement.v1"]);
+    const webOnly = await receiveReady(message => message.type === "device.ready" && (message.deviceFeatures as string[] | undefined)?.includes("agent.kimiCode") === true);
+    expect(webOnly.deviceFeatures).toContain("agent.kimiCode");
+    expect(webOnly.deviceFeatures).not.toContain("agent.kimiCodeDesktop");
+    expect(webOnly.launchableAgents).toContain("kimiCode");
+    expect(webOnly.launchableAgents).not.toContain("kimiCodeDesktop");
+    sendRequest(device!, { type: "session.launch.read", protocolVersion: PROTOCOL_VERSION, requestId: "desktop-receipt-hidden", launchId: desktopLaunch.launchId });
+    expect(await receiveReady(message => message.requestId === "desktop-receipt-hidden")).toMatchObject({ type: "session.launch.result", phase: "absent" });
+    sendRequest(device!, { type: "agent.enablement.read", protocolVersion: PROTOCOL_VERSION, requestId: "enablement-web-view" });
+    const enablementView = await receiveReady(message => message.requestId === "enablement-web-view");
+    expect((enablementView.snapshot as { agents: { kind: string }[] }).agents.map(row => row.kind)).not.toContain("kimiCodeDesktop");
+    sendRequest(device!, { type: "agent.enablement.write", protocolVersion: PROTOCOL_VERSION, requestId: "desktop-write-without-feature",
+      kind: "kimiCodeDesktop", enabled: false, expectedRevision: 2 });
+    expect(await receiveReady(message => message.requestId === "desktop-write-without-feature")).toMatchObject({ type: "protocol.error" });
+    sendFeatures(["agent.kimiCode", "agent.kimiCodeDesktop", "agent.enablement.v1"]);
+    const both = await receiveReady(message => message.type === "device.ready" &&
+      (message.deviceFeatures as string[] | undefined)?.includes("agent.kimiCodeDesktop") === true);
+    expect(both.launchableAgents).toEqual(expect.arrayContaining(["kimiCode", "kimiCodeDesktop"]));
+    sendRequest(device!, { type: "session.launch.read", protocolVersion: PROTOCOL_VERSION, requestId: "desktop-receipt-visible", launchId: desktopLaunch.launchId });
+    expect(await receiveReady(message => message.requestId === "desktop-receipt-visible")).toMatchObject({
+      type: "session.launch.result", agentKind: "kimiCodeDesktop", phase: "failed", sessionId: "kimi-code-desktop:desktop-source:session_receipt",
+    });
+    const result = await enablement.set({ kind: "kimiCode", enabled: false, expectedRevision: 2 });
+    expect(result.snapshot.agents).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "kimiCode", enabled: false }),
+      expect.objectContaining({ kind: "kimiCodeDesktop", enabled: true }),
+    ]));
+    await vi.waitFor(() => expect(stopped).toContain("kimiCode"));
+    expect(stopped).not.toContain("kimiCodeDesktop");
+    expect(makeRuntime).toHaveBeenCalledTimes(2);
+  });
+
+  // KIMI-09/11: opt-in real Kimi Web/Desktop and released Orbis runtime probes. The fixture owns the isolated native server.
   it.skipIf(!process.env.ORBIS_TEST_KIMI_FIXTURE)("drives real Kimi Web through the encrypted Relay channel", async () => {
     const fixture = JSON.parse(await readFile(process.env.ORBIS_TEST_KIMI_FIXTURE!, "utf8")) as {
-      homeDir: string; endpoint: string; cwd: string; oldRelay?: string; oldHost?: string; result: string;
+      homeDir: string; endpoint?: string; source?: "desktop"; cwd: string; oldRelay?: string; oldHost?: string; result: string;
     };
     stateDir = await mkdtemp(join(tmpdir(), "orbis-kimi-chain-"));
     const options = { port: 0, runtimeCredentials: ["runtime-secret"], adminToken: "owner-secret", stateFile: join(stateDir, "relay.json") };
     const releasedRelay = fixture.oldRelay ? await import(/* @vite-ignore */ fixture.oldRelay) as { createRelayServer: typeof createRelayServer } : undefined;
     relay = await (releasedRelay?.createRelayServer ?? createRelayServer)(options);
-    const kimi = new KimiRuntime({ stateDir, homeDir: fixture.homeDir, endpoint: fixture.endpoint });
+    const nativeOptions = { homeDir: fixture.homeDir, ...(fixture.endpoint ? { endpoint: fixture.endpoint } : {}), ...(fixture.source ? { source: fixture.source } : {}) };
+    const kimi = new KimiRuntime({ stateDir, ...nativeOptions });
     const hostOptions = { relayUrl: relay.url, credential: "runtime-secret", adminToken: "owner-secret", stateDir,
       sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false };
     host = await HostService.create({ ...hostOptions, kimiCodeRuntime: kimi });
     await host.start();
-    await vi.waitFor(() => expect(kimi.isReady()).toBe(true), { timeout: 12_000 });
+    await vi.waitFor(() => expect(kimi.isReady(), kimi.reason ?? "Kimi not ready").toBe(true), { timeout: 12_000 });
     const opened = await host.openPairingWindow();
     const connected = await TestDevice.connect({ relayUrl: relay.url, relayHttpBase: relay.url.replace(/^ws/u, "http"),
       qrText: encodePairingQrText(opened.payload), deviceName: "Isolated Kimi wire client" });
@@ -3730,6 +4918,44 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     expect((await ready(false)).hostFeatures).toContain("agent.kimiCode");
     send("device.features", { features: ["agent.kimiCode"] });
     await ready(true);
+    // Open a native-owned session before Orbis requests activation, while an approval is live.
+    const nativePeer = await KimiWebClient.connect(nativeOptions);
+    try {
+      const existing = await nativePeer.requestJson("/api/v1/sessions", { method: "POST", body: {
+        metadata: { cwd: fixture.cwd }, environment_id: "local",
+      } }) as { id: string };
+      const configForResume = await kimi.sessionConfiguration(fixture.cwd);
+      id = `${configForResume.binding.slice(0, -"local".length)}${existing.id}`;
+      if (fixture.source === "desktop") expect(id).toMatch(/^kimi-code:desktop-/u);
+      const frames: Record<string, unknown>[] = [];
+      const peer = nativePeer.openSocket(frame => frames.push(frame), () => {});
+      await vi.waitFor(() => expect(peer.readyState).toBe(WebSocket.OPEN));
+      peer.send(JSON.stringify({ type: "subscribe", request_id: "peer-subscribe", session_id: existing.id }));
+      await vi.waitFor(() => expect(frames).toContainEqual(expect.objectContaining({ type: "turns", session_id: existing.id })));
+      await nativePeer.requestJson(`/api/v1/sessions/${existing.id}/prompts`, { method: "POST", body: {
+        agent_id: "main", prompt_id: "peer-prompt", content: [{ type: "text", text: "native-approval-existing-fixture" }],
+      } });
+      await vi.waitFor(() => expect(frames).toContainEqual(expect.objectContaining({ type: "interaction", kind: "approval", status: "pending" })), { timeout: 5000 });
+      send("session.activate", { requestId: "attach-existing", target: { type: "resume", agentKind: "kimiCode", sessionId: id }, spawnMode: "headless" });
+      let attached = false;
+      let pending: Extract<RuntimeEvent, { type: "interaction.requested" | "interaction.snapshot" }> | undefined;
+      await wait("native activation and pending interaction", (m, e) => {
+        if (m.requestId === "attach-existing") {
+          expect(m).toMatchObject({ type: "session.activated", sessionId: id });
+          attached = true;
+        }
+        if (m.runtimeId === id && (e?.type === "interaction.requested" || e?.type === "interaction.snapshot" && e.requests?.length === 1)) {
+          pending = e as typeof pending;
+        }
+        return attached && pending !== undefined;
+      });
+      const e = pending!;
+      const approval = e.type === "interaction.requested" ? e.request : e.requests[0]!;
+      device.sendCommand(id, "peer-answer", { type: "interaction.respond", extensionId: approval.extensionId, requestId: approval.requestId, response: { kind: "confirm", value: false } });
+      expect(await receipt("peer-answer")).toMatchObject({ status: "success" });
+      await vi.waitFor(() => expect(frames).toContainEqual(expect.objectContaining({ type: "interaction", kind: "approval", outcome: "rejected", status: "ended" })));
+      expect(JSON.stringify(await snapshot("peer-history"))).toContain("native-approval-existing-fixture");
+    } finally { nativePeer.close(); }
     send("session.configuration.read", { requestId: "config", agentKind: "kimiCode", cwd: fixture.cwd });
     const config = await reply("config");
     expect(config).toMatchObject({ type: "session.configuration.result", agentKind: "kimiCode" });
@@ -3776,7 +5002,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     // Keep the current turn at an actual approval; a second native client queues its successor.
     device.sendCommand(id, "running", { type: "user_message", messageId: "running", text: "native-approval-stop-fixture" });
     await event("interaction.requested", e => e.request.kind === "confirm" && e.request.requestId !== card.requestId);
-    const native = await KimiWebClient.connect({ homeDir: fixture.homeDir, endpoint: fixture.endpoint });
+    const native = await KimiWebClient.connect(nativeOptions);
     try {
       const path = `/api/v1/sessions/${id.split(":").at(-1)}/prompts`;
       const queued = await native.requestJson(path, { method: "POST", body: { prompt_id: "native-queued", agent_id: "main",
@@ -3800,7 +5026,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       expect(final).toContain("native-next-fixture");
       expect(final).not.toContain("must not enqueue");
     } finally { native.close(); }
-    const report = { relay: fixture.oldRelay ? "released" : "current", checks: ["configuration", "launch and exact recovery", "prompt identity",
+    const report = { relay: fixture.oldRelay ? "released" : "current", checks: ["resume a native-owned active session and resolve its pending approval", "configuration", "launch and exact recovery", "prompt identity",
       "native approval rejection", "history and reconnect", "unnegotiated isolation", "idle stop rejected", "exact running stop and queued successor"], releasedHost: false };
     if (fixture.oldHost) {
       const ledgerPath = join(stateDir, "kimi-session-configuration.json");
@@ -3868,7 +5094,8 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       expect(ready.ready.agents).not.toContain("dshDesktop");
       expect(ready.ready.launchableAgents).not.toContain("dshDesktop");
       expect(ready.ready).not.toHaveProperty("dshDesktop");
-      expect(ready.ready.hostFeatures).toEqual(expect.arrayContaining(["device.features"]));
+      expect(ready.ready.hostFeatures).toEqual(expect.arrayContaining(["device.features", HOST_FEATURE_IMPORT_TARGET]));
+      expect(ready.ready.hostFeatures).toContain("agent.openclaw");
       RelayToDeviceMessageSchema.parse(ready.ready);
       const until = async (predicate: (message: Record<string, unknown>) => boolean) => {
         for (let i = 0; i < 80; i++) {
@@ -3939,6 +5166,147 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     } finally { await webRuntime.stop(); await desktopRuntime.stop(); }
   });
 
+  // HERMES-GATEWAY-01: exercise the real E2E Host/Relay router without touching a user Gateway.
+  it("connects Hermes only for negotiated requests and resets its visibility on rehandshake", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-hermes-host-"));
+    relay = await startAgentCompatRelay(stateDir, agentStartCompatReleaseRoot ?? hermesCompatReleaseRoot);
+    const profile_id = join(stateDir, "fixture-hermes");
+    const sessionId = "hermes-private-id";
+    const endpoint = { profile_id, instance_id: "fixture", authority_epoch: 1, runtime_protocol: 1,
+      api_origin: "http://127.0.0.1:1", supervisor: "fixture", capabilities: ["session-authority-v1"] };
+    const close = vi.fn(async () => undefined);
+    const request = vi.fn(async (method: string, args: Record<string, unknown>) => {
+      if (method === "session.list") return { sessions: args.scope === "live" ? [] : [{ id: sessionId, title: "Synthetic Hermes", started_at: 1000 }] };
+      if (method === "prompt.submit") return { admission_id: "hermes-fixture-admission", status: "started" };
+      if (method === "session.resume") return { session_id: sessionId, stored_session_id: sessionId, running: false,
+        messages: [], prompts: [], last_sequence: 0, execution_generation: 0, replay_epoch: "initial", authority_epoch: 1,
+        info: { cwd: stateDir } };
+      throw new Error(`Unimplemented fixture method ${method}`);
+    });
+    const client = { request, close, closed: false, readyState: 1 } as unknown as HermesGatewayRpcClient;
+    const connectHermes = vi.fn(async () => ({ client, endpoint, serverRequests: [], runtime: {
+      ...endpoint, capabilities: [...endpoint.capabilities, "durable-admission-v1"], session_create: { sources: ["tui"], parameters: ["cwd"] },
+    } }));
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret",
+      adminToken: "owner-secret", stateDir, sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false,
+      hermes: { command: { command: "fixture-only", prefixArgs: [] }, connect: connectHermes } });
+    await host.start();
+    const opened = await host.openPairingWindow();
+    device = (await TestDevice.connect({ relayUrl: relay.url, relayHttpBase: relay.url.replace(/^ws/u, "http"),
+      qrText: encodePairingQrText(opened.payload), deviceName: "Hermes fixture" })).device;
+    const pskRoot = await device.pair(opened.payload);
+    const open = () => device!.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
+    const next = async (predicate: (row: Record<string, unknown>) => boolean, inspect?: (row: Record<string, unknown>) => void) => {
+      for (let i = 0; i < 80; i++) {
+        const row = await device!.receiveMessage() as Record<string, unknown>;
+        inspect?.(row);
+        if (predicate(row)) return row;
+      }
+      throw new Error("Hermes fixture reply not received");
+    };
+    const send = (value: Record<string, unknown>) => sendRequest(device!, { protocolVersion: PROTOCOL_VERSION, ...value });
+    const lookup = (requestId: string, agentKind: string | null, cursor: string | null = null) => {
+      send({ type: "session.catalog.query", requestId, format: "v1", query: { text: "", agentKind, archived: false, provider: "all" }, cursor, limit: 1 });
+      return next(row => row.requestId === requestId);
+    };
+    const declare = (features: string[]) => {
+      send({ type: "device.features", features });
+      return next(row => row.type === "device.ready");
+    };
+    await open();
+    const legacy = await next(row => row.type === "device.ready");
+    expect(legacy.launchableAgents).not.toContain("hermes");
+    send({ type: "session.activate", requestId: "blocked", target: { type: "resume", sessionId, agentKind: "hermes" } });
+    expect(await next(row => row.requestId === "blocked")).toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
+    expect(connectHermes).not.toHaveBeenCalled();
+
+    const hermesOnly = await declare(["agent.hermes"]);
+    expect(hermesOnly.launchableAgents).toContain("hermes");
+    expect(hermesOnly.agents).not.toContain("hermes");
+    expect(hermesOnly).not.toHaveProperty("dshDesktop");
+    expect(connectHermes).not.toHaveBeenCalled();
+    send({ type: "session.catalog.capabilities.request", requestId: "capabilities" });
+    await next(row => row.requestId === "capabilities");
+    expect(await lookup("hermes-catalog", "hermes")).toMatchObject({ type: "session.catalog.page", page: { sessions: [{ sessionId, agentKind: "hermes" }] } });
+    expect(connectHermes).toHaveBeenCalledWith(expect.objectContaining({ existingOnly: true }));
+    send({ type: "session.activate", requestId: "resume", target: { type: "resume", sessionId, agentKind: "hermes" } });
+    let runtimeId = "";
+    expect(await next(row => row.requestId === "resume", row => {
+      if (row.type === "runtime.online") runtimeId = (row.runtime as RuntimeMetadata).runtimeId;
+    })).toMatchObject({ type: "session.activated", agentKind: "hermes", sessionId, spawnMode: "headless" });
+    expect(runtimeId).toMatch(/^hermes:/u);
+    expect(connectHermes).toHaveBeenCalledTimes(1);
+
+    send({ type: "runtime.command", runtimeId, commandId: "allowed-send", command: { type: "user_message", text: "fixture prompt" } });
+    expect(await next(row => row.type === "runtime.event" && (row.event as RuntimeEvent).type === "command.result")).toMatchObject({
+      runtimeId, event: { commandId: "allowed-send", ok: true, status: "success" },
+    });
+
+    const both = await declare(["agent.hermes", "agent.dshDesktop"]);
+    expect(both.agents).toContain("hermes");
+    expect(both).toHaveProperty("dshDesktop", null);
+    const dshOnly = await declare(["agent.dshDesktop"]);
+    expect(dshOnly.agents).not.toContain("hermes");
+    expect(dshOnly.runtimes).not.toContainEqual(expect.objectContaining({ runtimeId }));
+    expect(dshOnly).toHaveProperty("dshDesktop", null);
+    expect(await lookup("not-visible", null)).toMatchObject({ type: "session.catalog.page", page: { sessions: [], totalSessions: 0 } });
+    await declare(["agent.hermes", "agent.dshDesktop"]);
+    await open();
+    const downgraded = await next(row => row.type === "device.ready");
+    expect(downgraded.agents).not.toContain("hermes");
+    send({ type: "runtime.command", runtimeId, commandId: "blocked-send", command: { type: "user_message", text: "must not send" } });
+    expect(await next(row => row.commandId === "blocked-send")).toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
+    expect(request.mock.calls.filter(([method]) => method === "prompt.submit").map(([method, params]) => [method, params])).toEqual([
+      ["prompt.submit", { session_id: sessionId, submission_id: "allowed-send", text: "fixture prompt" }],
+    ]);
+    await host.stop(); host = undefined;
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  // A current device declaration remains legal against a pre-Hermes Host; a reconnect receives its normal catalog.
+  for (const { releaseRoot, label, hostFeatures, extraKinds } of [
+    { releaseRoot: hermesCompatReleaseRoot, label: "the released Host and Relay", hostFeatures: ["device.features"], extraKinds: [] },
+    { releaseRoot: agentStartCompatReleaseRoot, label: "the v0.1.24 Host and Relay",
+      hostFeatures: ["device.features", "message.content-render.v1"], extraKinds: ["opencode", "openclaw"] },
+  ]) it.skipIf(!releaseRoot)(`preserves current device negotiation and fallback on ${label}`, async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-hermes-fallback-"));
+    relay = await startAgentCompatRelay(stateDir, releaseRoot);
+    const released = await import(pathToFileURL(join(releaseRoot!, "packages/host/dist/host-service.js")).href) as { HostService: typeof HostService };
+    const oldHost = await released.HostService.create({ relayUrl: relay.url, credential: "runtime-secret", adminToken: "owner-secret",
+      stateDir, sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false });
+    host = oldHost;
+    await oldHost.start();
+    const opened = await oldHost.openPairingWindow();
+    device = (await TestDevice.connect({ relayUrl: relay.url, relayHttpBase: relay.url.replace(/^ws/u, "http"),
+      qrText: encodePairingQrText(opened.payload), deviceName: "Rollback fixture" })).device;
+    const pskRoot = await device.pair(opened.payload);
+    const next = async (predicate: (row: Record<string, unknown>) => boolean) => {
+      for (let i = 0; i < 40; i++) {
+        const row = await device!.receiveMessage() as Record<string, unknown>;
+        expect(row.type).not.toBe("protocol.error");
+        if (predicate(row)) return row;
+      }
+      throw new Error("Released Host fixture reply not received");
+    };
+    for (const requestId of ["fallback-one", "fallback-reconnected"]) {
+      await device.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
+      const ready = await next(row => row.type === "device.ready");
+      expect(ready.hostFeatures).toEqual(hostFeatures);
+      expect(ready.launchableAgents).not.toContain("hermes");
+      sendRequest(device, { type: "device.features", protocolVersion: PROTOCOL_VERSION, features: ["agent.dshDesktop", "agent.hermes", ...extraKinds.map(kind => `agent.${kind}`)] });
+      const negotiated = await next(row => row.type === "device.ready");
+      expect(negotiated).toHaveProperty("dshDesktop", null);
+      expect(negotiated.launchableAgents).not.toContain("hermes");
+      for (const kind of extraKinds) {
+        expect(ready.launchableAgents).not.toContain(kind);
+        expect(negotiated.launchableAgents).not.toContain(kind);
+        expect(negotiated.agents).not.toContain(kind);
+      }
+      sendRequest(device, { type: "session.list", protocolVersion: PROTOCOL_VERSION, requestId });
+      expect(await next(row => row.requestId === requestId)).toMatchObject({ type: "session.list.result", sessions: [] });
+    }
+  });
+
   it("reopens a quit DSH browser session over E2E when Codex is also enabled", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-dsh-reopen-host-"));
     relay = await startRelayLocal(stateDir);
@@ -3989,6 +5357,22 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
         command: { type: "user_message", text: "after quit", messageId: "reopened-send" } });
       await vi.waitFor(() => expect(request).toHaveBeenCalledWith("session/prompt", { request: expect.objectContaining({ sessionId: "browser", content: [{ type: "text", text: "after quit" }] }) }));
     } finally { await runtime.stop(); }
+  });
+
+  it.each([false, true])("advertises automatic session spawn only when enabled (%s)", async preferAutoSessionSpawn => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-spawn-capability-"));
+    relay = await startRelayLocal(stateDir);
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url),
+      credential: "runtime-secret", adminToken: "owner-secret", stateDir, sessionsRoot: join(stateDir, "sessions"),
+      reconnect: false, lan: false, preferAutoSessionSpawn });
+    await host.start();
+    const result = await readyDeviceCapturing({ host, relay });
+    device = result.device;
+    const ready = RelayToDeviceMessageSchema.parse(result.ready);
+    expect(ready.type).toBe("device.ready");
+    if (ready.type !== "device.ready") throw new Error("expected device.ready");
+    expect(ready.hostFeatures).toContain("device.features");
+    expect(ready.hostFeatures?.includes("session.spawn.auto")).toBe(preferAutoSessionSpawn);
   });
 
   it("device.ready 带上这台电脑支持的 agent：没启用 Codex 就只有 pi", async () => {
@@ -4051,7 +5435,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       rolloutRoot: join(stateDir, "desktop-rollouts"),
     });
     // 桌面接入分档由 Host 下发给手机，且它变了就要主动重播：手机别的地方看不到它。
-    let attach: CodexDesktopAttach = { state: "closed", reason: "Codex 桌面版未打开可见窗口" };
+    let attach: CodexDesktopAttach = { state: "closed", reason: "Codex Desktop 未打开可见窗口" };
     host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir,
       reconnect: false, lan: false, codexDesktopLaunchable: true, codexDesktopStatus: () => attach });
     await host.start();
@@ -4068,7 +5452,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
 
     // 接入分档与进程目录是两件事：错误分档不会走 attach/detach，所以它需要单独的入口。
     // 手机状态页只读分档，会话列表只读目录，两者必须能各自单独更新。
-    attach = { state: "attached", reason: "已接入 Codex 桌面版 app-server" };
+    attach = { state: "attached", reason: "已接入 Codex Desktop app-server" };
     host.announceCodexDesktopStatus();
     expect(await nextReady()).toMatchObject({ type: "device.ready", agents: ["pi"], launchableAgents: ["pi", "codexDesktop"], codexDesktop: attach });
     host.attachCodexDesktopRuntime(desktop);
@@ -4651,6 +6035,47 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     expect(filtered.page.sessions.map(row => [row.sessionId, row.codexSection])).toEqual([["other-chat", "other"]]);
   });
 
+  it("keeps active sessions visible while marking an unsupported archived catalog incomplete", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-partial-agent-catalog-"));
+    relay = await startRelayLocal(stateDir);
+    const client: DshConnection = {
+      onNotification: undefined, onRequest: undefined, onExit: undefined,
+      request: vi.fn(async () => ({ sessions: [] })), notify: vi.fn(), stop: vi.fn(async () => {}),
+    };
+    const runtime = new DshRuntime(client, {
+      list: async () => [],
+      read: async id => ({ header: { id, cwd: stateDir!, createdAt: 1 }, events: [] }),
+      close: async () => {},
+    });
+    Object.defineProperty(runtime, "archivedCatalogSupported", { value: false });
+    const catalog = vi.spyOn(runtime, "catalog").mockImplementation(async archived => archived ? [] : [{
+      sessionId: "dsh:active", agentKind: "dsh", hostname: "fixture-host", cwd: stateDir!,
+      createdAt: 1, modifiedAt: 2, messageCount: 1, archived: false,
+    }]);
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir,
+      sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false, dshRuntime: runtime });
+    try {
+      await host.start();
+      device = await readyDeviceLocal({ host, relay });
+      sendRequest(device, { type: "session.list", protocolVersion: PROTOCOL_VERSION, requestId: "partial-catalog-list" });
+      await expect(device.receiveMessage()).resolves.toMatchObject({
+        type: "session.list.result", sessions: [expect.objectContaining({ sessionId: "dsh:active" })],
+      });
+      sendRequest(device, { type: "agent.state.request", protocolVersion: PROTOCOL_VERSION, requestId: "partial-catalog-state",
+        scope: "host", domains: ["catalog"] });
+      const state = await device.receiveMessage() as { domains: AgentStateDomainSnapshot[] };
+      const catalogState = state.domains.find(domain => domain.domain === "catalog")?.value as {
+        backends: Array<{ kind: string; complete: boolean; error?: string }>;
+        sessions: Array<{ sessionId: string }>;
+      };
+      expect(catalogState.sessions.map(session => session.sessionId)).toContain("dsh:active");
+      expect(catalogState.backends.find(backend => backend.kind === "dsh")).toMatchObject({
+        complete: false, error: "archived_catalog_unsupported",
+      });
+      expect(catalog.mock.calls).toEqual([[]]);
+    } finally { await runtime.stop(); }
+  });
+
   it("keeps terminal and desktop Codex identities separate over the device protocol", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-dual-codex-host-"));
     relay = await startRelayLocal(stateDir);
@@ -4725,20 +6150,29 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     }
   });
 
-  it.each(["codex", "codexDesktop"] as const)("new %s sessions complete homepage model reads and retries without reconnecting", async kind => {
+  // CODEX-DESKTOP-DRAFT-01: Both mobile launch APIs must keep the empty runtime
+  // usable without a native history row, including the first input on that ID.
+  it.each((["codex", "codexDesktop"] as const).flatMap(kind => [false, true].map(configured => ({ kind, configured }))))(
+    "pre-creates $kind over the device protocol (configured=$configured), syncs and sends on the same thread", async ({ kind, configured }) => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-desktop-new-home-"));
     relay = await startRelayLocal(stateDir);
-    const thread = { id: "desktop-new", cwd: "D:/work/demo", status: { type: "idle" }, turns: [] };
+    const thread = { id: "desktop-new", cwd: stateDir, status: { type: "idle" }, turns: [] };
     let created = false;
+    const request = vi.fn<(method: string, params?: unknown) => Promise<unknown>>(async (method) => {
+      if (method === "thread/loaded/list") return { data: created ? [thread.id] : [] };
+      if (method === "thread/start") { created = true; return { thread }; }
+      if (method === "thread/read" || method === "thread/resume") return { thread };
+      if (method === "thread/turns/list") throw new Error(
+        `thread ${thread.id} is not materialized yet; thread/turns/list is unavailable before first user message`,
+      );
+      if (method === "turn/start") return { turn: { id: "first", status: "inProgress" } };
+      if (method === "config/read") return { config: {} };
+      if (["model/list", "thread/list", "skills/list", "mcpServerStatus/list"].includes(method)) return { data: [] };
+      throw new Error(`unexpected Codex RPC: ${method}`);
+    });
     const desktop = new CodexRuntime({
-      server: { mode: kind === "codexDesktop" ? "desktop" : "owned", request: vi.fn(async (method: string) => {
-        if (method === "thread/loaded/list") return { data: created ? [thread.id] : [] };
-        if (method === "thread/start") { created = true; return { thread }; }
-        if (method === "thread/read" || method === "thread/resume") return { thread };
-        if (method === "config/read") return { config: {} };
-        if (["model/list", "thread/list", "thread/turns/list", "skills/list", "mcpServerStatus/list"].includes(method)) return { data: [] };
-        throw new Error(`unexpected desktop RPC: ${method}`);
-      }), notify: vi.fn(), stop: vi.fn(async () => {}) } as unknown as CodexAppServer,
+      server: { mode: kind === "codexDesktop" ? "desktop" : "owned", request, notify: vi.fn(),
+        stop: vi.fn(async () => {}) } as unknown as CodexAppServer,
       onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts"),
     });
     try {
@@ -4749,19 +6183,34 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       const connected = await readyDeviceCapturing({ host, relay });
       device = connected.device;
       expect(connected.ready).toMatchObject({ runtimes: [] });
-      const response = async (requestId: string): Promise<Record<string, unknown>> => {
-        for (let i = 0; i < 30; i += 1) {
+      const until = async (predicate: (message: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> => {
+        for (let i = 0; i < 40; i += 1) {
           const message = await device!.receiveMessage() as Record<string, unknown>;
-          if (message.requestId === requestId) return message;
+          expect(message.type).not.toBe("protocol.error");
+          if (predicate(message)) return message;
         }
-        throw new Error(`no response for ${requestId}`);
+        throw new Error("missing Codex device response");
       };
-      sendRequest(device, { type: "session.activate", protocolVersion: PROTOCOL_VERSION, requestId: "desktop-create",
-        target: { type: "new", agentKind: kind, cwd: thread.cwd } });
+      const response = (requestId: string) => until(message => message.requestId === requestId);
       const sessionId = kind === "codexDesktop" ? "codex-desktop:desktop-new" : "desktop-new";
       const runtimeId = desktop.runtimeIdFor(thread.id);
-      expect(await response("desktop-create")).toMatchObject({ type: "session.activated",
-        agentKind: kind, sessionId });
+      if (configured) {
+        sendRequest(device, { type: "session.configuration.read", protocolVersion: PROTOCOL_VERSION, requestId: "config", agentKind: kind, cwd: thread.cwd });
+        const config = await response("config");
+        const launch = { type: "session.launch", protocolVersion: PROTOCOL_VERSION, requestId: "launch",
+          launchId: "pre-create", agentKind: kind, cwd: thread.cwd, binding: config.binding, revision: config.revision, values: config.values,
+          spawnMode: "headless" };
+        sendRequest(device, launch);
+        expect(await until(message => message.requestId === "launch" && message.phase === "ready")).toMatchObject({ sessionId, agentKind: kind });
+        sendRequest(device, { ...launch, requestId: "retry" });
+        expect(await response("retry")).toMatchObject({ phase: "ready", sessionId });
+      } else {
+        sendRequest(device, { type: "session.activate", protocolVersion: PROTOCOL_VERSION, requestId: "desktop-create",
+          target: { type: "new", agentKind: kind, cwd: thread.cwd }, spawnMode: "headless" });
+        expect(await response("desktop-create")).toMatchObject({ type: "session.activated", agentKind: kind, sessionId });
+      }
+      expect(request.mock.calls.filter(([method]) => method === "thread/start")).toHaveLength(1);
+      expect(request.mock.calls.some(([method]) => method === "turn/start")).toBe(false);
       for (const requestId of ["desktop-first-read", "desktop-retry"]) {
         sendRequest(device, { type: "agent.state.request", protocolVersion: PROTOCOL_VERSION, requestId,
           scope: "agent", runtimeId, sessionId, ...(requestId === "desktop-retry" ? { agentKind: kind } : {}),
@@ -4779,8 +6228,77 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
         expect(domains.get("identity")?.value).toMatchObject({ runtimeId, sessionId, agentKind: kind });
         expect(domains.get("interactions")?.value).toEqual({});
       }
+      sendRequest(device, { type: "runtime.command", protocolVersion: PROTOCOL_VERSION, runtimeId, commandId: "sync-empty",
+        command: { type: "session.sync", sessionId, syncId: "empty", range: "preview" } });
+      expect(await until(message => (message.event as RuntimeEvent | undefined)?.type === "session.snapshot"))
+        .toMatchObject({ runtimeId, event: { syncId: "empty", sessionId, entries: [], source: { ready: true } } });
+      sendRequest(device, { type: "runtime.command", protocolVersion: PROTOCOL_VERSION, runtimeId, commandId: "first-send",
+        command: { type: "user_message", text: "fixture first message", messageId: "phone-1" } });
+      expect(await until(message => {
+        const event = message.event as RuntimeEvent | undefined;
+        return event?.type === "command.result" && event.commandId === "first-send" && event.status !== "pending";
+      })).toMatchObject({ runtimeId, event: { type: "command.result", ok: true, status: "success" } });
+      expect(request).toHaveBeenCalledWith("turn/start", expect.objectContaining({ threadId: thread.id }));
+      expect(request.mock.calls.filter(([method]) => method === "thread/start" || method === "thread/resume").map(([method]) => method))
+        .toEqual(["thread/start"]);
     } finally {
       await desktop.stop();
+    }
+  });
+
+  // MOBILE-SPAWN-COMPAT-01: exercise the released phone's unnegotiated TUI
+  // default over the encrypted link, including the durable configured path.
+  it("downgrades the legacy Codex TUI default without downgrading explicit requests", async () => {
+    const previousHead = process.env.ORBIS_CODEX_HEAD;
+    process.env.ORBIS_CODEX_HEAD = "0";
+    try {
+      const cwd = stateDir = await mkdtemp(join(tmpdir(), "orbis-legacy-codex-spawn-"));
+      relay = await startRelayLocal(cwd);
+      let starts = 0;
+      const request = vi.fn(async (method: string) => {
+        if (method === "model/list") return { data: [{ id: "gpt-5.5", displayName: "GPT-5.5", isDefault: true }] };
+        if (method === "config/read") return { config: {} };
+        if (method === "thread/start") return { model: "gpt-5.5", thread: { id: `legacy-thread-${++starts}`, cwd, turns: [] } };
+        if (method === "thread/turns/list") return { data: [] };
+        throw new Error(`unexpected ${method}`);
+      });
+      const codexRuntime = new CodexRuntime({ server: { request, notify: vi.fn() } as unknown as CodexAppServer,
+        onEvent: () => {}, rolloutRoot: join(cwd, "rollouts") });
+      host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret",
+        adminToken: "owner-secret", stateDir: cwd, reconnect: false, lan: false, codexRuntime });
+      await host.start();
+      const connected = await readyDeviceCapturing({ host, relay });
+      device = connected.device;
+      expect(connected.ready.hostFeatures).toEqual(expect.arrayContaining([DEVICE_FEATURE_EXPLICIT_TUI]));
+      const send = (msg: Record<string, unknown>) => sendRequest(connected.device, { protocolVersion: PROTOCOL_VERSION, ...msg });
+      const response = async (requestId: string, accept: (message: Record<string, unknown>) => boolean = () => true) => {
+        for (let i = 0; i < 30; i += 1) {
+          const message = await connected.device.receiveMessage() as Record<string, unknown>;
+          if (message.requestId === requestId && (message.type === "protocol.error" || accept(message))) return message;
+        }
+        throw new Error(`missing device response for ${requestId}`);
+      };
+      const activate = (requestId: string) => send({ type: "session.activate", requestId, spawnMode: "tui", target: { type: "new", agentKind: "codex", cwd } });
+      activate("legacy-activate");
+      expect(await response("legacy-activate")).toMatchObject({ type: "session.activated", sessionId: "legacy-thread-1", spawnMode: "headless" });
+      send({ type: "session.configuration.read", requestId: "config", agentKind: "codex", cwd });
+      const config = await response("config");
+      expect(config).toMatchObject({ type: "session.configuration.result" });
+      send({ type: "session.launch", requestId: "legacy-launch", launchId: "legacy-configured", agentKind: "codex", cwd,
+        binding: config.binding, revision: config.revision, values: config.values, spawnMode: "tui" });
+      expect(await response("legacy-launch", message => ["ready", "failed", "unknown", "absent"].includes(String(message.phase)))).toMatchObject({ phase: "ready", sessionId: "legacy-thread-2", spawnMode: "headless" });
+
+      send({ type: "device.features", features: [DEVICE_FEATURE_EXPLICIT_TUI] });
+      activate("explicit-activate");
+      expect(await response("explicit-activate")).toMatchObject({ type: "protocol.error", code: "spawn_failed" });
+      expect(starts).toBe(2);
+
+      await connected.rehandshake();
+      activate("rolled-back-app");
+      expect(await response("rolled-back-app")).toMatchObject({ type: "session.activated", sessionId: "legacy-thread-3", spawnMode: "headless" });
+      expect(starts).toBe(3);
+    } finally {
+      if (previousHead === undefined) delete process.env.ORBIS_CODEX_HEAD; else process.env.ORBIS_CODEX_HEAD = previousHead;
     }
   });
 
@@ -5142,7 +6660,7 @@ describe("Claude Code TUI 接线（ADR-0033）", () => {
       return await response.json() as Record<string, unknown>;
     };
     const hello = await post("/v1/claude/mods/hello", { type: "hello", instanceId: "tui-1", sessionId: "live-session", cwd: stateDir,
-      claudeVersion: "2.1.312", bridgeVersion: "4", interactive: true, configDir: config,
+      claudeVersion: "2.1.326", bridgeVersion: "4", interactive: true, configDir: config,
       capabilities: ["prompt.submit", "turn.abort", "session.append", "turn.start", "turn.complete", "turn.step.delta", "tool.call", "turn.step.identity", "agent.list"] });
     expect(hello).toMatchObject({ ok: true, runtimeId: "claude:live-session" });
     const generation = hello.generation as string;
@@ -5213,6 +6731,23 @@ describe("Claude Code TUI 接线（ADR-0033）", () => {
     expect(waiting).toMatchObject({ event: { metadata: { sessionGraphSync: true } } });
 
 
+    // CLAUDE-PERMISSION-01: the existing encrypted select/reply lane transports a scoped native mode update.
+    const modeReply = post("/v1/claude/hook", { hook_event_name: "PermissionRequest", session_id: "live-session",
+      cwd: stateDir, permission_mode: "default", tool_name: "Bash", tool_input: { command: "fixture-only-approval" } });
+    const approval = (await until(message => message.runtimeId === "claude:live-session" &&
+      (message.event as RuntimeEvent | undefined)?.type === "interaction.requested" &&
+      (message.event as Extract<RuntimeEvent, { type: "interaction.requested" }>).request.kind === "select", "Claude mode approval"))
+      .event as Extract<RuntimeEvent, { type: "interaction.requested" }>;
+    expect(approval.request).toMatchObject({ options: [{ value: "allow-once" }, { value: "allow-and-accept-edits" }, { value: "deny" }] });
+    device.sendPayload(Buffer.from(JSON.stringify({ type: "runtime.command", protocolVersion: PROTOCOL_VERSION, runtimeId: "claude:live-session",
+      commandId: "claude-mode-approval", command: { type: "interaction.respond", requestId: approval.request.requestId,
+        extensionId: approval.request.extensionId, response: { kind: "select", value: "allow-and-accept-edits" } } })));
+    expect(await modeReply).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow",
+      updatedPermissions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] } } });
+    const modeReceipt = await until(message => (message.event as { commandId?: string } | undefined)?.commandId === "claude-mode-approval" &&
+      (message.event as { status?: string }).status !== "pending", "Claude mode approval receipt");
+    expect(modeReceipt).toMatchObject({ event: { type: "command.result", ok: true, status: "success" } });
+
     // A refused bridge leaves a diagnostic instead of failing silently.
     expect(await post("/v1/claude/mods/hello", { type: "hello", instanceId: "old", sessionId: "old-session", cwd: stateDir,
       claudeVersion: "2.1.100", bridgeVersion: "4", interactive: true, capabilities: [] })).toMatchObject({ ok: false, error: "claude_version_too_old:2.1.287" });
@@ -5234,7 +6769,7 @@ describe("APNS-L18/L19 per-phone push routing", () => {
     directory = await mkdtemp(join(tmpdir(), "orbis-push-audit-"));
     relay = await createRelayServer({ port: 0, runtimeCredentials: ["runtime-secret"], adminToken: "owner-secret" });
     host = await HostService.create({ relayUrl: relay.url, credential: "runtime-secret", adminToken: "owner-secret",
-      stateDir: directory, reconnect: false, relayTransport: "ws", lan: false, probeIntervalMs: 20, log: line => logs.push(line) });
+      stateDir: directory, reconnect: false, lan: false, probeIntervalMs: 20, log: line => logs.push(line) });
     await host.start();
   };
   const pair = async () => {
@@ -5256,10 +6791,10 @@ describe("APNS-L18/L19 per-phone push routing", () => {
     await paired.device.openChannel("relay", paired.pskRoot, paired.payload.hostId, paired.payload.hostId);
     await until(paired.device, message => message.type === "device.path");
   };
-  const backend = async () => {
+  const backend = async (runtimeId = "runtime") => {
     const descriptor = host.loopback!.descriptor!;
     runtime = await TestRuntime.connect({ url: descriptor.url, token: descriptor.token,
-      metadata: { runtimeId: "runtime", sessionId: "session", name: "Synthetic Pi", cwd: directory, status: "idle" } });
+      metadata: { runtimeId, sessionId: "session", name: "Synthetic Pi", cwd: directory, status: "idle" } });
     await runtime.next();
   };
   const captureWake = () => {
@@ -5272,6 +6807,27 @@ describe("APNS-L18/L19 per-phone push routing", () => {
     await host?.stop(); await relay?.close();
     if (directory) await rm(directory, { recursive: true, force: true });
     runtime = undefined!; logs.length = 0;
+  });
+
+  it("does not send OpenCode APNs wake requests to devices without its handshake feature", async () => {
+    await setup();
+    const legacy = await pair(); await open(legacy);
+    const aware = await pair(); await open(aware);
+    aware.device.sendData(JSON.stringify({ type: "device.features", protocolVersion: PROTOCOL_VERSION, features: ["agent.opencode"] }));
+    await until(aware.device, message => message.type === "device.ready");
+    aware.device.sendData(JSON.stringify({ type: "session.history.capabilities.request", protocolVersion: PROTOCOL_VERSION, requestId: "history-enabled" }));
+    await until(aware.device, message => message.requestId === "history-enabled");
+    aware.device.sendData(JSON.stringify({ type: "session.history.interest", protocolVersion: PROTOCOL_VERSION,
+      requestId: "not-viewing", runtimeId: null, sessionId: null }));
+    expect(await until(aware.device, message => message.requestId === "not-viewing")).toMatchObject({ accepted: true });
+    const runtimeId = "opencode:synthetic-opencode";
+    await backend(runtimeId);
+    await until(aware.device, message => message.type === "runtime.online");
+    const wake = captureWake();
+    runtime.publish(1, { type: "interaction.requested", request: { runtimeId, requestId: "approval-opencode",
+      extensionId: "opencode.permission", kind: "confirm", title: "Continue?", expiresAt: Date.now() + 60_000 } });
+    await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(wake.mock.calls[0]![1]!.body as string)).toMatchObject({ category: "approval-requested", deviceIds: [aware.device.deviceId] });
   });
 
   it("wakes both a disconnected retained session and a never-connected phone", async () => {
