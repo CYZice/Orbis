@@ -828,7 +828,7 @@ ApplicationWindow {
     }
     onVisibleChanged: if (visible) { host.refreshRegistrationPolicy(); host.checkUpdatesIfStale() }
     onActiveChanged: if (active) host.checkUpdatesIfStale()
-    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 5) host.loadExtensions() }
+    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions() }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -1454,6 +1454,7 @@ ApplicationWindow {
                         Accessible.role: Accessible.PageTab
                         Accessible.name: pageTitle
                         Accessible.selected: window.page === pageIndex
+                        enabled: pageIndex !== 6 || host.bridgeReady
                         required property var modelData
                         required property int index
                         Layout.fillWidth: true; implicitHeight: 48
@@ -2279,7 +2280,7 @@ ApplicationWindow {
                                 ActionButton { text: "停用"; enabled: window.canEditAgent && window.selectedAgents.some(kind => window.agentEnabled(kind)) && !window.selectedAgents.some(kind => window.choiceFor(kind)); onClicked: host.setAgentsEnabled(window.selectedAgents, false) }
                                 SoftToolButton { symbol: "close"; Accessible.name: "取消多选"; onClicked: window.selectedAgents = [] }
                             }
-                            ActionButton { objectName: "openExtensionsShortcut"; text: "Skill 与 MCP"; symbol: "build"; enabled: host.bridgeReady; onClicked: window.selectPage(5) }
+                            ActionButton { objectName: "openExtensionsShortcut"; text: "Skill 与 MCP"; symbol: "build"; enabled: host.bridgeReady; onClicked: window.selectPage(6) }
                             ActionButton { text: "检查更新"; enabled: host.bridgeReady && !host.busy && window.activityKinds.indexOf("agents") < 0; loading: window.activityKinds.indexOf("agents") >= 0; onClicked: host.detectAgents(true) }
                             ActionButton { text: "全部更新到最新（" + window.batchAgentTargets().length + "）"; visible: window.batchAgentTargets().length > 0; enabled: window.canEditAgent; onClicked: window.showAgentBatch() }
                         }

@@ -327,7 +327,6 @@ export class DesktopRuntime {
     // DMG / portable installs have no installer hook. Registration runs in the background (HOST-PREP-04):
     // it may run four `claude` commands, and the desktop must not look frozen meanwhile.
     const enablement = await this.readAgentEnablement().catch(() => { this.log("无法读取 Agent 启用设置"); return null; });
-    const agentExtensions = await this.readExtensions().catch(() => { this.log("无法读取扩展设置"); return null; });
     this.#ensureClaudeIntegration(settings);
     this.#scheduleClaudeDetection();
     const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
@@ -338,7 +337,7 @@ export class DesktopRuntime {
     const kimi = await this.#kimiCodeConfig();
     return { kimiCodeSupported: !this.#qa, kimiCodeDefaultSource: kimi?.kimiCodeSource ?? "web",
       kimiDesktopSupported: !this.#qa && supportsKimiDesktop, hostId: identity.hostId, hostName: identity.hostName, hostPub: toBase64Url(identity.publicRaw), stateDir: resolve(this.#stateDir), devices, nodeVersion: process.version,
-      agentEnablement: enablement, ...(agentExtensions ? { agentExtensions } : {}), agentVersionRequirements,
+      agentEnablement: enablement, agentVersionRequirements,
       ...(!this.#qa && (process.platform === "darwin" || process.platform === "win32")
         ? { openCodeTuiTabsEnabled: await openCodeTuiTabsInstalled().catch(() => false) } : {}),
       agySetup: await this.agySetupInfo(),

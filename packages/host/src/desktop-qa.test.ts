@@ -121,15 +121,18 @@ describe("QA-ACT-02 isolated desktop bridge", () => {
     } finally { await runtime.close(); await relay.close(); }
   });
 
-  it("skips login environment and automatic global integration during initialization", async () => {
+  it("starts without reading extensions and skips global integration in QA", async () => {
     const { runtime } = await fixture();
     const login = vi.spyOn(loginEnvironment, "adoptLoginShellEnvironment");
     const windows = vi.spyOn(loginEnvironment, "adoptWindowsEnvironment");
+    const extensions = vi.spyOn(runtime, "readExtensions");
     const claude = vi.spyOn(runtime, "setClaudeIntegration");
     vi.spyOn(claudeInstallation, "findClaudeExecutable").mockResolvedValue(undefined);
     try {
       await expect(runtime.initialize({ claudeIntegrationEnabled: true })).resolves.toHaveProperty("hostId");
       expect(login).not.toHaveBeenCalled(); expect(windows).not.toHaveBeenCalled(); expect(claude).not.toHaveBeenCalled();
+      expect(extensions).not.toHaveBeenCalled();
+      await expect(runtime.readExtensions()).resolves.toHaveProperty("revision", 0);
       await expect(runtime.piCommand("install")).rejects.toThrow("QA Host");
       await expect(runtime.setPiIntegration(true)).rejects.toThrow("QA Host");
       await expect(runtime.setClaudeIntegration(true)).rejects.toThrow("QA Host");
