@@ -20,7 +20,6 @@ data class HostIdentity(
     val hostPub: String,
     /** base64url 的 pskRoot。 */
     val pskRoot: String,
-    val lanEndpoints: List<LanEndpoint> = emptyList(),
     val hostName: String? = null,
 )
 

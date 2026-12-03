@@ -55,6 +55,15 @@ internal fun RemoteState.appliedSessionState(runtimeId: String): SessionAppliedS
     return SessionAppliedState(epoch, conversation.sourceSeq, SessionBranchCursor(conversation.sourceHeadLeafId))
 }
 
+internal fun RemoteState.needsSessionRefreshOnOpen(runtime: RuntimeSummary): Boolean {
+    if (!runtime.sessionGraphSync) return false
+    val conversation = conversations[runtime.runtimeId]
+    if (conversation?.sourceEpoch != null) return appliedSessionState(runtime.runtimeId) == null
+    val leafId = runtime.sessionLeafId
+    return conversation?.hasLiveSnapshot != true || runtimeSessionViews[runtime.runtimeId]?.leafId != leafId ||
+        leafId != null && sessionGraphForRuntime(runtime.runtimeId)?.hasCompleteEntryChain(leafId) != true
+}
+
 /** Complete an unchanged or already superseded conditional response without replacing state. */
 internal fun RemoteState.completeUnchangedSessionSync(
     commandId: String,

@@ -1,6 +1,5 @@
 package com.orbising.orbis
 
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -18,7 +17,7 @@ class QrPairingTest {
     }
 
     @Test
-    fun `LAN addresses survive pairing and identity persistence including publicly numbered campus networks`() {
+    fun `pairing ignores legacy LAN addresses`() {
         val key = Crypto.toBase64Url(ByteArray(32) { 1 })
         val qr = parsePairingQrV2("""{
             "v":2,"relayUrl":"wss://relay.example.com","code":"PAIR1234",
@@ -26,13 +25,12 @@ class QrPairingTest {
             "lan":[{"host":"113.54.199.142","port":42130},{"host":"192.168.1.2","port":42130},
                    {"host":"bad/path","port":42130},{"host":"192.168.1.2","port":0}]
         }""")!!
-        val saved = HostIdentity(qr.hostId, qr.hostPub, key, lanEndpoints = qr.lan)
-        val restored = Json.decodeFromString<HostIdentity>(Json.encodeToString(saved))
-        assertEquals(listOf(LanEndpoint("113.54.199.142", 42130), LanEndpoint("192.168.1.2", 42130)), restored.lanEndpoints)
-        // Already-paired phones can still load their identity and then ask the Host for addresses.
-        assertEquals(emptyList<LanEndpoint>(), Json.decodeFromString<HostIdentity>(
-            """{"hostId":"host","hostPub":"$key","pskRoot":"$key"}""",
-        ).lanEndpoints)
+        assertEquals("host", qr.hostId)
+        assertEquals("wss://relay.example.com", qr.relayUrl)
+        val restored = Json { ignoreUnknownKeys = true }.decodeFromString<HostIdentity>(
+            """{"hostId":"host","hostPub":"$key","pskRoot":"$key","lanEndpoints":[{"host":"192.168.1.2","port":42130}]}""",
+        )
+        assertEquals(key, restored.pskRoot)
     }
 
     // 手动输入是粘贴整段载荷，常见尾随换行和首尾空格，必须与扫码等价。

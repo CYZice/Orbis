@@ -14,9 +14,7 @@ import org.junit.Test
 class PublishedHostNegotiationTest {
     @Test fun installedCompatibleHostKeepsTasksOverRelay18() = verify("relay", "compatible", 18)
     @Test fun installedCompatibleHostKeepsTasksOverRelay19() = verify("relay", "compatible", 19)
-    @Test fun installedCompatibleHostKeepsTasksOverLan() = verify("lan", "compatible", 19)
     @Test fun strictReleased18KeepsCommandsAndFilesOverRelay19() = verify("relay", "strict18", 19)
-    @Test fun strictReleased18FallsBackOnLan() = verify("lan", "strict18", 18)
     @Test fun strict19PositiveControl() = verify("relay", "strict19", 19)
     @Test fun sameClientRenegotiatesAfterHostUpgradeAndRollback() = verify("relay", "strict18", 18, reconnect = true)
 
@@ -45,8 +43,7 @@ class PublishedHostNegotiationTest {
             client.connect(DeviceCredential("ws://127.0.0.1:$port", "phone", "synthetic-credential"),
                 onMessage = { text, channel -> if (channel != null) messages.add(text) },
                 onBinaryMessage = { chunks.add(it) }, onOpen = {}, onClosed = {},
-                e2eOptions = E2eConnectOptions("host", "phone", X25519KeyPair.generate(), pskRoot = ByteArray(32) { (it + 7).toByte() },
-                    lanEndpoints = if (path == "lan") listOf(LanEndpoint("127.0.0.1", port)) else emptyList()))
+                e2eOptions = E2eConnectOptions("host", "phone", X25519KeyPair.generate(), pskRoot = ByteArray(32) { (it + 7).toByte() }))
             val versions = if (reconnect) listOf(18, 19, 18) else listOf(if (host == "strict18") 18 else 19)
             for ((generation, version) in versions.withIndex()) {
                 if (generation > 0) instruction("reconnect")

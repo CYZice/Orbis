@@ -102,7 +102,6 @@ data class PairingQrV2(
     val hostPub: String,
     val psk: String,
     val exp: Long,
-    val lan: List<LanEndpoint> = emptyList(),
 )
 
 internal fun parsePairingQrV2(raw: String): PairingQrV2? {
@@ -124,7 +123,6 @@ internal fun parsePairingQrV2(raw: String): PairingQrV2? {
         hostPub = payload.hostPub,
         psk = payload.psk,
         exp = payload.exp,
-        lan = payload.lan.filter { it.url() != null }.distinct().take(16),
     )
 }
 
@@ -138,7 +136,6 @@ private data class PairingQrV2Payload(
     val hostPub: String,
     val psk: String,
     val exp: Long,
-    val lan: List<LanEndpoint> = emptyList(),
 )
 
 /** Returns the rejection reason, or null once the payload started pairing. */

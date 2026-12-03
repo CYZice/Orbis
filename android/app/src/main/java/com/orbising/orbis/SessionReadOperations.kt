@@ -365,12 +365,14 @@ internal fun RemoteState.applyFirstSessionPage(operationId: String, loaded: Sess
     var next = finishHistoryRead(operationId, SessionReadPhase.SUCCEEDED).copy(sessionGraphs = sessionGraphs + (graphKey to graph),
         sessions = sessions + (catalogId to (sessions[catalogId] ?: SessionCatalogEntry(catalogId))
             .withHistoryCache(runtimes[operation.historyKey]?.hostname)))
-    next = if (operation.historyKey.startsWith("offline:")) {
-        val branch = buildSessionPath(graph.entries, graph.cursor.leafId)
-        next.copy(sessionHistory = next.sessionHistory + (operation.historyKey to SessionHistoryState(operation.sessionId,
-            graph.cursor.leafId, branch.firstOrNull()?.entryId, branch.firstOrNull()?.parentId != null)))
-    } else next.seedCachedSessionView(operation.historyKey, graph, cachedFirstPage = true)
-    return next
+    return if (operation.historyKey.startsWith("offline:")) next.seedOfflineHistory(operation.sessionId, graph)
+    else next.seedCachedSessionView(operation.historyKey, graph, cachedFirstPage = true)
+}
+
+internal fun RemoteState.seedOfflineHistory(sessionId: String, graph: SessionGraph): RemoteState {
+    val oldest = buildSessionPath(graph.entries, graph.cursor.leafId).firstOrNull()
+    val history = SessionHistoryState(sessionId, graph.cursor.leafId, oldest?.entryId, oldest?.parentId != null)
+    return copy(sessionHistory = sessionHistory + ("offline:$sessionId" to history))
 }
 
 internal fun RemoteState.observeCatchupCoverage(operationId: String, completedRange: PendingSessionSync?, gap: SessionSyncGap?,

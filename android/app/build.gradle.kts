@@ -44,8 +44,8 @@ android {
         applicationId = "com.orbising.orbis"
         minSdk = 26
         targetSdk = 35
-        versionCode = 71
-        versionName = "0.1.70"
+        versionCode = 72
+        versionName = "0.1.71"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // QA 构建用独立包名：与手机上的发布版共存，装测试包不会顶掉发布版。
         // 只有显式传 -PorbisQaBuild=true 时生效，日常与发版构建完全不变。
@@ -109,7 +109,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
 
     // 桌面单测与设备测试共用同一份夹具：两个源集互相看不见对方，各存一份拷贝必然漂移。
     sourceSets {

@@ -143,13 +143,8 @@ internal class HostConnection(
     initial: HostPairing,
     private val stores: HostStores,
     private val deviceKeyPair: () -> X25519KeyPair,
-    /** Reports refreshed LAN endpoints so the pairing store keeps the current address. */
-    private val onPairingUpdated: (HostPairing) -> Unit,
 ) {
-    /** The pairing this connection speaks for. LAN endpoints can change; the hostId cannot. */
-    @Volatile
-    var pairing: HostPairing = initial
-        private set
+    val pairing: HostPairing = initial
 
     val hostId: String get() = pairing.hostId
     private val relay = RelayClient()
@@ -761,9 +756,8 @@ internal class HostConnection(
 
     init {
         startupJob = scope.launch {
-            configuredLaunchJournal.awaitLoaded()
-            // Hydrate before connecting so a late disk result cannot overwrite a live catalog.
-            // Cancellation/shutdown must also prevent a slow read from opening a new socket.
+            if (!shouldConnect) return@launch
+            connect(device)
             val restored = loadHostCache {
                 val cached = RemoteState(hostId = pairing.hostId,
                     sessions = sessionCatalogStore.load(device, pairing.hostId).associateBy(SessionCatalogEntry::sessionId),
@@ -772,7 +766,6 @@ internal class HostConnection(
                         .filter { it.hostId == pairing.hostId || it.hostId == null && it.transferRuntimeId == pairing.hostId }
                         .associateBy(ArtifactDownload::taskId),
                     uploads = artifactUploadStore.load().filter { it.hostId == pairing.hostId }.associateBy(UploadTask::taskId))
-                // V17: restore waiting copies before the connection's automatic resume runs.
                 draftStore.restoreWaiting()
                 lastSessionToRestore = lastSessionStore.load(pairing.hostId)
                 cached
@@ -781,18 +774,21 @@ internal class HostConnection(
             // SC106: every journal change reconciles warnings that wait on it. Started after
             // construction (the cache load above resumes on a later dispatch).
             launchJournalJob = scope.launch(Dispatchers.Default) { configuredLaunchJournal.changes.collect { updateState { it } } }
-            updateState { current -> current.copy(sessions = restored.sessions + current.sessions,
-                downloads = restored.downloads + current.downloads, uploads = restored.uploads + current.uploads,
-                lastDownloadBrowserPath = restored.lastDownloadBrowserPath) }
-            cacheReady = true
+            relayStateLock.withLock {
+                updateState { current ->
+                    current.copy(
+                        sessions = restored.sessions + current.sessions,
+                        downloads = restored.downloads + current.downloads,
+                        uploads = restored.uploads + current.uploads,
+                        lastDownloadBrowserPath = current.lastDownloadBrowserPath ?: restored.lastDownloadBrowserPath,
+                    ).also { cacheReady = true }
+                }
+                autoResumeDownloads()
+            }
             scheduleSessionCatalogSave()
-            // Warm only a few local previews. This is deliberately independent from the network
-            // connection: a cold chat entry can render from SQLite while the Host is still
-            // completing its handshake and source reconciliation.
             scope.launch(Dispatchers.IO) {
                 warmCachedSessionGraphs(device, restored.sessions.values.toList(), lastSessionToRestore?.sessionId)
             }
-            connect(device)
         }
         // 掉线重连 / APP 重启后回到上次打开的会话（spec 第 16 行、§14 B7）。
         // 放在状态流上而不是消息处理里：恢复要在「Runtime 目录已就绪」之后才可能成功，
@@ -803,7 +799,7 @@ internal class HostConnection(
                     historyJobs.filterKeys { mutableState.value.historyReads[it]?.phase?.active != true }.values.toList()
                 }
                 abandoned.forEach(Job::cancel)
-                if (!lastSessionRestorer.settled && current.connection == RelayConnection.ONLINE) {
+                if (cacheReady && !lastSessionRestorer.settled) {
                     maybeRestoreLastSession(current)
                 }
             }
@@ -858,6 +854,10 @@ internal class HostConnection(
             refreshHostModel()
             return
         }
+        scheduleCatalogFallback()
+    }
+
+    private fun scheduleCatalogFallback() {
         if (catalogFallbackJob?.isActive == true) return
         val connectionGeneration = generation
         val paired = device
@@ -1868,17 +1868,14 @@ internal class HostConnection(
             runtime = candidate
             conversation = candidateConversation
             graph = candidateGraph
-            needsSessionRefresh = candidate?.sessionGraphSync == true &&
-                (candidateConversation?.hasLiveSnapshot != true ||
-                    latest.runtimeSessionViews[runtimeId]?.leafId != candidate.sessionLeafId ||
-                    candidate.sessionLeafId != null && candidateGraph?.hasCompleteEntryChain(candidate.sessionLeafId) != true ||
-                    candidateConversation?.sourceEpoch != null && latest.appliedSessionState(candidate.runtimeId) == null)
+            needsSessionRefresh = candidate != null && latest.needsSessionRefreshOnOpen(candidate)
             // ADR-0049 §6.8: changing pages revokes the launch's navigation ownership, not its request.
             detachConfiguredLaunchSelection(latest)
             val selected = latest.stopFollowingLaunch().cancelForegroundSessionSyncs(runtimeId).let {
                 if (it.selectedRuntimeId != runtimeId) it.clearInteractionOutcome(it.selectedRuntimeId) else it
             }
-            val cached = if (runtimeId != null && candidateGraph != null && candidateGraph.entries.isNotEmpty())
+            val cached = if (runtimeId != null && candidateGraph != null && candidateGraph.entries.isNotEmpty() &&
+                latest.appliedSessionState(runtimeId) == null)
                 selected.seedCachedSessionView(runtimeId, candidateGraph, cachedFirstPage = true)
             else selected
             cached.copy(
@@ -1898,7 +1895,7 @@ internal class HostConnection(
                 // 主动退回列表：不要把用户再拽回会话里。
                 lastSessionStore.clear(pairing.hostId)
             } else {
-                lastSessionStore.save(pairing.hostId, pairedDevice.deviceId, runtimeId, runtime?.sessionId)
+                lastSessionStore.save(pairing.hostId, pairedDevice.deviceId, runtimeId, runtime?.directorySessionId)
             }
         }
         runtime?.takeIf(RuntimeSummary::sessionGraphSync)?.let { selected ->
@@ -2000,7 +1997,9 @@ internal class HostConnection(
             updateState { it.copy(selectedOfflineSessionId = null) }
             return
         }
-        val runtime = current.runtimes.values.firstOrNull { it.sessionId == sessionId }
+        val runtime = current.runtimes.values.firstOrNull {
+            current.connection == RelayConnection.ONLINE && (it.sessionId == sessionId || it.codexCatalogId == sessionId)
+        }
         if (runtime != null) {
             // The directory can arrive between the restoration decision and opening its cache.
             if (restoringLastSession) selectRuntime(runtime.runtimeId)
@@ -2011,6 +2010,7 @@ internal class HostConnection(
             updateState { it.sessionFailure(sessionId, L10n.tr("该会话没有可用的本地历史缓存")) }
             return
         }
+        var reusedFirstPage = false
         updateState { latest ->
             detachConfiguredLaunchSelection(latest)
             latest.stopFollowingLaunch().cancelForegroundSessionSyncs(null).copy(
@@ -2018,8 +2018,13 @@ internal class HostConnection(
                 activatedSessionToOpen = null,
                 selectedRuntimeId = null,
                 selectedOfflineSessionId = sessionId,
-            )
+            ).let { selected ->
+                val graph = selected.sessionGraphForSession(sessionId)
+                reusedFirstPage = graph != null && graph.cursor.leafId?.let(graph.entries::containsKey) == true
+                if (reusedFirstPage && graph != null) selected.seedOfflineHistory(sessionId, graph) else selected
+            }
         }
+        if (reusedFirstPage) return
         val pairedDevice = device ?: return
         scope.launch(Dispatchers.IO) {
             loadCachedSessionGraph(pairedDevice, sessionId)
@@ -3342,6 +3347,17 @@ internal class HostConnection(
         val currentGeneration = ++generation
         browserPreview.resetConnection()
         val filteredReady = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        // device.ready and the transport readiness callback can arrive in either order.
+        var pendingConnectedStartup = false
+        fun finishConnectedStartup() {
+            val current = mutableState.value
+            if (!pendingConnectedStartup || current.connection != RelayConnection.ONLINE || !current.e2eReady) return
+            pendingConnectedStartup = false
+            refreshHostModel()
+            scheduleCatalogFallback()
+            current.runtimes.keys.forEach { refreshAgentModel(it) }
+            autoResumeDownloads()
+        }
         var stopReconnectOnClose = false
         // Relay closes immediately after protocol.error; the async reducer may run after onClosed.
         val protocolVersionMismatch = AtomicBoolean(false)
@@ -3765,26 +3781,12 @@ internal class HostConnection(
                         sharedSessionContent.clear()
                         preferCompactState = true
                         preferDeltaState = true
-                        val application = application
-                        val packageInfo = application.packageManager.getPackageInfo(application.packageName, 0)
-                        val appVersion = packageInfo.versionName
-                        if (!appVersion.isNullOrBlank()) {
-                            relay.sendDeviceMessage(buildJsonObject {
-                                put("type", "device.version.report")
-                                put("protocolVersion", PROTOCOL_VERSION)
-                                put("version", appVersion)
-                                put("versionCode", androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(packageInfo).toInt())
-                            })
-                        }
                     }
-                    if (deviceReadyArrived && currentGeneration == generation &&
-                        mutableState.value.sessionListRequests.isEmpty()
-                    ) {
-                        refreshSessions()
-                        // 诊断目录只在连接建立时读一次：它是目录，不是需要跟帧的东西。
-                        refreshHostModel()
-                        mutableState.value.runtimes.keys.forEach { refreshAgentModel(it) }
-                        autoResumeDownloads()
+                    if (deviceReadyArrived) relayStateLock.withLock {
+                        if (currentGeneration == generation) {
+                            pendingConnectedStartup = true
+                            finishConnectedStartup()
+                        }
                     }
                     if (archiveChanged && currentGeneration == generation && interactiveChannel != null) {
                         refreshSessions()
@@ -3807,14 +3809,6 @@ internal class HostConnection(
             }
         }
         updateState { it.copy(connection = RelayConnection.CONNECTING, pairingFailure = null) }
-        relay.onLanEndpointsChanged = { endpoints ->
-            if (currentGeneration == generation && pairing.lanEndpoints != endpoints) {
-                // LAN addresses move when the Host restarts; a live connection keeps using the old
-                // one until it falls back, so the store is the only place that must stay current.
-                pairing = pairing.copy(lanEndpoints = endpoints)
-                onPairingUpdated(pairing)
-            }
-        }
         // device.path（spec §14 B4）：Host 宣布当前路径，侧栏状态随它更新。
         relay.onPathChanged = { path, rttMs ->
             scope.launch {
@@ -3853,18 +3847,12 @@ internal class HostConnection(
                             sessionListError = if (ready) null else current.sessionListError,
                         ).let { if (ready) it.ledgerOpenConnection() else it }
                     }
+                    if (ready) finishConnectedStartup()
                 }
                 if (ready) {
                     if (!mutableState.value.agentDial.synchronized) refreshAgentEnablement()
                     if (mutableState.value.agentExtensions.available && mutableState.value.agentExtensions.snapshot == null && mutableState.value.agentExtensions.requestId == null) refreshAgentExtensions()
                     flushReadySends()
-                    autoResumeDownloads()
-                    // device.ready can be reduced before the handshake flips e2eReady (device order:
-                    // device.ready, then e2e.hs.confirmed). That first path returns early because the
-                    // model read needs an encrypted channel, so the committed-model read has to be
-                    // retried here instead of waiting for a resumed 15s reconcile tick.
-                    refreshHostModel()
-                    mutableState.value.runtimes.keys.forEach { runtimeId -> refreshAgentModel(runtimeId) }
                 }
             }
         }
@@ -4146,6 +4134,7 @@ internal class HostConnection(
     }
 
     private fun scheduleSessionCatalogSave() {
+        if (!cacheReady) return
         val pairedDevice = device
         scope.launch(Dispatchers.IO) {
             catalogWriteLock.withLock {
@@ -4282,36 +4271,32 @@ internal class HostConnection(
     }
 
     /**
-     * Preloads only local data for the last and most recently changed sessions. No remote sync is
-     * started here; the normal selected-Runtime path still owns source reconciliation.
+     * Preloads local previews for recent sessions other than the chat being restored.
+     * The selected runtime still owns source reconciliation.
      */
     private suspend fun warmCachedSessionGraphs(
         pairedDevice: DeviceCredential,
         catalog: List<SessionCatalogEntry>,
         lastSessionId: String?,
     ) {
-        val byId = catalog.associateBy(SessionCatalogEntry::sessionId)
-        val candidates = buildList {
-            lastSessionId?.let { byId[it] ?: SessionCatalogEntry(it) }?.let(::add)
-            catalog.asSequence()
-                .filter { it.hasHistoryCache || it.sessionId == lastSessionId }
-                .sortedByDescending { it.recencyAt ?: it.modifiedAt }
-                .forEach { entry -> if (none { it.sessionId == entry.sessionId }) add(entry) }
-        }.take(SESSION_CACHE_WARM_LIMIT)
+        // The selected/restored chat has its own first-page read.
+        val candidates = catalog.asSequence()
+            .filter { it.hasHistoryCache && it.sessionId != lastSessionId }
+            .sortedByDescending { it.recencyAt ?: it.modifiedAt }
+            .take(SESSION_CACHE_WARM_LIMIT)
         for (entry in candidates) {
             if (device != pairedDevice || !shouldConnect) return
+            if (mutableState.value.sessionGraphForSession(entry.sessionId) != null) continue
             runCatching {
-                prepareSessionCache(pairedDevice, entry.sessionId, entry.agentKind)
-                val graph = readLocalGraph(pairedDevice, entry.sessionId) ?: return@runCatching
+                if (prepareSessionCache(pairedDevice, entry.sessionId, entry.agentKind)) return@runCatching
+                val graph = readLocalGraph(pairedDevice, entry.sessionId)?.takeIf { it.entries.isNotEmpty() }
+                    ?: return@runCatching
                 updateState { current ->
-                    if (device != pairedDevice) current else {
-                        val next = current.copy(
-                            sessionGraphs = current.sessionGraphs + (entry.sessionId to graph),
-                            sessions = current.sessions + (entry.sessionId to
-                                (current.sessions[entry.sessionId] ?: entry).withHistoryCache(current.sessions[entry.sessionId]?.hostname)),
-                        )
+                    if (device != pairedDevice || current.sessionGraphForSession(entry.sessionId) != null ||
+                        current.sessions[entry.sessionId]?.hasHistoryCache != true) current else {
+                        val next = current.copy(sessionGraphs = current.sessionGraphs + (entry.sessionId to graph))
                         val selected = next.selectedRuntimeId?.let(next.runtimes::get)
-                            ?.takeIf { it.sessionId == entry.sessionId }
+                            ?.takeIf { it.directorySessionId == entry.sessionId }
                         if (selected != null && next.conversations[selected.runtimeId]?.hasLiveSnapshot != true)
                             next.seedCachedSessionView(selected.runtimeId, graph, cachedFirstPage = true)
                         else next
@@ -4555,20 +4540,11 @@ internal class HostConnection(
             val runtime = mutableState.value.runtimes[requested.runtimeId]?.takeIf { it.sessionId == requested.sessionId && it.codexCatalogId == requested.codexCatalogId }
                 ?: continue
             val sessionId = runtime.sessionId ?: continue
-            if (runtime.runtimeId != mutableState.value.selectedRuntimeId) {
-                continue
-            }
-            prepareSessionCache(pairedDevice, sessionId, runtime.agentKind, runtime.codexCatalogId)
             val initial = mutableState.value
-            // A trusted baseline needs a source check, not another local decrypt/projection pass.
-            val conditional = initial.requestedSessionRecovery(runtime.runtimeId, generation, UUID.randomUUID().toString())
-                ?.takeIf { it.knownState != null }
-            if (conditional != null) {
-                sendSessionSync(pairedDevice, newSessionSyncCommandId(), conditional)
-                continue
-            }
-            if (initial.conversations[runtime.runtimeId]?.hasLiveSnapshot != true ||
-                initial.runtimeSessionViews[runtime.runtimeId]?.leafId != runtime.sessionLeafId) {
+            if (runtime.runtimeId != initial.selectedRuntimeId) continue
+            if (initial.appliedSessionState(runtime.runtimeId) == null &&
+                (initial.conversations[runtime.runtimeId]?.hasLiveSnapshot != true ||
+                    initial.runtimeSessionViews[runtime.runtimeId]?.leafId != runtime.sessionLeafId)) {
                 var acceptance = SessionReadAcceptance()
                 updateState { it.beginSessionRead(runtime.runtimeId, SessionReadKind.FIRST_PAGE,
                     UUID.randomUUID().toString()).also { start -> acceptance = start.acceptance }.state }
@@ -4933,7 +4909,6 @@ internal class HostConnection(
             deviceId = credential.deviceId,
             deviceKeyPair = deviceKeyPair(),
             pskRoot = pskRoot,
-            lanEndpoints = pairing.lanEndpoints,
         )
     }
 
@@ -4954,9 +4929,9 @@ internal class HostConnection(
     }
 
     private fun autoResumeDownloads() {
-        if (mutableState.value.connection != RelayConnection.ONLINE) return
-        val hostId = mutableState.value.hostId ?: return
-        val resumable = mutableState.value.downloads.values.filter { task ->
+        val current = mutableState.value
+        if (!cacheReady || !current.e2eReady || current.connection != RelayConnection.ONLINE) return
+        val resumable = current.downloads.values.filter { task ->
             task.status in setOf("paused", "queued", "downloading") &&
                 task.commandId == null &&
                 (task.sourcePath != null || task.sourceArtifactId != null)

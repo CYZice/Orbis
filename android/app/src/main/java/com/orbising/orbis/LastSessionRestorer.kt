@@ -22,19 +22,20 @@ internal class LastSessionRestorer {
             cancel()
             return null
         }
-        if (state.connection != RelayConnection.ONLINE) return null
         if (state.selectedRuntimeId != null || state.selectedOfflineSessionId != restoredHistorySessionId) {
             cancel()
             return null
         }
-        val runtime = saved.sessionId?.let { sessionId ->
-            state.runtimes.values.firstOrNull { it.sessionId == sessionId }
-        } ?: state.runtimes[saved.runtimeId]?.takeIf {
-            saved.sessionId == null || it.sessionId == null || it.sessionId == saved.sessionId
-        }
-        if (runtime != null) {
-            cancel()
-            return LastSessionRestoreTarget.Runtime(runtime.runtimeId)
+        if (state.connection == RelayConnection.ONLINE) {
+            val runtime = saved.sessionId?.let { sessionId ->
+                state.runtimes.values.firstOrNull { it.sessionId == sessionId || it.codexCatalogId == sessionId }
+            } ?: state.runtimes[saved.runtimeId]?.takeIf {
+                saved.sessionId == null || it.sessionId == null
+            }
+            if (runtime != null) {
+                cancel()
+                return LastSessionRestoreTarget.Runtime(runtime.runtimeId)
+            }
         }
         if (restoredHistorySessionId != null) return null
         val sessionId = saved.sessionId?.takeIf { state.sessions[it]?.hasHistoryCache == true } ?: return null

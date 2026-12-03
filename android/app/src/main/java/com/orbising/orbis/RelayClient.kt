@@ -5,7 +5,6 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -19,7 +18,6 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -112,7 +110,6 @@ data class E2eConnectOptions(
     val pskRoot: ByteArray? = null,
     val pairingSession: DevicePairingSession? = null,
     val onPairAccepted: (() -> Unit)? = null,
-    val lanEndpoints: List<LanEndpoint> = emptyList(),
 ) {
     init {
         require((pskRoot != null) xor (pairingSession != null)) {
@@ -160,10 +157,7 @@ class RelayClient internal constructor(
         retirement = reconnectScope.launch { previous?.join(); socket.cancelAndJoin() }
     }
     private val reconnectScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var relayReconnect: Job? = null
-    @Volatile private var lan: LanTransport? = null
-    @Volatile private var lanEndpoints: List<LanEndpoint> = emptyList()
-    var onLanEndpointsChanged: ((List<LanEndpoint>) -> Unit)? = null
+    private var relayOpenJob: Job? = null
 
     /**
      * 事件轨迹环形缓冲（诊断面板用）。
@@ -178,18 +172,10 @@ class RelayClient internal constructor(
     @Volatile
     private var e2e: E2eSession? = null
 
-    /** 当前生效的出站路径（Host 通过 device.path 单方面宣布，spec §6.2）。null = 未知，默认走 Relay。 */
-    @Volatile
-    var activePath: String? = null
-        private set
-
-    /** 所有路径解密后的明文汇入同一个消息泵。第二个参数是信封上的逻辑 channel。 */
-    private var messageSink: ((String, String?) -> Unit)? = null
-
     /**
      * 二进制载荷泵（`bin` 帧解密后的裸字节，例如 artifact 分片）。
      *
-     * 与 [messageSink] 分开是因为两者在收端要做的事不同：文本是 JSON 业务消息，
+     * 文本是 JSON 业务消息，
      * 字节是分片——把它们混成一条通道，分片就会被当 JSON 解读。
      */
     private var binarySink: ((ByteArray) -> Unit)? = null
@@ -208,7 +194,7 @@ class RelayClient internal constructor(
     /** 加密通道此刻是否可用（HS 走完、可以收发 data 帧）。 */
     fun hasE2eChannel(): Boolean {
         val state = e2e ?: return false
-        return synchronized(state.lock) { state.bootstrapReady } || lan?.isReady == true
+        return synchronized(state.lock) { state.bootstrapReady }
     }
 
     suspend fun pair(relayUrl: String, code: String, deviceName: String): DeviceCredential = withContext(Dispatchers.IO) {
@@ -316,9 +302,7 @@ class RelayClient internal constructor(
             )
             val connection = E2eSession(e2eOptions)
             e2e = connection
-            messageSink = onMessage
             binarySink = onBinaryMessage
-            updateLanEndpoints(e2eOptions.lanEndpoints)
             var relayAuthenticated = false
             var retryingAuthentication = false
             lateinit var openRelay: () -> Unit
@@ -330,25 +314,10 @@ class RelayClient internal constructor(
                     connection.handshake = null
                     connection.bootstrapReady = false; connection.importChannel = null; connection.allowsFilePreview = false; connection.allowsNativeFilePreview = false
                 }
-                if (activePath != "lan") activePath = null
-                notifyE2eState(hasE2eChannel())
-                if (lanEndpoints.isNotEmpty() && connection.options.pskRoot != null) {
-                    // LAN has an independent lifetime: even a failed initial Relay dial must not cancel it.
-                    relayReconnect?.cancel()
-                    relayReconnect = reconnectScope.launch {
-                        delay(2_000)
-                        val retired = synchronized(relayLock) { retirement }
-                        retired?.join()
-                        synchronized(relayLock) {
-                            if (e2e === connection && webSocket == null) openRelay()
-                        }
-                    }
-                } else {
-                    e2e = null
-                    messageSink = null
-                    binarySink = null
-                    onClosed(reason)
-                }
+                e2e = null
+                binarySink = null
+                notifyE2eState(false)
+                onClosed(reason)
             }
             val listener = object : RelaySocketListener {
                 /**
@@ -472,7 +441,7 @@ class RelayClient internal constructor(
                 if (e2e === connection) {
                     val retired = retirement
                     if (retired != null && !retired.isCompleted) {
-                        relayReconnect = reconnectScope.launch {
+                        relayOpenJob = reconnectScope.launch {
                             retired.join()
                             synchronized(relayLock) {
                                 if (e2e === connection && webSocket == null) openRelay()
@@ -490,60 +459,15 @@ class RelayClient internal constructor(
         }
     }
 
-    private fun updateLanEndpoints(endpoints: List<LanEndpoint>) {
-        val state = e2e ?: return
-        val psk = state.options.pskRoot ?: return
-        val valid = endpoints.filter { it.url() != null }.distinct().take(16)
-        if (valid == lanEndpoints) return
-        lanEndpoints = valid
-        val old = lan
-        lan = null
-        old?.close()
-        onLanEndpointsChanged?.invoke(valid)
-        if (valid.isEmpty()) return
-        val transport = LanTransport(
-            http = http.newBuilder().connectTimeout(3, TimeUnit.SECONDS).pingInterval(10, TimeUnit.SECONDS).build(),
-            endpoints = valid, hostId = state.options.hostId, deviceId = state.options.deviceId, pskRoot = psk,
-            onPlaintext = { text, channel ->
-                if (e2e === state && !handlePathControl(text)) messageSink?.invoke(text, channel)
-            },
-            onBinary = { bytes -> if (e2e === state) binarySink?.invoke(bytes) },
-            onReady = { if (e2e === state) notifyE2eState(true) },
-            onDown = {
-                if (e2e === state) {
-                    if (activePath == "lan") activePath = null
-                    notifyE2eState(hasE2eChannel())
-                }
-            },
-            trace = ::trace,
-        )
-        lan = transport
-        transport.start()
-    }
-
-    /**
-     * 路径控制消息（spec §6.2）：device.path 路径宣布与 LAN 地址更新。
-     * 返回 true 表示已消化，不进业务消息泵。
-     */
     private fun handlePathControl(text: String): Boolean {
         val message = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return false
         when (message["type"]?.jsonPrimitive?.contentOrNull) {
-            "host.lan" -> {
-                // This method only receives authenticated data envelopes, never Relay plaintext.
-                if (supportedProtocolVersion(message["protocolVersion"]) != null) {
-                    val endpoints = message["endpoints"]?.let {
-                        runCatching { E2eJson.json.decodeFromJsonElement<List<LanEndpoint>>(it) }.getOrNull()
-                    }
-                    if (endpoints != null) updateLanEndpoints(endpoints)
-                }
-                return true
-            }
+            "host.lan" -> return true
             "device.path" -> {
                 val path = message["path"]?.jsonPrimitive?.contentOrNull ?: return true
-                if (path != "lan" && path != "relay") return true
+                if (path != "relay") return true
                 if (supportedProtocolVersion(message["protocolVersion"]) == null) return true
                 val rttMs = message["rttMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-                activePath = path
                 onPathChanged?.invoke(path, rttMs)
                 trace("path.announced path=$path rttMs=${rttMs ?: "<none>"}")
                 return true
@@ -631,17 +555,13 @@ class RelayClient internal constructor(
     fun sendUploadChunk(runtimeId: String, uploadId: String, offset: Long, data: ByteArray, importChannel: Any? = null): Boolean {
         return synchronized(relayLock) {
         val state = e2e ?: return false
-        val direct = lan
-        val useLan = activePath == "lan" && direct?.isReady == true
-        val version = if (useLan) direct!!.protocolVersion else state.hostProtocolVersion
-        val frame = runCatching { encodeArtifactChunkFrame(runtimeId, uploadId, offset, data, version) }
+        val frame = runCatching { encodeArtifactChunkFrame(runtimeId, uploadId, offset, data, state.hostProtocolVersion) }
             .getOrElse { error ->
                 trace("upload.encode_failed ${error.message ?: error::class.simpleName}")
                 return false
             }
         // 上传分片固定走基础 `bulk` 通道（ADR-0012）。
         val channel = "bulk"
-        if (useLan) return direct!!.sendBinary(frame, channel, importChannel)
         return synchronized(state.lock) {
             if (!state.bootstrapReady || importChannel != null && state.importChannel !== importChannel) return false
             val e2eChannel = state.channel ?: run {
@@ -819,17 +739,11 @@ class RelayClient internal constructor(
     fun disconnect() {
         synchronized(relayLock) {
             e2e = null
-            relayReconnect?.cancel()
-            relayReconnect = null
+            relayOpenJob?.cancel()
+            relayOpenJob = null
             val oldSocket = webSocket
             webSocket = null
             retire(oldSocket)
-            val oldLan = lan
-            lan = null
-            lanEndpoints = emptyList()
-            oldLan?.close()
-            activePath = null
-            messageSink = null
             binarySink = null
             notifyE2eState(false)
 
@@ -858,7 +772,7 @@ class RelayClient internal constructor(
         return sent
     }
 
-    /** 发 HS1。每次连接/换路都换一套临时密钥（spec §6.2）。 */
+    /** 发 HS1。每次握手使用一套新的临时密钥。 */
     private fun startHandshake(state: E2eSession, preservePending: Boolean = false, proposedVersion: Int = INITIAL_WIRE_PROTOCOL_VERSION) {
         val pskRoot = state.options.pskRoot ?: return
         val handshake = DeviceHandshake(pskRoot, supportsHistoryStreams = webSocket?.supportsHistoryStreams == true)
@@ -959,13 +873,7 @@ class RelayClient internal constructor(
                     state.channel = E2eChannel(handshake.sessionKeys(), E2eChannel.ROLE_DEVICE)
                 }
                 trace("e2e.hs.confirmed hostId=${state.options.hostId}")
-                // SC88: Relay rewrites the outer frame version; it cannot select Host
-                // features. Offer our highest implemented business format through a
-                // read-only probe, descending only on explicit compatibility rejection.
-                // Strict released Hosts ignore an unsupported discovery request and
-                // announce their own encrypted ready (18/19). Keep commands queued
-                // until that confirmation on both WS and QUIC; never replay input.
-                sealAndSend(state, buildJsonObject { put("type", "host.lan.request"); put("protocolVersion", state.hostProtocolVersion) })
+                reportVersion(state, state.hostProtocolVersion)
             }
             "ping" -> {
                 val channel = synchronized(state.lock) { state.channel }
@@ -1016,8 +924,10 @@ class RelayClient internal constructor(
                     }
                     if (!state.bootstrapReady) {
                         require(envelope.hdr.ch == "ctl") { "Host bootstrap must arrive on ctl" }
+                        val versionChanged = state.hostProtocolVersion != version
                         state.hostProtocolVersion = version
                         activateRelay(state)
+                        if (versionChanged) reportVersion(state, version)
                     }
                 }
                 if (handlePathControl(text)) return
@@ -1035,12 +945,21 @@ class RelayClient internal constructor(
         }
     }
 
+    /** The first encrypted business frame selects the Host protocol before device.ready. */
+    private fun reportVersion(state: E2eSession, protocolVersion: Int) {
+        sealAndSend(state, buildJsonObject {
+            put("type", "device.version.report")
+            put("protocolVersion", protocolVersion)
+            put("version", BuildConfig.VERSION_NAME)
+            put("versionCode", BuildConfig.VERSION_CODE)
+        })
+    }
+
     private fun activateRelay(state: E2eSession) {
         state.bootstrapReady = true
         webSocket?.setBusinessReady(true)
         notifyE2eState(true)
         flushPending(state)
-        sendRelayPayload(state, buildJsonObject { put("type", "host.lan.request"); put("protocolVersion", PROTOCOL_VERSION) })
     }
 
     /** 握手完成后把排队中的业务载荷按序发出去。 */
@@ -1082,17 +1001,9 @@ class RelayClient internal constructor(
      */
     private fun outboundChannel(): String = "ctl"
 
-    /**
-     * 设备级 E2E 载荷发送的统一入口，按 activePath 路由（spec §6.2）：
-     * - Host 已宣布 LAN 且本端握手完成 → 走 LanTransport；
-     * - 否则走 Relay data 帧（握手未完成排队，完成后按序补发）。
-     */
+    /** Queue business messages until the Host confirms the encrypted Relay connection. */
     private fun sendE2ePayload(state: E2eSession, payload: JsonObject, traceLabel: String): Boolean {
         return synchronized(relayLock) {
-        val direct = lan
-        if (activePath == "lan" && direct?.isReady == true) {
-            return direct.sendPayload(payload)
-        }
         val queued = synchronized(state.lock) { !state.bootstrapReady }
         return if (queued) {
             synchronized(state.lock) { state.pending.add(payload) }
@@ -1105,33 +1016,14 @@ class RelayClient internal constructor(
         }
     }
 
-    /** 把设备级 E2E 载荷发进 Relay 路径（用于在 Relay 握手后请求 LAN 地址）。 */
-    private fun sendRelayPayload(state: E2eSession, payload: JsonObject): Boolean {
-        return synchronized(relayLock) {
-        val queued = synchronized(state.lock) { !state.bootstrapReady }
-        return if (queued) {
-            synchronized(state.lock) { state.pending.add(payload) }
-            trace(L10n.tr("e2e.data.queued type={0}（握手未完成，已排队）", payload["type"]?.jsonPrimitive?.contentOrNull ?: "<missing>"))
-            true
-        } else {
-            sealAndSend(state, payload)
-        }
-
-        }
-    }
-
     /** A scope token is granted only by a validated ready on the path this send would use. */
     internal fun externalImportChannel(): Any? = synchronized(relayLock) {
-        val direct = lan
-        if (activePath == "lan" && direct?.isReady == true) return direct.importChannel
         val state = e2e ?: return null
         synchronized(state.lock) { state.importChannel.takeIf { state.bootstrapReady } }
     }
 
     /** Unlike legacy commands, never queue a scoped import behind a future handshake. */
     internal fun sendExternalImport(payload: JsonObject, channel: Any): Boolean = synchronized(relayLock) {
-        val direct = lan
-        if (activePath == "lan" && direct?.isReady == true) return direct.sendPayload(payload, channel)
         val state = e2e ?: return false
         if (!synchronized(state.lock) { state.bootstrapReady && state.importChannel === channel }) return false
         sealAndSend(state, payload)
@@ -1145,8 +1037,6 @@ class RelayClient internal constructor(
 
     /** Preview control belongs to this authenticated socket; never carry it into a new handshake's queue. */
     internal fun sendFilePreviewControl(payload: JsonObject): Boolean = synchronized(relayLock) {
-        val direct = lan
-        if (activePath == "lan" && direct?.isReady == true) return direct.sendFilePreview(payload)
         val state = e2e ?: return false
         val native = nativeFilePreviewCommand(payload)
         val web = webFilePreviewCommand(payload)
@@ -1162,8 +1052,6 @@ class RelayClient internal constructor(
 
     /** Launch recovery belongs to the current ready connection, never a future handshake's queue. */
     internal fun sendReadyDeviceMessage(payload: JsonObject, admit: () -> Boolean): Boolean = synchronized(relayLock) {
-        val direct = lan
-        if (activePath == "lan" && direct?.isReady == true) return admit() && direct.sendPayload(payload)
         val state = e2e ?: return false
         if (!synchronized(state.lock) { state.bootstrapReady } || !admit()) return false
         sealAndSend(state, payload)
@@ -1173,7 +1061,7 @@ class RelayClient internal constructor(
         val state = e2e ?: return false
         val label = "type=${payload["type"]?.jsonPrimitive?.contentOrNull ?: "<missing>"} requestId=${payload["requestId"]?.jsonPrimitive?.contentOrNull ?: "<none>"}"
         val sent = sendE2ePayload(state, payload, label)
-        trace("out path=$activePath $label sent=$sent")
+        trace("out path=relay $label sent=$sent")
         return sent
     }
 

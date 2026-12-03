@@ -145,6 +145,27 @@ class SessionSyncTasksTest {
         assertTrue(failed.sessionSyncFailures.isEmpty())
     }
 
+    @Test fun `reopening a confirmed bounded preview does not request another snapshot`() {
+        val baseline = initial()
+        val runtime = baseline.runtimes.getValue("r0")
+        val leaf = SessionGraphEntry("leaf", "older-than-preview", "message", "1")
+        val conversation = RuntimeConversation(hasLiveSnapshot = true, sourceEpoch = "epoch", sourceSeq = 10,
+            sourceHeadLeafId = "leaf", sourceReady = true)
+        val state = baseline.copy(
+            conversations = mapOf("r0" to conversation),
+            sessionGraphs = mapOf("s0" to SessionGraph("s0", mapOf("leaf" to leaf), SessionBranchCursor("leaf"), cacheEpoch = "epoch")),
+            runtimeSessionViews = mapOf("r0" to RuntimeSessionView("r0", "s0", "leaf")),
+        )
+        assertFalse(state.sessionGraphForRuntime("r0")!!.hasCompleteEntryChain("leaf"))
+        assertFalse(state.needsSessionRefreshOnOpen(runtime))
+        assertTrue(state.copy(conversations = mapOf("r0" to conversation.copy(forceSourceSnapshot = true)))
+            .needsSessionRefreshOnOpen(runtime))
+        val reconnected = RelayReducer().reduce(state.markReconnecting(),
+            """{"type":"device.ready","deviceId":"phone","runtimes":[{"runtimeId":"r0","name":"R","cwd":"/","status":"idle","sessionId":"s0","sessionGraphSync":true,"sessionLeafId":"leaf"}]}""",
+            channel = "ctl")
+        assertTrue("r0" in reconnected.sessionSyncRequests)
+    }
+
     @Test fun `source recovery remains a bounded preview even when a cached head exists`() {
         val state = initial().copy(sessionSyncRequests = setOf("r0"), conversations = mapOf(
             "r0" to RuntimeConversation(hasLiveSnapshot = true, sourceEpoch = "epoch", sourceSeq = 10,

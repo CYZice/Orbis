@@ -172,7 +172,7 @@ class DownloadFileBrowserInstrumentedTest {
                 relayUrl = "ws://127.0.0.1:${server.port}", deviceId = "phone", credential = "fixture")
 
             fun start(): HostConnection = compose.runOnIdle {
-                HostConnection(app, scope, pairing, HostStores(app), { X25519KeyPair.generate() }, {}).also { owner = it }
+                HostConnection(app, scope, pairing, HostStores(app), { X25519KeyPair.generate() }).also { owner = it }
             }.also { connection -> await { connection.state.value.e2eReady && connection.state.value.connection == RelayConnection.ONLINE } }
             fun request(peer: StrictPeer, path: String?): String {
                 val until = SystemClock.elapsedRealtime() + 5_000

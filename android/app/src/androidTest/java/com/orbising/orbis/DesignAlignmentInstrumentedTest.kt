@@ -311,7 +311,7 @@ class DesignAlignmentInstrumentedTest {
         val app = IsolatedTestApplication(androidx.test.core.app.ApplicationProvider.getApplicationContext(), "design-invalid")
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main)
         val pairing = HostPairing("design-host", "workstation", "pub", "root", relayUrl = "wss://relay.example", deviceId = "fixture-device", credential = "fixture")
-        val connection = HostConnection(app, scope, pairing, HostStores(app), { X25519KeyPair.generate() }, {})
+        val connection = HostConnection(app, scope, pairing, HostStores(app), { X25519KeyPair.generate() })
         val mutable = HostConnection::class.java.getDeclaredField("mutableState").apply { isAccessible = true }
             .get(connection) as kotlinx.coroutines.flow.MutableStateFlow<RemoteState>
         mutable.value = ready()

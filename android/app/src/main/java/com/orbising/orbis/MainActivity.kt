@@ -4164,7 +4164,7 @@ internal fun transportPathLabel(path: String?): String? = when (path) {
 }
 
 /**
- * 当前连接方式（spec §14 B4）。Host 没宣布路径时，出站默认走中继（RelayClient.activePath 的约定），
+ * 当前连接方式（spec §14 B4）。Android 连接使用中继，
  * 所以在线时不能显示成「未知」——那会让人以为连接方式根本没取到。
  */
 internal fun connectionMethodText(state: RemoteState): String =

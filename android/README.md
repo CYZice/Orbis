@@ -26,11 +26,7 @@ scripts/windows/android-build.ps1 testDebugUnitTest assembleDebug
 
 ## 传输与加密
 
-与 Host 之间流动的是端到端加密的 Envelope，中继只能读到路由头（帧种类、room、收发方、序号），读不到会话内容。客户端支持 **LAN**（WebSocket 直连）和 **Relay** 两条路径；Host 固定 LAN 优先、Relay 兜底，设置页没有路径排序入口，界面显示当前生效的路径。命令与文件传输都遵循这个选择。
-
-LAN 地址从配对二维码保存；已有配对会在加密握手后通过 `host.lan.request` / `host.lan` 向 Host 获取并保存最新地址，因此升级 Host 和 APP 后无需重新配对。默认连接电脑的 `42130` 端口、路径 `/v1/lan`。每条路径独立握手和加密；LAN 不发送 Relay 凭据，只信任能证明配对密钥的 Host。地址支持使用公网编号的校园局域网，Relay 地址的 TLS 限制保持原样。
-
-LAN 地址不可达或握手失败时自动尝试下一个地址，并定期重试；LAN 断开后由 Host 宣布回落到剩余路径。已保存地址时，LAN 可以在 Relay 不可用的情况下独立建立连接。手机与电脑需能相互访问；若一直回落到中继，请在诊断记录中查看 `lan.connect` / `lan.path`，检查是否同网、Wi-Fi 是否启用了客户端隔离，以及电脑防火墙是否允许该 LAN 端口。
+Android 通过配对时配置的 **Relay** 连接电脑。会话指令和文件传输共用这条端到端加密连接。
 
 ## 界面
 
@@ -68,7 +64,7 @@ Pi 会话首次取得有效名称或用户消息摘要后，会将显示名称�
 
 手机可以同时配对并连接多台电脑：每台 Host 一条独立的 Relay 与加密会话，主页与会话侧栏只显示当前电脑的会话；主页顶部的电脑行与抽屉底部的「电脑」都可以切换当前电脑（见 ADR-0030 修订）。同一台电脑重复配对按 `hostId` 覆盖旧凭据，不会出现两条记录。会话与目录归属各自的 `hostId`；`sessionId` 只在单台电脑内唯一，两台电脑上的同名会话是两行。会话中的可选 `hostname` 只提供名称，Host 身份由配对记录确定。空会话、离线缓存、主机改名和目录筛选都不改变归属。Session Catalog 按 Host 分文件落盘并校验 Relay、设备与 Host 身份；旧缓存只在原配对的设备命名空间内迁移。新建操作要求当前 Host 的加密连接，切换电脑会使原操作失效。
 
-APP 启动时只加载并持久化轻量 Session Catalog；用户打开在线 Runtime 后，才根据其当前 Session 读取对应的本地加密 Entry Graph Cache。没有在线 Runtime 的 Session 只能从独立历史入口打开已有缓存，并且只读。聊天页采用聊天气泡布局，普通消息完整显示；thinking 和工具调用默认折叠，点击后查看完整内容。Android 按选中 Runtime 的 leaf 从共享 graph 计算 branch、compaction、custom message、工具关联和显示顺序；同一 Session 的不同 runtime 不会把 sibling branch 合并。graph 同步使用 `sessionId`、graph version、entry digest、leaf、branch fingerprint 和 `syncId`，可验证时只追加缺失 entry，否则完整替换。消息生成期间的内容只作为 runtime/session-scoped overlay，直到持久化 entry 可以关联。取消配对某台电脑时会删除它在本地 Session catalog、graph cache 和传输任务中的记录，其他已配对电脑不受影响；取消最后一台后回到配对页。Slash 菜单来自当前 runtime 发布的 capability manifest；Android 只负责选择命令和参数，并通过统一的 `slash.execute` 提交，Session、分支、上下文、模型和 thinking level 的实际语义均由电脑端的 agent 执行。
+APP 启动时同时连接 Relay 和读取本地 Session Catalog。上次打开的会话有本地历史时，可以在连接期间先显示消息。重复打开会话时复用内存里的首屏，在线消息从同一条连接增量更新。没有在线 Runtime 的 Session 只能从独立历史入口打开已有缓存，并且只读。聊天页采用聊天气泡布局，普通消息完整显示；thinking 和工具调用默认折叠，点击后查看完整内容。Android 按选中 Runtime 的 leaf 从共享 graph 计算 branch、compaction、custom message、工具关联和显示顺序；同一 Session 的不同 runtime 不会把 sibling branch 合并。graph 同步使用 `sessionId`、graph version、entry digest、leaf、branch fingerprint 和 `syncId`，可验证时只追加缺失 entry，否则完整替换。消息生成期间的内容只作为 runtime/session-scoped overlay，直到持久化 entry 可以关联。取消配对某台电脑时会删除它在本地 Session catalog、graph cache 和传输任务中的记录，其他已配对电脑不受影响；取消最后一台后回到配对页。Slash 菜单来自当前 runtime 发布的 capability manifest；Android 只负责选择命令和参数，并通过统一的 `slash.execute` 提交，Session、分支、上下文、模型和 thinking level 的实际语义均由电脑端的 agent 执行。
 
 聊天页标题下方显示当前会话工作目录的 Git 分支，Pi 和 Codex 共用这一入口。打开聊天、回到前台及前台每 15 秒向 Host 读取一次，也可点击分支行立即刷新。Host 根据已注册会话的真实工作目录读取 Git，支持子目录和独立 worktree；分离 HEAD 显示短提交号，读取不到则显示「未获取到 Git 分支」。这里显示的是磁盘工作分支，与聊天记录的会话分支无关。需要更新并重启 Host 后，新版 APP 才能收到分支信息。
 

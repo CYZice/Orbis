@@ -5,7 +5,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HomeUiSnapshotTest {
-    private fun pairing(id: String) = HostPairing(id, id, "public", "root", emptyList(), "wss://example.test", "device", "credential")
+    private fun pairing(id: String) = HostPairing(id, id, "public", "root", "wss://example.test", "device", "credential")
 
     private fun catalogState(): RemoteState {
         val entry = SessionCatalogEntry("loaded", name = "Loaded", cwd = "/repo", agentKind = "codex", modelProvider = "one")

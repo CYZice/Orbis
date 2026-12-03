@@ -31,6 +31,21 @@ class LastSessionRestorerTest {
         }
     }
 
+    @Test fun `saved Codex catalog history opens during dial and follows its live runtime`() {
+        val restorer = LastSessionRestorer()
+        val catalogId = "codex-catalog-id"
+        val record = saved.copy(sessionId = catalogId)
+        val live = runtime().copy(codexCatalogId = catalogId)
+        val connecting = initial.copy(connection = RelayConnection.CONNECTING, deviceId = null,
+            sessions = mapOf(catalogId to SessionCatalogEntry(catalogId, hasHistoryCache = true)),
+            runtimes = mapOf(live.runtimeId to live))
+        assertEquals(LastSessionRestoreTarget.History(catalogId), restorer.next(connecting, record))
+        val history = connecting.copy(selectedOfflineSessionId = catalogId)
+        assertNull(restorer.next(history, record))
+        assertEquals(LastSessionRestoreTarget.Runtime(live.runtimeId), restorer.next(
+            history.copy(connection = RelayConnection.ONLINE, deviceId = saved.deviceId), record))
+    }
+
     @Test fun `empty authenticated directory can show cache and later become live`() {
         val restorer = LastSessionRestorer()
         val ready = RelayReducer().reduce(initial,

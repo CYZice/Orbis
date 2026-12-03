@@ -122,7 +122,6 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 hostName = identity.hostName,
                 hostPub = identity.hostPub,
                 pskRoot = identity.pskRoot,
-                lanEndpoints = identity.lanEndpoints,
                 relayUrl = credential.relayUrl,
                 deviceId = credential.deviceId,
                 credential = credential.credential,
@@ -141,12 +140,6 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             initial = pairing,
             stores = stores,
             deviceKeyPair = { legacyIdentity.loadOrCreateDeviceKeyPair() },
-            onPairingUpdated = { updated ->
-                pairings.add(updated)
-                pairingOrder.update { order ->
-                    order.map { if (it.hostId == updated.hostId) updated else it }
-                }
-            },
         )
         synchronized(lock) { connections[pairing.hostId] = connection }
         hostStates.update { it + (pairing.hostId to connection.state.value) }
@@ -314,7 +307,6 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                             hostName = qr.hostName,
                             hostPub = qr.hostPub,
                             pskRoot = Crypto.toBase64Url(session.pskRoot),
-                            lanEndpoints = qr.lan,
                             relayUrl = paired.relayUrl,
                             deviceId = paired.deviceId,
                             credential = paired.credential,

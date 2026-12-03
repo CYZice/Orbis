@@ -24,7 +24,6 @@ data class HostPairing(
     val hostName: String? = null,
     val hostPub: String,
     val pskRoot: String,
-    val lanEndpoints: List<LanEndpoint> = emptyList(),
     val relayUrl: String,
     val deviceId: String,
     val credential: String,
@@ -35,7 +34,6 @@ data class HostPairing(
         hostId = hostId,
         hostPub = hostPub,
         pskRoot = pskRoot,
-        lanEndpoints = lanEndpoints,
         hostName = hostName,
     )
 }
