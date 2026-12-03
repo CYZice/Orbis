@@ -50,6 +50,12 @@ internal data class AppUpdateInfo(
 
 internal data class AppUpdateProgress(val receivedBytes: Long, val totalBytes: Long?)
 
+internal data class AppUpdateCheckResult(
+    val currentVersion: String,
+    val currentCode: Long,
+    val available: AppUpdateInfo?,
+)
+
 private const val RELEASES_URL = "https://api.github.com/repos/CYZice/Orbis/releases/latest"
 private const val APK_NAME = "orbis.apk"
 private const val META_NAME = "orbis.apk.version.json"
@@ -98,16 +104,18 @@ internal fun parseLatestRelease(json: String): AppUpdateInfo? = runCatching {
     parseReleaseMetadata(json, metadataJson)
 }.getOrNull()
 
-internal suspend fun checkLatestAppUpdate(context: Context): AppUpdateInfo? = withContext(Dispatchers.IO) {
+internal suspend fun checkLatestAppUpdate(context: Context): AppUpdateCheckResult = withContext(Dispatchers.IO) {
     val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
     val currentCode = PackageInfoCompat.getLongVersionCode(packageInfo)
+    val currentVersion = packageInfo.versionName ?: "unknown"
     val request = Request.Builder().url(RELEASES_URL).header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "Orbis-Android/${packageInfo.versionName ?: "unknown"}").build()
+        .header("User-Agent", "Orbis-Android/$currentVersion").build()
     val info = updateHttp.newCall(request).execute().use { response ->
-        if (!response.isSuccessful) return@withContext null
-        parseLatestRelease(response.body?.string() ?: return@withContext null)
+        if (!response.isSuccessful) error("检查更新失败：HTTP ${response.code}")
+        parseLatestRelease(response.body?.string() ?: error("检查更新失败：响应为空"))
+            ?: error("检查更新失败：Release 元数据无效")
     }
-    info?.takeIf { it.versionCode > currentCode }
+    AppUpdateCheckResult(currentVersion, currentCode, info.takeIf { it.versionCode > currentCode })
 }
 
 private fun updateApkFile(context: Context, info: AppUpdateInfo): File =
@@ -172,12 +180,14 @@ internal fun AppUpdateSettings() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var update by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var currentVersion by remember { mutableStateOf("unknown") }
     var cached by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<AppUpdateProgress?>(null) }
     var status by remember { mutableStateOf(L10n.tr("尚未检查")) }
     var busy by remember { mutableStateOf(false) }
     SettingsGroup(L10n.tr("软件更新"), tag = "settings-updates") {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(L10n.tr("当前版本 {0}", currentVersion), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
             Text(L10n.tr("只检查 CYZice/Orbis 的正式 GitHub Release"), style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 NeumorphTextButton(L10n.tr("检查更新"), onClick = {
@@ -185,13 +195,15 @@ internal fun AppUpdateSettings() {
                         busy = true; status = L10n.tr("正在检查…")
                         scope.launch {
                             runCatching { checkLatestAppUpdate(context) }
-                                .onSuccess { value ->
-                                    update = value
-                                    cached = value?.let { updateApkFile(context, it).isFile } == true
+                                .onSuccess { result ->
+                                    currentVersion = result.currentVersion
+                                    update = result.available
+                                    cached = result.available?.let { updateApkFile(context, it).isFile } == true
                                     progress = null
-                                    status = if (value == null) L10n.tr("当前已是最新版本") else if (cached) {
-                                        L10n.tr("版本 {0} 已下载，等待安装", value.version)
-                                    } else L10n.tr("发现版本 {0}", value.version)
+                                    status = result.available?.let { value ->
+                                        if (cached) L10n.tr("版本 {0} 已下载，等待安装", value.version)
+                                        else L10n.tr("发现版本 {0}", value.version)
+                                    } ?: L10n.tr("当前已是最新版本")
                                 }
                                 .onFailure { status = it.message ?: L10n.tr("检查更新失败") }
                             busy = false
