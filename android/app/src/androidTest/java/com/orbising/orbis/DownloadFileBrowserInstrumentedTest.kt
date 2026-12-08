@@ -2,7 +2,9 @@
 // - 下载 / 文件（S09、S15、S20、S21、M13、V19、FILE-BROWSER-01、FILE-BROWSER-02）
 package com.orbising.orbis
 
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.compose.runtime.mutableStateOf
@@ -26,6 +28,33 @@ import org.junit.Test
 
 class DownloadFileBrowserInstrumentedTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun onlyCompletedDownloadsOfferShare() {
+        val completed = ArtifactDownload("ready", "host", displayName = "report.pdf", status = "completed",
+            savedLocation = "content://media/external/downloads/42")
+        val queued = ArtifactDownload("queued", "host", displayName = "queued.pdf", status = "queued")
+        val state = RemoteState(hostId = "host", downloads = listOf(completed, queued).associateBy(ArtifactDownload::taskId))
+        compose.setContent { OrbisTheme { AllDownloadsScreen(
+            state = state, onBack = {}, onBrowse = {}, onBrowseInto = {}, onBrowseUp = {},
+            onDismissBrowse = {}, onDownload = {}, onRetry = {}, onCancel = {}, onDelete = {},
+        ) } }
+        compose.onNodeWithTag("download-card-share-ready").assertIsDisplayed()
+        compose.onNodeWithTag("download-card-share-ready").assertHasClickAction()
+        compose.onNodeWithTag("download-card-open-with-ready").assertDoesNotExist()
+        compose.onNodeWithTag("download-card-share-queued").assertDoesNotExist()
+    }
+
+    @Test fun downloadShareIntentSendsTheOriginalFileWithReadAccess() {
+        val task = ArtifactDownload("ready", "host", displayName = "report.pdf", status = "completed")
+        val uri = Uri.parse("content://media/external/downloads/42")
+        val share = downloadShareIntent(uri, task)
+        assertEquals(Intent.ACTION_SEND, share.action)
+        @Suppress("DEPRECATION")
+        assertEquals(uri, share.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
+        assertEquals("application/pdf", share.type)
+        assertEquals(uri, share.clipData?.getItemAt(0)?.uri)
+        assertTrue(share.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+    }
 
     @Test fun codexImageCardsDownloadTheHostReference() {
         val inlineId = "orbis-message-file:" + "a".repeat(64)
