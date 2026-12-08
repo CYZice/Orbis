@@ -44,7 +44,7 @@ android {
         applicationId = "com.orbising.orbis"
         minSdk = 26
         targetSdk = 35
-        versionCode = 74
+        versionCode = 75
         versionName = "0.1.73"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // QA 构建用独立包名：与手机上的发布版共存，装测试包不会顶掉发布版。

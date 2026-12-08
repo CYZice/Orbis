@@ -2,7 +2,7 @@
 
 ## Android 更新检查要求
 
-`AppUpdate.kt` 只从 GitHub Latest Release 读取以下固定资产名：
+`AppUpdate.kt` 通过 GitHub Latest Release 的直链读取 `orbis.apk.version.json`，再按其中的 `version` 下载同一个版本标签下的 `orbis.apk`。发布时上传以下固定资产名：
 
 - `orbis.apk`
 - `orbis.apk.sha256`
