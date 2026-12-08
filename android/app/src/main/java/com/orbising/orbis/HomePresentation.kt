@@ -3,7 +3,7 @@ package com.orbising.orbis
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** A complete homepage card; background reads cannot alter any of its visible fields. */
+/** A routable card from the authenticated directory, with model facts as they arrive. */
 data class HomeRuntimeCard(
     val runtime: RuntimeSummary,
     val title: String,
@@ -13,53 +13,19 @@ data class HomeRuntimeCard(
 
 internal val HOME_MODEL_DOMAINS = setOf("identity", "execution", "interactions")
 
-private fun RemoteState.homeRead(runtime: RuntimeSummary) = agentStateReads.entries.firstOrNull {
-    it.value.scope == "agent" && it.value.runtimeId == runtime.runtimeId && it.value.sessionId == runtime.sessionId
-}
-
-private fun RemoteState.homeModelSnapshot(runtime: RuntimeSummary): AgentStateSnapshotView? {
-    val read = homeRead(runtime)
-    val canonical = agentStateSnapshots["agent|${runtime.agentKind.orEmpty()}|${runtime.sessionId.orEmpty()}"]
-    return canonical?.takeIf { it.requestId == read?.key }
-        ?: agentStateSnapshots.values.firstOrNull { it.scope == "agent" && it.requestId == read?.key }
-        ?: canonical
-}
-
-private fun RemoteState.homeFactsComplete(runtime: RuntimeSummary): Boolean {
-    if (runtime.sessionId.isNullOrBlank() || runtime.agentKind.isNullOrBlank() || runtime.cwd.isBlank()) return false
-    val read = homeRead(runtime)
-    if (read?.value?.pendingDomains?.any { it in HOME_MODEL_DOMAINS } == true) return false
-    val snapshot = homeModelSnapshot(runtime) ?: return false
-    if (snapshot.error != null || snapshot.modelEpoch != agentModelEpoch) return false
-    return HOME_MODEL_DOMAINS.all { name ->
-        val domain = snapshot.domains[name]
-        runtime.domainAvailability[name] == "ready" && name !in snapshot.missing &&
-            domain?.availability == "ready" && (domain.completeness == "complete" || domain.projectionComplete)
-    }
-}
-
 internal val RemoteState.homeRuntimesLoading: Boolean get() = homeSnapshot == null
 internal val RemoteState.homeRuntimesUpdating: Boolean
-    get() = !e2eReady || !homeDirectoryReceived || !runtimes.values.all(::homeFactsComplete)
+    get() = connection != RelayConnection.ONLINE || !e2eReady || !homeDirectoryReceived
 internal val RemoteState.homeCards: List<HomeRuntimeCard>
-    get() = closingRuntimeIds.let { closing -> homeSnapshot.orEmpty().filter { it.runtime.runtimeId !in closing } }
+    get() = closingRuntimeIds.let { closing ->
+        homeSnapshot.orEmpty().filter { card ->
+            card.runtime.runtimeId !in closing && (homeRuntimesUpdating || homeCardIsCurrent(card))
+        }
+    }
 internal val RemoteState.homeRuntimes: List<RuntimeSummary> get() = homeCards.map { it.runtime }
 
 internal val RemoteState.homeRuntimesError: String?
-    get() {
-        if (!homeRuntimesUpdating) return null
-        if (connection == RelayConnection.OFFLINE) return L10n.tr("电脑未连接，请重试")
-        for (runtime in runtimes.values) {
-            if (runtime.sessionId.isNullOrBlank()) return L10n.tr("会话身份尚未就绪，请重新加载")
-            val read = homeRead(runtime)
-            val snapshot = homeModelSnapshot(runtime)
-            if (snapshot?.requestId == read?.key) snapshot?.error?.let { return it }
-            if (read?.value?.pendingDomains?.any { it in HOME_MODEL_DOMAINS } == true) continue
-            snapshot?.error?.let { return it }
-            if (snapshot != null && !homeFactsComplete(runtime)) return L10n.tr("会话信息未能完整读取，请重试")
-        }
-        return null
-    }
+    get() = if (connection == RelayConnection.OFFLINE) L10n.tr("电脑未连接，请重试") else null
 
 /** 首页同步进度。首版快照发布前由列表区域显示，发布后由连接胶囊显示，不再占用单独一行。 */
 internal sealed interface HomeSyncStatus {
@@ -79,8 +45,9 @@ internal fun RemoteState.commitHomePresentation(titles: SessionTitleCache? = nul
     return if (homeSnapshot == cards) this else copy(homeSnapshot = cards)
 }
 
-private fun RemoteState.prepareHomeCards(titles: SessionTitleCache?, language: AppLanguage) = runtimes.values.map {
-        HomeRuntimeCard(it, titles?.resolve(this, it.directorySessionId ?: it.sessionId, it, language) ?: runtimeDisplayName(it), hasPendingInteraction(it.runtimeId), sessionOperationErrors[it.runtimeId])
+private fun RemoteState.prepareHomeCards(titles: SessionTitleCache?, language: AppLanguage) =
+    runtimes.values.filter { !it.sessionId.isNullOrBlank() }.map {
+        HomeRuntimeCard(it, titles?.resolve(this, it.directorySessionId, it, language) ?: runtimeDisplayName(it), hasPendingInteraction(it.runtimeId))
     }
 
 /** Short project label for compact cards; full paths remain available to accessibility. */
@@ -94,21 +61,19 @@ internal fun homeDirectoryLabel(cwd: String): String {
  * Tool progress/deltas intentionally do not move cards on every update.
  */
 internal fun RemoteState.homeActivityAt(runtime: RuntimeSummary): Long {
-    val entry = sessions[runtime.sessionId]
+    val entry = sessions[runtime.directorySessionId]
     val catalogTime = entry?.modifiedAt ?: 0L
     val conversation = conversations[runtime.runtimeId]
+    val messageTime = conversation?.messages?.asReversed()?.firstOrNull { it.role == "user" }?.timestamp ?: 0L
     val latestTurnStart = conversation?.turnTimings?.values?.maxOfOrNull { it.startedAt } ?: 0L
     // Follow Codex's native recent-activity order. Live turn starts compensate for
     // catalog caching; tool output alone must not move a session up the list.
     if (runtime.agentKind in setOf("codex", "codexDesktop") && entry?.recencyAt != null) {
-        return maxOf(entry.recencyAt, latestTurnStart)
+        return maxOf(entry.recencyAt, latestTurnStart, messageTime)
     }
     if (conversation == null) return catalogTime
     // Streaming assistant text and tool deltas must not cause home-list resorting.
     // The user's next message, a turn-start event, or the catalog timestamp is the activity boundary.
-    val messageTime = conversation.messages.asReversed().firstOrNull { message ->
-        message.role == "user"
-    }?.timestamp ?: 0L
     val turnTime = conversation.turnTimings.values.maxOfOrNull { turn ->
         turn.startedAt + (turn.durationMs ?: 0L).coerceAtLeast(0L)
     } ?: 0L
@@ -164,17 +129,18 @@ internal fun RemoteState.recentHomeProjects(limit: Int = 6): List<RecentHomeProj
 
 internal fun RemoteState.orderHomeCards(cards: List<HomeRuntimeCard>): List<HomeRuntimeCard> {
     val collator = java.text.Collator.getInstance(java.util.Locale.CHINA)
-    return cards.sortedWith(compareByDescending<HomeRuntimeCard> { homeActivityAt(it.runtime) }
-        .thenBy(collator) { it.title }.thenBy { it.runtime.runtimeId })
+    val times = cards.associate { it.runtime.runtimeId to homeActivityAt(it.runtime) }
+    return cards.sortedWith(compareByDescending<HomeRuntimeCard> { it.hasPendingInteraction }
+        .thenByDescending { it.runtime.status == "running" || it.runtime.presentationStatus in setOf("background", "background_commands", "compacting") }
+        .thenByDescending { times.getValue(it.runtime.runtimeId) }.thenBy(collator) { it.title }.thenBy { it.runtime.runtimeId })
 }
 
 /** Constant-time admission/ownership checks; immutable state is only traversed by the worker. */
 internal class HomePresentationRequest(val state: RemoteState, val language: AppLanguage) {
     fun matches(current: RemoteState): Boolean = state.hostId == current.hostId &&
         state.connection == current.connection && state.e2eReady == current.e2eReady &&
-        state.homeDirectoryReceived == current.homeDirectoryReceived && state.agentModelEpoch == current.agentModelEpoch &&
+        state.homeDirectoryReceived == current.homeDirectoryReceived &&
         state.runtimes === current.runtimes && state.sessions === current.sessions &&
-        state.agentStateReads === current.agentStateReads && state.agentStateSnapshots === current.agentStateSnapshots &&
         state.conversations === current.conversations && state.sessionGraphs === current.sessionGraphs
     override fun equals(other: Any?): Boolean = other is HomePresentationRequest && language == other.language && matches(other.state)
     override fun hashCode(): Int = state.hostId.hashCode()
@@ -192,9 +158,8 @@ internal class HomePresentationWorker(private val beforeFacts: (() -> Unit)? = n
         previousInput = request
         if (old != null && old.language == request.language && old.state.hostId == request.state.hostId &&
             old.state.connection == request.state.connection && old.state.e2eReady == request.state.e2eReady &&
-            old.state.homeDirectoryReceived == request.state.homeDirectoryReceived && old.state.agentModelEpoch == request.state.agentModelEpoch &&
+            old.state.homeDirectoryReceived == request.state.homeDirectoryReceived &&
             old.state.runtimes === request.state.runtimes && old.state.sessions === request.state.sessions &&
-            old.state.agentStateReads === request.state.agentStateReads && old.state.agentStateSnapshots === request.state.agentStateSnapshots &&
             old.state.runtimes.keys.all { id ->
                 old.state.conversations[id]?.interactions.orEmpty() == request.state.conversations[id]?.interactions.orEmpty()
             } &&
@@ -218,7 +183,8 @@ internal class HomePresentationWorker(private val beforeFacts: (() -> Unit)? = n
 
 internal fun RemoteState.homeCardIsCurrent(card: HomeRuntimeCard): Boolean =
     e2eReady && !card.runtime.sessionId.isNullOrBlank() && runtimes[card.runtime.runtimeId]?.let { current ->
-        current.sessionId == card.runtime.sessionId && current.agentKind == card.runtime.agentKind
+        current.sessionId == card.runtime.sessionId && current.agentKind == card.runtime.agentKind &&
+            current.directorySessionId == card.runtime.directorySessionId
     } == true
 
 internal fun RemoteState.failHomeRead(requestId: String, message: String): RemoteState {

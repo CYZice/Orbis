@@ -69,15 +69,6 @@ internal const val SYNC_BUSY_REVIVE_MS = 5_000L
 internal const val INBOUND_RECOVERY_INTERVAL_MS = 3_000L
 
 /**
- * 上传任务处于 uploading 却迟迟等不到 Host 的 read 时，重新 advertise（重发 init）的阈值。
- *
- * Host 是拉取方：只要它认得这个 uploadId，read 每 200ms 就该来一个。10s 没有动静，
- * 只可能是 Host 重启/空闲回收把句柄收走了——用任务自带的内容身份重新 advertise 一次，
- * Host 命中同一份 `.part` 回 ready 带续传偏移，传输原地接上。
- */
-internal const val UPLOAD_READ_IDLE_MS = 10_000L
-
-/**
  * Shared, app-wide stores. One instance each: every store persists the whole document, so two
  * independent copies racing across Host connections would lose each other's writes.
  */
@@ -121,7 +112,6 @@ internal class HostStores(private val application: Application) {
 internal enum class FirstPageOutcome { LOADED, NO_LOCAL_CACHE, GAP }
 
 /** Keep startup warmup small: the selected session and two recent sessions are enough for personal use. */
-private const val SESSION_CACHE_WARM_LIMIT = 3
 
 /**
  * 只有"有缓存但缺一段"才是真的缺口。
@@ -786,9 +776,6 @@ internal class HostConnection(
                 autoResumeDownloads()
             }
             scheduleSessionCatalogSave()
-            scope.launch(Dispatchers.IO) {
-                warmCachedSessionGraphs(device, restored.sessions.values.toList(), lastSessionToRestore?.sessionId)
-            }
         }
         // 掉线重连 / APP 重启后回到上次打开的会话（spec 第 16 行、§14 B7）。
         // 放在状态流上而不是消息处理里：恢复要在「Runtime 目录已就绪」之后才可能成功，
@@ -848,7 +835,7 @@ internal class HostConnection(
     /** 拉取电脑上的全部会话索引，合并进侧栏目录（连接建立后自动调一次）。 */
     private var catalogFallbackJob: Job? = null
 
-    fun refreshSessions() {
+    private fun refreshSessions() {
         val current = mutableState.value
         if (current.agentStateSnapshots.values.any { it.scope == "host" && it.domains["catalog"]?.availability == "ready" }) {
             refreshHostModel()
@@ -923,25 +910,52 @@ internal class HostConnection(
         if (directoryReconcile.claim(System.currentTimeMillis())) refreshHostModel()
     }
 
-    fun refreshAgentModel(runtimeId: String, force: Boolean = false) {
+    fun refreshAgentModel(
+        runtimeId: String,
+        force: Boolean = false,
+        base: List<String> = HOME_AGENT_MODEL_DOMAINS,
+    ) {
         val current = mutableState.value
         val runtime = current.runtimes[runtimeId] ?: return
         val sessionId = runtime.sessionId ?: return
-        val domains = synchronized(modelInterestLock) { modelInterests.domains(runtimeId, HOME_AGENT_MODEL_DOMAINS, AGENT_MODEL_DOMAINS) }
+        if (runtimeId in current.closingRuntimeIds) return
+        val domains = synchronized(modelInterestLock) { modelInterests.domains(runtimeId, base, AGENT_MODEL_DOMAINS) }
         requestModel("agent", domains, runtimeId, sessionId,
-            runtime.agentKind ?: current.sessions[sessionId]?.agentKind, force)
+            runtime.agentKind ?: current.sessions[runtime.directorySessionId]?.agentKind, force)
+    }
+
+    private fun refreshHomeAgent(runtimeId: String, activeHint: Boolean = false, force: Boolean = false) {
+        val current = mutableState.value
+        val runtime = current.runtimes[runtimeId] ?: return
+        val read = current.agentStateReads.values.firstOrNull {
+            it.scope == "agent" && it.runtimeId == runtimeId && it.sessionId == runtime.sessionId &&
+                (it.agentKind == null || it.agentKind == runtime.agentKind)
+        }
+        if (activeHint || current.homeModelPriority(runtime)) {
+            refreshAgentModel(runtimeId, force)
+        } else if (read == null || force) {
+            refreshAgentModel(runtimeId, force, base = read?.domains?.toList() ?: IDLE_HOME_AGENT_MODEL_DOMAINS)
+        }
+    }
+
+    private fun refreshHomeAgents(activeHints: Set<String> = emptySet(), force: Boolean = false) {
+        val (active, idle) = mutableState.value.homeModelTargets(activeHints)
+        active.forEach { refreshHomeAgent(it.runtimeId, activeHint = true, force = force) }
+        idle.forEach { refreshHomeAgent(it.runtimeId, force = force) }
     }
 
     fun refreshHome() {
         val current = mutableState.value
-        if (!current.e2eReady || !current.homeDirectoryReceived || current.runtimes.values.any { it.sessionId.isNullOrBlank() }) {
+        if (!current.e2eReady || current.connection != RelayConnection.ONLINE) {
             updateState { it.markReconnecting() }
             connect(device)
             return
         }
-        refreshSessions()
-        refreshHostModel()
-        current.runtimes.keys.forEach { refreshAgentModel(it, force = true) }
+        refreshHostModel(force = true)
+        if (current.agentStateSnapshots.values.none { it.scope == "host" && it.domains["catalog"]?.availability == "ready" }) {
+            scheduleCatalogFallback()
+        }
+        refreshHomeAgents(force = true)
     }
 
     private fun requestModel(
@@ -3348,14 +3362,15 @@ internal class HostConnection(
         browserPreview.resetConnection()
         val filteredReady = java.util.concurrent.atomic.AtomicReference<String?>(null)
         // device.ready and the transport readiness callback can arrive in either order.
-        var pendingConnectedStartup = false
+        var pendingConnectedStartup: Set<String>? = null
         fun finishConnectedStartup() {
+            val activeHints = pendingConnectedStartup ?: return
             val current = mutableState.value
-            if (!pendingConnectedStartup || current.connection != RelayConnection.ONLINE || !current.e2eReady) return
-            pendingConnectedStartup = false
+            if (current.connection != RelayConnection.ONLINE || !current.e2eReady) return
+            pendingConnectedStartup = null
             refreshHostModel()
             scheduleCatalogFallback()
-            current.runtimes.keys.forEach { refreshAgentModel(it) }
+            refreshHomeAgents(activeHints)
             autoResumeDownloads()
         }
         var stopReconnectOnClose = false
@@ -3552,14 +3567,14 @@ internal class HostConnection(
                 if (interactiveChannel != null && incomingMessage != null && incomingRead?.needsLegacyRetry(incomingMessage) == true) {
                     if (incomingRead.stateFormat == "compact-v2") preferDeltaState = false else preferCompactState = false
                     if (incomingRead.scope == "host") refreshHostModel(force = true)
-                    else incomingRead.runtimeId?.let { refreshAgentModel(it, force = true) }
+                    else incomingRead.runtimeId?.let { refreshAgentModel(it, force = true, base = incomingRead.domains.toList()) }
                     continue
                 }
                 if (incomingRead?.stateFormat == "compact-v2" && incomingMessage?.get("type")?.jsonPrimitive?.contentOrNull == "agent.state.snapshot") {
                     val expanded = StateDeltas.expand(incomingMessage, mutableState.value.agentStateSnapshots[incomingRead.key])
                     if (expanded == null) {
                         if (incomingRead.scope == "host") refreshHostModel(force = true)
-                        else incomingRead.runtimeId?.let { refreshAgentModel(it, force = true) }
+                        else incomingRead.runtimeId?.let { refreshAgentModel(it, force = true, base = incomingRead.domains.toList()) }
                         continue
                     }
                     incomingMessage = expanded; payload = expanded.toString()
@@ -3784,7 +3799,11 @@ internal class HostConnection(
                     }
                     if (deviceReadyArrived) relayStateLock.withLock {
                         if (currentGeneration == generation) {
-                            pendingConnectedStartup = true
+                            pendingConnectedStartup = (incomingMessage?.get("runtimes") as? JsonArray).orEmpty()
+                                .mapNotNull { item ->
+                                    (item as? JsonObject)?.takeIf { it["status"]?.jsonPrimitive?.contentOrNull.isHomeActivityHint() }
+                                        ?.get("runtimeId")?.jsonPrimitive?.contentOrNull
+                                }.toSet()
                             finishConnectedStartup()
                         }
                     }
@@ -3793,11 +3812,17 @@ internal class HostConnection(
                     }
                     if (interactiveChannel != null && currentGeneration == generation) {
                         val onlineRuntime = incomingMessage?.get("runtime") as? JsonObject
+                        val eventType = sessionEvent?.get("type")?.jsonPrimitive?.contentOrNull
+                        val metadata = sessionEvent?.get("metadata") as? JsonObject
+                        val activityHint = when (eventType) {
+                            "runtime.status" -> sessionEvent["status"]?.jsonPrimitive?.contentOrNull.isHomeActivityHint()
+                            "interaction.requested" -> true
+                            "interaction.snapshot" -> !(sessionEvent["requests"] as? JsonArray).isNullOrEmpty()
+                            else -> (onlineRuntime ?: metadata)?.get("status")?.jsonPrimitive?.contentOrNull.isHomeActivityHint()
+                        }
                         val changedRuntimeId = onlineRuntime?.get("runtimeId")?.jsonPrimitive?.contentOrNull
-                            ?: incomingMessage?.get("runtimeId")?.jsonPrimitive?.contentOrNull?.takeIf {
-                                sessionEvent?.get("type")?.jsonPrimitive?.contentOrNull == "runtime.metadata"
-                            }
-                        changedRuntimeId?.let { refreshAgentModel(it) }
+                            ?: wireRuntime?.takeIf { activityHint || eventType == "runtime.metadata" }
+                        changedRuntimeId?.let { refreshHomeAgent(it, activityHint) }
                         mutableState.value.agentCatalogRange?.let { catalogReads.sourceChanged(it.modelEpoch, it.revision) }
                         if (!catalogReads.supported && catalogVisible) catalogPageWanted = true
                         requestCatalogPage()
@@ -4270,43 +4295,6 @@ internal class HostConnection(
         }
     }
 
-    /**
-     * Preloads local previews for recent sessions other than the chat being restored.
-     * The selected runtime still owns source reconciliation.
-     */
-    private suspend fun warmCachedSessionGraphs(
-        pairedDevice: DeviceCredential,
-        catalog: List<SessionCatalogEntry>,
-        lastSessionId: String?,
-    ) {
-        // The selected/restored chat has its own first-page read.
-        val candidates = catalog.asSequence()
-            .filter { it.hasHistoryCache && it.sessionId != lastSessionId }
-            .sortedByDescending { it.recencyAt ?: it.modifiedAt }
-            .take(SESSION_CACHE_WARM_LIMIT)
-        for (entry in candidates) {
-            if (device != pairedDevice || !shouldConnect) return
-            if (mutableState.value.sessionGraphForSession(entry.sessionId) != null) continue
-            runCatching {
-                if (prepareSessionCache(pairedDevice, entry.sessionId, entry.agentKind)) return@runCatching
-                val graph = readLocalGraph(pairedDevice, entry.sessionId)?.takeIf { it.entries.isNotEmpty() }
-                    ?: return@runCatching
-                updateState { current ->
-                    if (device != pairedDevice || current.sessionGraphForSession(entry.sessionId) != null ||
-                        current.sessions[entry.sessionId]?.hasHistoryCache != true) current else {
-                        val next = current.copy(sessionGraphs = current.sessionGraphs + (entry.sessionId to graph))
-                        val selected = next.selectedRuntimeId?.let(next.runtimes::get)
-                            ?.takeIf { it.directorySessionId == entry.sessionId }
-                        if (selected != null && next.conversations[selected.runtimeId]?.hasLiveSnapshot != true)
-                            next.seedCachedSessionView(selected.runtimeId, graph, cachedFirstPage = true)
-                        else next
-                    }
-                }
-            }.onFailure { error ->
-                Log.w(RELOAD_TRACE_TAG, "session.cache_warm_failed sessionId=${entry.sessionId}", error)
-            }
-        }
-    }
     private fun scheduleSessionGraphLoad(pairedDevice: DeviceCredential, runtimes: List<RuntimeSummary>) {
         val requests = runtimes.map { SessionLoadRequest(pairedDevice, it) }
         launchSessionLoads(requests)
@@ -4564,40 +4552,37 @@ internal class HostConnection(
             }
         }
     }
-    /**
-     * 处理上传的入站消息。
-     *
-     * `requestId` 就是发起时的 `taskId`，所以 `ready`/`failed` 能直接定位任务；
-     * `progress`/`finished` 用 `uploadId` 反查。
-     */
-    /**
-     * Host 迟迟不来拉（read）的上传：重新 advertise 一次。
-     *
-     * 接收方驱动（ADR-0012）之后手机没有上传调度器——数据是 Host 来拉的。任务挂在
-     * uploading 却 10 秒没有任何 read，只可能是 Host 的内存里已经没有这个句柄
-     * （重启 / 空闲回收）。init 是幂等的续传入口：Host 命中同一份 `.part`，回 ready
-     * 带上续传偏移，传输原地接上。限频由 uploadLastAdvertiseAt 把关。
-     */
     private fun reAdvertiseStalledUploads() {
-        val now = System.currentTimeMillis()
-        val tasks = mutableState.value.uploads.values
-            .filter { it.status == "uploading" && it.uploadId != null }
-        for (task in tasks) {
-            val uploadId = task.uploadId ?: continue
-            val lastRead = uploadLastReadAt[uploadId] ?: 0L
-            val lastAdvertised = uploadLastAdvertiseAt[task.taskId] ?: 0L
-            if (now - maxOf(lastRead, lastAdvertised) < UPLOAD_READ_IDLE_MS) continue
-            Log.i(RELOAD_TRACE_TAG, "upload.re_advertise taskId=${task.taskId} name=${task.displayName} durable=${task.durableBytes}")
-            uploadLastAdvertiseAt[task.taskId] = now
-            relay.initUpload(
-                requestId = task.taskId,
-                runtimeId = task.runtimeId,
-                directory = task.directory,
-                fileName = task.displayName,
-                size = task.size,
-                sha256 = task.sha256,
-                mimeType = task.mimeType,
-            )
+        for (task in mutableState.value.uploads.values) {
+            if (task.canAdvertise) advertiseUpload(task.taskId)
+        }
+    }
+
+    /** The same init recovers a lost ready (0%) or resumes from the Host's durable prefix. */
+    private fun advertiseUpload(taskId: String) {
+        val owner = generation
+        val current = mutableState.value
+        if (!current.e2eReady || current.connection != RelayConnection.ONLINE) return
+        val task = current.uploads[taskId]?.takeIf { it.canAdvertise } ?: return
+        relay.initUpload(
+            requestId = task.taskId,
+            runtimeId = task.runtimeId,
+            directory = task.directory,
+            fileName = task.displayName,
+            size = task.size,
+            sha256 = task.sha256,
+            mimeType = task.mimeType,
+        ) {
+            synchronized(uploadLock) {
+                val latest = mutableState.value.uploads[taskId]
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (owner != generation || latest == null || !latest.needsAdvertisement(
+                        now, latest.uploadId?.let(uploadLastReadAt::get), uploadLastAdvertiseAt[taskId],
+                    )) false else {
+                    uploadLastAdvertiseAt[taskId] = now
+                    true
+                }
+            }
         }
     }
 
@@ -4614,6 +4599,7 @@ internal class HostConnection(
             if (messageType == "file.upload.ready" && uploadId != null) relay.cancelUpload(uploadId)
             return
         }
+        if (!task.canAdvertise) return
         when (messageType) {
             // 接收方驱动（ADR-0012）：Host 按它的持久前缀要一块，手机读源文件应答。
             // 读失败就不回话——Host 的拉取循环超时后会重发同一个 read，天然自愈。
@@ -4622,7 +4608,7 @@ internal class HostConnection(
                 val offset = message["offset"]?.jsonPrimitive?.longOrNull ?: return
                 val length = message["length"]?.jsonPrimitive?.intOrNull ?: return
                 if (length <= 0) return
-                uploadLastReadAt[assigned] = System.currentTimeMillis()
+                synchronized(uploadLock) { uploadLastReadAt[assigned] = android.os.SystemClock.elapsedRealtime() }
                 scope.launch(Dispatchers.IO) {
                     val data = runCatching { artifactUploadStore.read(task.taskId, offset, length) }
                         .getOrElse { error ->
@@ -4638,7 +4624,10 @@ internal class HostConnection(
                 val received = message["receivedBytes"]?.jsonPrimitive?.longOrNull ?: 0
                 artifactUploadStore.bindUpload(task.taskId, assigned, received)
                 // ready 之后 Host 的第一个 read 应该在 200ms 内到达：从这里起算空闲时钟。
-                uploadLastReadAt[assigned] = System.currentTimeMillis()
+                synchronized(uploadLock) {
+                    task.uploadId?.takeIf { it != assigned }?.let(uploadLastReadAt::remove)
+                    uploadLastReadAt[assigned] = android.os.SystemClock.elapsedRealtime()
+                }
                 publishUpload(task.taskId) { it.copy(uploadId = assigned, status = "uploading", durableBytes = received, sentBytes = received, error = null) }
             }
             "file.upload.progress" -> {
@@ -4650,39 +4639,29 @@ internal class HostConnection(
             "file.upload.finished" -> {
                 val path = message["path"]?.jsonPrimitive?.contentOrNull ?: return
                 artifactUploadStore.complete(task.taskId, path)
-                synchronized(uploadLock) {
-                    uploadId?.let { uploadLastReadAt.remove(it) }
-                }
-                uploadLastAdvertiseAt.remove(task.taskId)
                 publishUpload(task.taskId) { it.copy(status = "completed", remotePath = path, durableBytes = it.size, sentBytes = it.size, error = null) }
+                synchronized(uploadLock) {
+                    task.uploadId?.let(uploadLastReadAt::remove)
+                    uploadLastAdvertiseAt.remove(task.taskId)
+                }
             }
             "file.upload.failed" -> {
                 val code = message["code"]?.jsonPrimitive?.contentOrNull
-                // 完成是终态：迟到的失败不能把一次成功的上传翻转成失败。
-                if (task.status == "completed") return
                 // Host 不认识这个 uploadId（Host 重启 / 同文件新 init 顶掉 / 空闲回收）。
                 // 任务自带重新发起的全部材料（目录/文件名/大小/sha256），重新 advertise 一次：
                 // Host 命中同一份 `.part` 回 ready 带续传偏移，传输原地接上。
                 if (code == "unknown_transfer") {
-                    Log.i(RELOAD_TRACE_TAG, "upload.unknown_transfer re-advertise taskId=${task.taskId} name=${task.displayName}")
-                    uploadLastAdvertiseAt[task.taskId] = System.currentTimeMillis()
-                    relay.initUpload(
-                        requestId = task.taskId,
-                        runtimeId = task.runtimeId,
-                        directory = task.directory,
-                        fileName = task.displayName,
-                        size = task.size,
-                        sha256 = task.sha256,
-                        mimeType = task.mimeType,
-                    )
+                    synchronized(uploadLock) { uploadId?.let(uploadLastReadAt::remove) }
+                    advertiseUpload(task.taskId)
                     return
                 }
                 val text = message["message"]?.jsonPrimitive?.contentOrNull ?: L10n.tr("发送失败")
                 artifactUploadStore.fail(task.taskId, text)
-                synchronized(uploadLock) {
-                    uploadId?.let { uploadLastReadAt.remove(it) }
-                }
                 publishUpload(task.taskId) { it.copy(status = "failed", error = text) }
+                synchronized(uploadLock) {
+                    task.uploadId?.let(uploadLastReadAt::remove)
+                    uploadLastAdvertiseAt.remove(task.taskId)
+                }
             }
         }
     }
@@ -4844,15 +4823,7 @@ internal class HostConnection(
             updateState { it.copy(uploads = it.uploads + (task.taskId to task)).composerFailure(runtimeId, "") }
             onQueued(task.taskId)
             onFinished()
-            relay.initUpload(
-                requestId = task.taskId,
-                runtimeId = runtimeId,
-                directory = task.directory,
-                fileName = task.displayName,
-                size = task.size,
-                sha256 = task.sha256,
-                mimeType = task.mimeType,
-            )
+            advertiseUpload(task.taskId)
         }
     }
 
@@ -4865,8 +4836,8 @@ internal class HostConnection(
                 task.uploadId?.let(uploadLastReadAt::remove)
                 uploadLastAdvertiseAt.remove(task.taskId)
             }
+            updateState { it.copy(uploads = it.uploads - taskIds) }
         }
-        updateState { it.copy(uploads = it.uploads - taskIds) }
         cancelled.forEach(relay::cancelUpload)
     }
 

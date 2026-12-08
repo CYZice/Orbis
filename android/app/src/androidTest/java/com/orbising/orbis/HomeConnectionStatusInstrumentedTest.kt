@@ -48,7 +48,7 @@ class HomeConnectionStatusInstrumentedTest {
             compose.runOnIdle { sync.value = HomeSyncStatus.Syncing }
             compose.mainClock.advanceTimeByFrame()
             dot.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "正在同步"))
-            compose.onNodeWithText("正在同步").assertDoesNotExist()
+            compose.onNodeWithText("正在加载会话").assertDoesNotExist()
             label.assertIsDisplayed()
             assertEquals(bounds, capsule.fetchSemanticsNode().boundsInRoot)
             assertEquals(labelBounds, label.fetchSemanticsNode().boundsInRoot)

@@ -527,7 +527,8 @@ class RelayClient internal constructor(
         size: Long,
         sha256: String,
         mimeType: String?,
-    ): Boolean = sendDeviceMessage(buildJsonObject {
+        admit: () -> Boolean,
+    ): Boolean = sendReadyDeviceMessage(buildJsonObject {
         put("type", "file.upload.init")
         put("protocolVersion", PROTOCOL_VERSION)
         put("requestId", requestId)
@@ -537,7 +538,7 @@ class RelayClient internal constructor(
         put("size", size)
         put("sha256", sha256)
         if (mimeType != null) put("mimeType", mimeType)
-    })
+    }, admit)
 
     fun cancelUpload(uploadId: String): Boolean = sendDeviceMessage(buildJsonObject {
         put("type", "file.upload.cancel")

@@ -1025,7 +1025,6 @@ internal fun RuntimeListScreen(
         }
     }
     val pullRefreshState = remember { HomePullRefreshState() }
-    var pullRefreshing by remember { mutableStateOf(false) }
     LaunchedEffect(drawerState.targetValue) {
         if (drawerState.targetValue == DrawerValue.Open) onDirectoryOpened()
     }
@@ -1035,7 +1034,8 @@ internal fun RuntimeListScreen(
     var selectedRuntimeIds by remember(activeHostId) { mutableStateOf(emptySet<String>()) }
     // 主页只列当前电脑的会话：多台电脑不混在一张列表里，切换入口就在下面的电脑行（ADR-0030 修订）。
     val activeHost = hosts.firstOrNull { it.hostId == activeHostId }
-    val latestRuntimes = remember(state.homeSnapshot, state.closingRuntimeIds, activeHostId, activeHost?.name) {
+    val latestRuntimes = remember(state.homeSnapshot, state.closingRuntimeIds, state.runtimes, state.homeRuntimesUpdating,
+        activeHostId, activeHost?.name) {
         // Source-page identity survives navigation; chat payloads are not a card dependency.
         activeHost?.let { host -> state.homeCards.map { HostRuntimeRow(host.hostId, host.name, it) } }.orEmpty()
     }
@@ -1201,23 +1201,15 @@ internal fun RuntimeListScreen(
                 Box(
                     Modifier.fillMaxWidth().weight(1f).testTag("home-pull-refresh")
                         .pullToRefresh(
-                            // The modifier owns the gesture; the indicator's refreshing state is
-                            // separate so it can keep spinning while our softer release spring runs.
+                            // The list and indicator follow the gesture. The status dot owns sync feedback.
                             isRefreshing = false,
                             state = pullRefreshState,
                             enabled = !selecting,
                             onRefresh = {
-                                if (!pullRefreshing) {
-                                    pullRefreshing = true
-                                    onRetryHome()
-                                    scope.launch {
-                                        try {
-                                            pullRefreshState.animateToHidden()
-                                        } finally {
-                                            pullRefreshing = false
-                                        }
-                                    }
-                                }
+                                onRetryHome()
+                                // A successful pull stops at the threshold; release the gesture
+                                // independently of the network response.
+                                scope.launch { pullRefreshState.animateToHidden() }
                             },
                         ),
                 ) {
@@ -1493,7 +1485,7 @@ internal fun RuntimeListScreen(
                     }
                 PullToRefreshDefaults.Indicator(
                     state = pullRefreshState,
-                    isRefreshing = pullRefreshing,
+                    isRefreshing = false,
                     modifier = Modifier.align(Alignment.TopCenter),
                     containerColor = MaterialTheme.colorScheme.surface,
                     color = MaterialTheme.colorScheme.primary,
@@ -3958,7 +3950,6 @@ internal fun ConnectionStatus(
     // SC53: background reads keep the transport label and capsule geometry stable.
     val label = when {
         failed -> L10n.tr("同步失败")
-        syncing -> L10n.tr("正在加载会话")
         secured -> transportPathLabel(path) ?: L10n.tr("中继")
         connection == RelayConnection.ONLINE -> L10n.tr("正在建立安全通道")
         else -> relayConnectionText(connection)

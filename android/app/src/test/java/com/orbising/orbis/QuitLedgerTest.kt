@@ -71,6 +71,10 @@ class QuitLedgerTest {
     @Test fun closeHidesAtOnceAndLandsWhenTheRuntimeGoesOffline() {
         var (state, id) = close(setup(), "a")
         assertEquals(setOf("a"), state.closingRuntimeIds)
+        assertEquals(listOf("b"), state.homeCards.map { it.runtime.runtimeId })
+        val (active, idle) = state.homeModelTargets(setOf("a"))
+        assertTrue(active.isEmpty())
+        assertEquals(listOf("b"), idle.map { it.runtimeId })
         state = result(state, id, ok = true)
         assertEquals(setOf("a"), state.closingRuntimeIds)
         state = reducer.reduce(state, """{"type":"runtime.offline","runtimeId":"a"}""", channel = "ctl")

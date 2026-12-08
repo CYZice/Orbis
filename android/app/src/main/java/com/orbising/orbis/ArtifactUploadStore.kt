@@ -51,6 +51,15 @@ internal const val MAX_ATTACHMENTS_PER_MESSAGE = 10
 /** 单个上传文件的上限（与 `packages/protocol` 的 `MAX_UPLOAD_BYTES` 同值）。 */
 internal const val MAX_UPLOAD_BYTES = 100L * 1024 * 1024
 
+internal const val UPLOAD_READ_IDLE_MS = 10_000L
+
+internal val UploadTask.canAdvertise: Boolean
+    get() = status == "queued" || status == "uploading"
+
+internal fun UploadTask.needsAdvertisement(now: Long, lastRead: Long?, lastAttempt: Long?): Boolean =
+    canAdvertise && (lastRead == null || now - lastRead >= UPLOAD_READ_IDLE_MS) &&
+        (lastAttempt == null || now - lastAttempt >= UPLOAD_READ_IDLE_MS)
+
 /**
  * 上传任务在电脑上的落地目录：会话 cwd 下的 `.orbis-uploads`。
  *

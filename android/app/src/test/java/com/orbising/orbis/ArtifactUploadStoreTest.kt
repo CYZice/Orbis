@@ -5,9 +5,25 @@ import android.content.ContextWrapper
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ArtifactUploadStoreTest {
+    @Test fun `lost ready is retried under the original task after the idle timeout`() {
+        val queued = UploadTask("task", "runtime", sourceUri = "content://file",
+            displayName = "file.bin", size = 12L * 1024 * 1024, sha256 = "0".repeat(64), directory = "D:/uploads")
+        assertTrue(queued.needsAdvertisement(now = 100, lastRead = null, lastAttempt = null))
+        assertFalse(queued.needsAdvertisement(now = 10_099, lastRead = null, lastAttempt = 100))
+        assertTrue(queued.needsAdvertisement(now = 10_100, lastRead = null, lastAttempt = 100))
+        val uploading = queued.copy(status = "uploading", uploadId = "assigned", durableBytes = 4096)
+        assertFalse(uploading.needsAdvertisement(now = 10_100, lastRead = 5_000, lastAttempt = 100))
+        assertTrue(uploading.needsAdvertisement(now = 15_000, lastRead = 5_000, lastAttempt = 100))
+        for (status in listOf("paused", "completed", "failed", "cancelled")) {
+            assertFalse(queued.copy(status = status).needsAdvertisement(30_000, null, null))
+        }
+    }
+
     @Test
     fun `deletion returns unfinished uploads to cancel and keeps completed remote files`() {
         val root = Files.createTempDirectory("upload-store-").toFile()

@@ -266,7 +266,7 @@ class CachedHistoryTreeTest {
             listOf("D:\\work\\new", "D:\\work\\old"),
             tree.single().directories.map { it.cwd },
         )
-        assertEquals(500L, tree.single().directories.first().modifiedAt)
+        assertEquals(500L, tree.single().directories.first().activityAt)
     }
 
     @Test

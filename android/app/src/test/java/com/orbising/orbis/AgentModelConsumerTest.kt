@@ -93,7 +93,7 @@ class AgentModelConsumerTest {
         assertEquals("unknown", state.runtimes.getValue("runtime").presentationStatus)
     }
 
-    @Test fun `home waits for every card and identity updates the persistent catalog projection`() {
+    @Test fun `home publishes available facts and identity updates the persistent catalog projection`() {
         val cached = SessionCatalogEntry("session", cwd = "/old", agentKind = "pi", archived = true,
             hasHistoryCache = true, messageCount = 12, modifiedAt = 100)
         var state = initial().copy(sessions = mapOf("session" to cached))
@@ -105,22 +105,22 @@ class AgentModelConsumerTest {
         assertEquals(12, state.sessions.getValue("session").messageCount)
         assertTrue(state.sessions.getValue("session").archived == true)
         state = receive(state, domain("execution", """{"phase":"running"}"""))
-        assertTrue(state.homeRuntimes.isEmpty())
+        assertEquals("running", state.homeRuntimes.single().status)
         state = receive(state, domain("interactions", "{}"))
         assertFalse(state.homeRuntimesLoading)
         assertEquals("running", state.homeRuntimes.single().status)
         val next = RuntimeSummary("second", "Second", "/repo", "unknown", "other")
         val loading = state.copy(runtimes = state.runtimes + (next.runtimeId to next))
         assertEquals(state.homeCards, loading.homeCards)
-        assertTrue(loading.homeRuntimesUpdating)
+        assertFalse(loading.homeRuntimesUpdating)
         assertTrue(next.carryingComposerStatus(state.runtimes.getValue("runtime")).domainAvailability.isEmpty())
         assertEquals(1, loading.copy(runtimes = state.runtimes).homeRuntimes.size)
         assertTrue(RemoteState(connection = RelayConnection.CONNECTING).homeRuntimesLoading)
         assertTrue(RemoteState(connection = RelayConnection.OFFLINE).homeRuntimesLoading)
         val failed = reducer.reduce(initial(), """{"type":"agent.state.snapshot","scope":"agent","requestId":"read",
             "runtimeId":"runtime","sessionId":"session","agentKind":"pi","error":"读取失败"}""", channel = "ctl")
-        assertEquals("读取失败", failed.homeRuntimesError)
-        assertTrue(failed.homeRuntimes.isEmpty())
+        assertNull(failed.homeRuntimesError)
+        assertEquals("runtime", failed.homeRuntimes.single().runtimeId)
     }
 
     @Test fun `current model drives execution model context permissions and complete capability options`() {
