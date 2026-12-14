@@ -23,6 +23,13 @@ class AppUpdateTest {
         assertEquals("v0.1.73", candidate.versionTag)
         assertEquals("https://github.com/CYZice/Orbis/releases/download/v0.1.73/orbis.apk", candidate.downloadUrl)
         assertEquals(checksum, candidate.expectedSha256)
+        val asset = "https://release-assets.githubusercontent.com/github-production-release-asset/1464207972/1471195b-5c35-49e2-8cb5-10ec5c0b2ba6?sig=test"
+        assertEquals(true, candidate.acceptsDownloadResponse(asset))
+        assertEquals(false, isAllowedUpdateDownloadUrl(asset))
+        assertEquals(false, candidate.acceptsDownloadResponse(asset.replace("1464207972", "123")))
+        assertEquals(false, candidate.acceptsDownloadResponse(asset.replace("https:", "http:")))
+        assertEquals(false, candidate.acceptsDownloadResponse(asset.replace(".com/", ".com.example.org/")))
+        assertEquals(false, candidate.copy(expectedSha256 = null).acceptsDownloadResponse(asset))
         val request = server.takeRequest()
         assertEquals("/CYZice/Orbis/releases/latest/download/orbis.apk.version.json", request.path)
         assertEquals("no-cache", request.getHeader("Cache-Control"))

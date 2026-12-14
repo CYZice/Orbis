@@ -97,6 +97,16 @@ internal fun isAllowedUpdateDownloadUrl(rawUrl: String): Boolean {
     return path.endsWith(".apk")
 }
 
+// GitHub redirects CYZice/Orbis releases to a signed asset URL without an APK suffix.
+internal fun AndroidReleaseCandidate.acceptsDownloadResponse(finalUrl: String): Boolean {
+    if (finalUrl == downloadUrl) return isAllowedUpdateDownloadUrl(downloadUrl)
+    if (downloadUrl != "$ORBIS_RELEASES_URL/download/$versionTag/orbis.apk" ||
+        !SHA256_HEX_REGEX.matches(expectedSha256 ?: return false)) return false
+    val uri = runCatching { URI(finalUrl) }.getOrNull() ?: return false
+    return uri.scheme == "https" && uri.rawAuthority == "release-assets.githubusercontent.com" &&
+        uri.rawPath.matches(Regex("/github-production-release-asset/1464207972/[a-zA-Z0-9-]+"))
+}
+
 internal fun parseSiteAndroidUpdate(
     jsonText: String,
     currentVersion: String,

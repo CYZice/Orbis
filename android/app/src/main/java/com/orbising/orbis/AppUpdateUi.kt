@@ -229,7 +229,7 @@ internal object AppUpdateController {
                         httpClient.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
                             val finalRequestUrl = resp.request.url.toString()
-                            if (!isAllowedUpdateDownloadUrl(finalRequestUrl)) {
+                            if (!candidate.acceptsDownloadResponse(finalRequestUrl)) {
                                 throw AppUpdateVerificationException("Disallowed redirect host")
                             }
                             val body = resp.body ?: throw IOException("Empty update response")
