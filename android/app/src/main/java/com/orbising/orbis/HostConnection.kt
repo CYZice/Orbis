@@ -849,11 +849,17 @@ internal class HostConnection(
             delay(20_000)
             if (connectionGeneration != generation || paired != device) return@launch
             if (mutableState.value.agentStateSnapshots.values.none { it.scope == "host" && it.domains["catalog"]?.availability == "ready" })
-                requestLegacySessions()
+                requestSessionList()
         }
     }
 
-    private fun requestLegacySessions() {
+    fun loadDraftProjects() {
+        val state = mutableState.value
+        if (state.e2eReady && state.projectlessWorkspaceRoot == null) requestSessionList()
+    }
+
+    private fun requestSessionList() {
+        if (mutableState.value.sessionListRequests.isNotEmpty()) return
         val requestId = UUID.randomUUID().toString()
         sendSessionPayload(
             requestId = requestId,

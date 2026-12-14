@@ -221,6 +221,10 @@ class HomePresentationTest {
         val projects = state.homeProjectPickerEntries()
         assertEquals("无项目的聊天", projects.first().label)
         assertEquals("C:/Users/test/Documents/Codex", projects.first().cwd)
+        assertEquals(projects.first().cwd, state.defaultDraftDirectory("codex"))
+        assertEquals(projects.first().cwd, state.defaultDraftDirectory("codexDesktop"))
+        assertEquals("", state.copy(projectlessWorkspaceRoot = null).defaultDraftDirectory("codex"))
+        assertEquals("C:/work", state.defaultDraftDirectory("claude"))
     }
 
     @Test fun nativeCodexRecencyOutranksDiskModifiedAtAndToolOutput() {

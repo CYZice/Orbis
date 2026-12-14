@@ -96,6 +96,11 @@ internal class SessionDraftStore(initialAgent: String = "codex") {
 private fun isVisibleNewSessionAgent(agent: String): Boolean =
     agent == "codex" || agent == "codexDesktop" || agent == "claude" || agent == KIMI_CODE_KIND
 
+internal fun RemoteState.defaultDraftDirectory(kind: String): String {
+    if (agentFamily(kind) == "codex") return projectlessWorkspaceRoot.orEmpty()
+    return runtimes.values.firstOrNull()?.cwd ?: sessions.values.firstOrNull { it.cwd.isNotBlank() }?.cwd.orEmpty()
+}
+
 /** Local draft only: starting explicitly creates a session, with an optional first message. */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -183,15 +188,19 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
             pressed = true
         }
     }
+    val codexDraft = agentFamily(kind) == "codex"
     LaunchedEffect(open, presetCwd, state.hostId) {
+        if (open && !importMode && presetCwd != null) cwd = presetCwd
+    }
+    LaunchedEffect(open, state.hostId, codexDraft, state.projectlessWorkspaceRoot) {
         if (open && !importMode) {
-            if (presetCwd != null) cwd = presetCwd
-            if (cwd.isBlank()) cwd = state.runtimes.values.firstOrNull()?.cwd
-                ?: state.sessions.values.firstOrNull { it.cwd.isNotBlank() }?.cwd.orEmpty()
-            if (cwd.isBlank() && workDirectory == null) onBrowse(null)
+            if (cwd.isBlank()) cwd = state.defaultDraftDirectory(kind)
+            if (!codexDraft && cwd.isBlank() && workDirectory == null) onBrowse(null)
         }
     }
-    LaunchedEffect(workDirectory?.path) { if (!importMode && cwd.isBlank()) cwd = workDirectory?.path.orEmpty() }
+    LaunchedEffect(workDirectory?.path, codexDraft) {
+        if (!importMode && !codexDraft && cwd.isBlank()) cwd = workDirectory?.path.orEmpty()
+    }
     var allowUnavailableOpenCode by remember(state.hostId) { mutableStateOf(false) }
     var opened by remember(state.hostId) { mutableStateOf(false) }
     val configInProgress = state.supportsSessionConfiguration(kind) && (config?.requestId != null || config?.error != null)

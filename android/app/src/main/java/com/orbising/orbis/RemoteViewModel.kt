@@ -451,6 +451,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun setSessionArchived(sessionId: String, archived: Boolean) =
         active()?.setSessionArchived(sessionId, archived)
 
+    fun loadDraftProjects() { active()?.loadDraftProjects() }
     fun browseSessions(path: String? = null) = active()?.browseSessions(path)
 
     fun browseInto(name: String) = active()?.browseInto(name)

@@ -430,13 +430,18 @@ internal fun RemoteApp(
                     if (newSessionOpen) closeSessionDraft()
                     else openNewSessionDraft()
                 },
-                draftContent = { open -> SessionDraftCard(state, open, newSessionCwd,
+                draftContent = { open ->
+                    LaunchedEffect(open, state.hostId, state.e2eReady) {
+                        if (open && state.e2eReady) model.loadDraftProjects()
+                    }
+                    SessionDraftCard(state, open, newSessionCwd,
                     model::browseSessions, model::browseInto, model::browseUp, onCancel = ::closeSessionDraft, drafts = sessionDrafts,
                     onLoadConfiguration = model::loadSessionConfiguration, onSaveConfiguration = model::saveSessionConfiguration,
                 ) { kind, cwd, text, origin, fieldOrigin ->
                     val submission = model.sendFirstSessionMessage(kind, cwd, text, newSessionHostId)
                     if (submission != null) {
                         sessionDrafts.rememberCreatedAgent(kind)
+                        sessionDrafts.draft(state.hostId).cwd.value = ""
                         lastNewSessionAgent.save(kind)
                         draftOrigin = origin
                         val command = submission.commandId
