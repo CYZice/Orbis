@@ -861,7 +861,7 @@ internal class HostConnection(
     private fun requestSessionList() {
         if (mutableState.value.sessionListRequests.isNotEmpty()) return
         val requestId = UUID.randomUUID().toString()
-        sendSessionPayload(
+        val sent = sendSessionPayload(
             requestId = requestId,
             payload = buildJsonObject {
                 put("type", "session.list")
@@ -880,6 +880,17 @@ internal class HostConnection(
                 sessionListRequestEpochs = it.sessionListRequestEpochs - requestId,
             ) },
         )
+        if (sent) scope.launch {
+            delay(20_000)
+            updateState { current ->
+                if (requestId !in current.sessionListRequests) current
+                else current.copy(
+                    sessionListRequests = current.sessionListRequests - requestId,
+                    sessionListRequestEpochs = current.sessionListRequestEpochs - requestId,
+                    sessionListError = L10n.tr("状态读取超时，请重新读取"),
+                )
+            }
+        }
     }
 
     fun setAgentModelInterest(runtimeId: String, owner: String, domains: List<String>) {

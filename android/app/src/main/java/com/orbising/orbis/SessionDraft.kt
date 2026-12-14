@@ -110,6 +110,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
     onLoadConfiguration: (String, String) -> Unit = { _, _ -> },
     onSaveConfiguration: (SessionConfigurationValues) -> Unit = {},
     importMode: Boolean = false,
+    onLoadProjects: () -> Unit = {},
     onSubmit: (String, String, String, Rect, Rect) -> Boolean) {
     val localStore = rememberSaveable(saver = SessionDraftStore.Saver) { SessionDraftStore() }
     val draft = remember(state.hostId, drafts) { (drafts ?: localStore).draft(state.hostId) }
@@ -403,7 +404,8 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
             { directoryOpen = false },
         ) {
             if (!browsingFolders) {
-                val allProjects = state.homeProjectPickerEntries()
+                val root = state.projectlessWorkspaceRoot
+                val allProjects = state.homeProjectPickerEntries().filterNot { codexDraft && it.cwd == root }
                 val search = projectSearch.trim()
                 val matches = if (search.isEmpty()) allProjects else allProjects.filter { project ->
                     project.label.contains(search, ignoreCase = true) ||
@@ -412,6 +414,26 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                 // Four rows on entry; never expand the entire project catalog into a long modal.
                 val visibleProjects = matches.take(if (search.isEmpty()) 4 else 6)
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (codexDraft) {
+                        NeumorphTextButton(
+                            text = L10n.tr("无项目的聊天"),
+                            filled = projectless,
+                            enabled = root != null,
+                            onClick = {
+                                root?.let { cwd = it; directoryOpen = false; focus.requestFocus() }
+                            },
+                            modifier = Modifier.fillMaxWidth().testTag("draft-projectless"),
+                        )
+                        if (root == null) {
+                            if (state.sessionListRequests.isNotEmpty()) {
+                                Text(L10n.tr("正在加载会话…"), style = MaterialTheme.typography.bodySmall)
+                            } else {
+                                state.sessionListError?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                                NeumorphTextButton(L10n.tr("重新读取"), onClick = onLoadProjects,
+                                    enabled = state.e2eReady, dismissOnClick = false)
+                            }
+                        }
+                    }
                     OutlinedTextField(
                         value = projectSearch,
                         onValueChange = { projectSearch = it },
