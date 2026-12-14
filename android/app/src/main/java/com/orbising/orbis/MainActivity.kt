@@ -13,7 +13,6 @@ import androidx.activity.viewModels
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.togetherWith
@@ -105,7 +104,6 @@ import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Psychology
@@ -182,7 +180,6 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -436,7 +433,7 @@ internal fun RemoteApp(
                 draftContent = { open -> SessionDraftCard(state, open, newSessionCwd,
                     model::browseSessions, model::browseInto, model::browseUp, onCancel = ::closeSessionDraft, drafts = sessionDrafts,
                     onLoadConfiguration = model::loadSessionConfiguration, onSaveConfiguration = model::saveSessionConfiguration,
-                    onReviewPreviousLaunch = model::reviewPreviousLaunch) { kind, cwd, text, origin, fieldOrigin ->
+                ) { kind, cwd, text, origin, fieldOrigin ->
                     val submission = model.sendFirstSessionMessage(kind, cwd, text, newSessionHostId)
                     if (submission != null) {
                         sessionDrafts.rememberCreatedAgent(kind)
@@ -1025,7 +1022,6 @@ internal fun RuntimeListScreen(
         }
     }
     val pullRefreshState = remember { HomePullRefreshState() }
-    var pullRefreshing by remember { mutableStateOf(false) }
     LaunchedEffect(drawerState.targetValue) {
         if (drawerState.targetValue == DrawerValue.Open) onDirectoryOpened()
     }
@@ -1035,7 +1031,8 @@ internal fun RuntimeListScreen(
     var selectedRuntimeIds by remember(activeHostId) { mutableStateOf(emptySet<String>()) }
     // 主页只列当前电脑的会话：多台电脑不混在一张列表里，切换入口就在下面的电脑行（ADR-0030 修订）。
     val activeHost = hosts.firstOrNull { it.hostId == activeHostId }
-    val latestRuntimes = remember(state.homeSnapshot, state.closingRuntimeIds, activeHostId, activeHost?.name) {
+    val latestRuntimes = remember(state.homeSnapshot, state.closingRuntimeIds, state.runtimes, state.homeRuntimesUpdating,
+        activeHostId, activeHost?.name) {
         // Source-page identity survives navigation; chat payloads are not a card dependency.
         activeHost?.let { host -> state.homeCards.map { HostRuntimeRow(host.hostId, host.name, it) } }.orEmpty()
     }
@@ -1201,23 +1198,15 @@ internal fun RuntimeListScreen(
                 Box(
                     Modifier.fillMaxWidth().weight(1f).testTag("home-pull-refresh")
                         .pullToRefresh(
-                            // The modifier owns the gesture; the indicator's refreshing state is
-                            // separate so it can keep spinning while our softer release spring runs.
+                            // The list and indicator follow the gesture. The status dot owns sync feedback.
                             isRefreshing = false,
                             state = pullRefreshState,
                             enabled = !selecting,
                             onRefresh = {
-                                if (!pullRefreshing) {
-                                    pullRefreshing = true
-                                    onRetryHome()
-                                    scope.launch {
-                                        try {
-                                            pullRefreshState.animateToHidden()
-                                        } finally {
-                                            pullRefreshing = false
-                                        }
-                                    }
-                                }
+                                onRetryHome()
+                                // A successful pull stops at the threshold; release the gesture
+                                // independently of the network response.
+                                scope.launch { pullRefreshState.animateToHidden() }
                             },
                         ),
                 ) {
@@ -1493,7 +1482,7 @@ internal fun RuntimeListScreen(
                     }
                 PullToRefreshDefaults.Indicator(
                     state = pullRefreshState,
-                    isRefreshing = pullRefreshing,
+                    isRefreshing = false,
                     modifier = Modifier.align(Alignment.TopCenter),
                     containerColor = MaterialTheme.colorScheme.surface,
                     color = MaterialTheme.colorScheme.primary,
@@ -2013,108 +2002,7 @@ internal fun ChatScreen(
             if (model.closeSessionFromChat(plan.hostId, runtimeId, plan, confirmed = true)) actionHaptic()
         }
     }
-    val context = LocalContext.current
     val focusManager = LocalFocusManager.current
-    val voiceInput = remember(context, runtimeId, sessionId) { VoiceInputController(context) }
-    DisposableEffect(voiceInput) { onDispose { voiceInput.destroy() } }
-    val voiceLifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(voiceLifecycle, voiceInput) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE && voiceInput.phase == VoiceCapturePhase.Listening) {
-                voiceInput.stop()
-            }
-        }
-        voiceLifecycle.addObserver(observer)
-        onDispose { voiceLifecycle.removeObserver(observer) }
-    }
-    val voiceApiStore = remember(context) { VoiceCleanupApiStore(context) }
-    var voiceCleanupJob by remember(state.hostId, runtimeId, sessionId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    var voiceCleanupInProgress by remember(runtimeId, sessionId) { mutableStateOf(false) }
-    var voiceCleanupStatus by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
-    var voiceCleanupRawDraft by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
-    var voiceCleanupCleanedDraft by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
-    var voicePermissionError by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
-    var showVoicePrivacyNotice by remember { mutableStateOf(false) }
-    var systemSpeechExplained by rememberSaveable { mutableStateOf(false) }
-    fun cancelVoiceCleanup() {
-        voiceCleanupJob?.cancel()
-        voiceCleanupJob = null
-        voiceCleanupInProgress = false
-        voiceCleanupStatus = null
-        voiceCleanupRawDraft = null
-        voiceCleanupCleanedDraft = null
-    }
-    DisposableEffect(state.hostId, runtimeId, sessionId) {
-        onDispose { cancelVoiceCleanup() }
-    }
-    val beginVoiceRecognition: () -> Unit = {
-        voicePermissionError = null
-        showDeliveryChoices = false
-        focusManager.clearFocus()
-        cancelVoiceCleanup()
-        val expectedHost = state.hostId
-        voiceInput.start { recognized ->
-            if (model.state.value.hostId == expectedHost && model.state.value.selectedRuntimeId == runtimeId) {
-                val base = input
-                val prefix = base + if (base.isBlank() || base.endsWith("\n")) "" else "\n"
-                val rawDraft = prefix + recognized
-                setComposerInput(rawDraft)
-                model.saveDraft(runtimeId, rawDraft)
-                if (!matchesSelectedSlashCommand(rawDraft, selectedSlashCommandName)) selectedSlashCommandName = null
-                voiceCleanupJob = scope.launch {
-                    val config = try { voiceApiStore.load() }
-                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (_: Exception) { null }
-                    if (input != rawDraft || model.state.value.hostId != expectedHost) return@launch
-                    voiceCleanupInProgress = config != null
-                    val provider = config?.provider
-                    val result = if (provider != null) {
-                        try {
-                            val reply = model.requestVoiceProvider(provider, "clean", config.model, recognized)
-                            val text = (reply["text"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
-                            VoiceTextCleanupResult(requireNotNull(text?.takeIf { it.isNotBlank() }), VoiceCleanupMethod.Api)
-                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                        catch (_: Exception) { VoiceTextCleanupResult(VoiceTextCleanupRules.clean(recognized), VoiceCleanupMethod.ApiFallback) }
-                    } else VoiceTextCleanupApi.shared.clean(recognized, config)
-                    voiceCleanupInProgress = false
-                    val current = model.state.value
-                    if (current.hostId != expectedHost || current.selectedRuntimeId != runtimeId ||
-                        current.runtimes[runtimeId]?.sessionId != sessionId || input != rawDraft) return@launch
-                    if (result.text != recognized) {
-                        val cleanedDraft = prefix + result.text
-                        setComposerInput(cleanedDraft)
-                        model.saveDraft(runtimeId, cleanedDraft)
-                        voiceCleanupRawDraft = rawDraft
-                        voiceCleanupCleanedDraft = cleanedDraft
-                    }
-                    voiceCleanupStatus = when (result.method) {
-                        VoiceCleanupMethod.ApiFallback -> "模型不可用，已使用手机本地规则"
-                        VoiceCleanupMethod.Api -> "已用自定义模型清理口述".takeIf { result.text != recognized }
-                        VoiceCleanupMethod.Rules -> "已去除明显口癖".takeIf { result.text != recognized }
-                    }
-                }
-            }
-        }
-    }
-    val voicePermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) beginVoiceRecognition() else voicePermissionError = "请在系统设置中允许麦克风权限"
-    }
-    val requestVoicePermission: () -> Unit = {
-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            beginVoiceRecognition()
-        } else {
-            voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
-    val startVoiceInput: () -> Unit = {
-        if (!VoiceInputController.hasOnDeviceRecognition(context) && !systemSpeechExplained) {
-            showVoicePrivacyNotice = true
-        } else {
-            requestVoicePermission()
-        }
-    }
     // 这个 composer 上挂着的上传任务（taskId）。只有传完的才能随消息发出。
     // 关联记在 ViewModel（按会话）：退出会话窗口再回来，chip 原样恢复——上传不因退出窗口取消。
     val sessionKey = "$runtimeId/$sessionId"
@@ -2194,10 +2082,6 @@ internal fun ChatScreen(
         input = if (openClawComposer || kimiCode) "" else input,
         hasAttachments = hasComposerAttachments,
     )
-    var attachmentMenuExpanded by remember(runtimeId, sessionId) { mutableStateOf(false) }
-    LaunchedEffect(canAttachFiles) {
-        if (!canAttachFiles) attachmentMenuExpanded = false
-    }
     val queueSelectedAttachments: (List<android.net.Uri>) -> Unit = queueAttachments@{ uris ->
         if (!canAttachFiles || uris.isEmpty()) return@queueAttachments
         val remaining = (MAX_ATTACHMENTS_PER_MESSAGE - attachedTaskIds.size).coerceAtLeast(0)
@@ -2212,14 +2096,6 @@ internal fun ChatScreen(
             model.setComposerError(runtimeId, L10n.tr("一次最多发送 {0} 个文件", MAX_ATTACHMENTS_PER_MESSAGE))
         }
     }
-    val filePicker = rememberLauncherForActivityResult(
-        LocalDocumentsPicker(),
-        onResult = queueSelectedAttachments,
-    )
-    val photoPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(MAX_ATTACHMENTS_PER_MESSAGE),
-        onResult = queueSelectedAttachments,
-    )
     // Refresh replaces the visible conversation with a fresh projection. Remember the row the
     // user is looking at so the viewport can stay put instead of jumping to the newest message.
     var refreshAnchorMessageId by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
@@ -2237,7 +2113,6 @@ internal fun ChatScreen(
     }
     fun submitMessage(commandId: String?) {
         if (commandId == null) return
-        cancelVoiceCleanup()
         animateSend(commandId)
         actionHaptic()
         model.clearComposerError(runtimeId)
@@ -2263,7 +2138,6 @@ internal fun ChatScreen(
     }
     fun trackSubmission(commandId: String?) {
         if (commandId == null) return
-        cancelVoiceCleanup()
         actionHaptic()
         val submittedText = input
         model.clearComposerError(runtimeId)
@@ -2790,56 +2664,6 @@ internal fun ChatScreen(
                             },
                         )
                     }
-                    if (voiceInput.phase != VoiceCapturePhase.Idle || voicePermissionError != null || voiceInput.errorKey != null || voiceCleanupInProgress || voiceCleanupStatus != null) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Box(
-                                Modifier.padding(top = 6.dp).size(8.dp).clip(CircleShape)
-                                    .background(if (voicePermissionError != null || voiceInput.errorKey != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary),
-                            )
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                val status = when {
-                                    voicePermissionError != null -> voicePermissionError!!
-                                    voiceInput.errorKey != null -> voiceInput.errorKey!!
-                                    voiceInput.phase == VoiceCapturePhase.Finishing -> "正在整理语音"
-                                    voiceCleanupInProgress -> "正在去除口癖"
-                                    voiceCleanupStatus != null -> voiceCleanupStatus!!
-                                    voiceInput.isOnDevice -> "正在聆听 · 本机识别，不会自动发送"
-                                    else -> "正在聆听 · 系统识别，不会自动发送"
-                                }
-                                Text(L10n.tr(status), Modifier.semantics {
-                                    liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
-                                }, style = MaterialTheme.typography.labelSmall,
-                                    color = if (voicePermissionError != null || voiceInput.errorKey != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                                if (voiceCleanupInProgress) {
-                                    Text(L10n.tr("仅将本次识别文字发送到自定义 API"),
-                                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                } else if (voiceInput.phase != VoiceCapturePhase.Idle) {
-                                    Text(L10n.tr("请勿口述密码等敏感信息"), style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                if (voiceInput.phase == VoiceCapturePhase.Listening && voiceInput.transcript.isNotBlank()) {
-                                    Text(voiceInput.transcript, style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                }
-                                if (voiceCleanupCleanedDraft == input && voiceCleanupRawDraft != null) {
-                                    TextButton(onClick = {
-                                        val original = voiceCleanupRawDraft ?: return@TextButton
-                                        setComposerInput(original)
-                                        model.saveDraft(runtimeId, original)
-                                        voiceCleanupStatus = null
-                                        voiceCleanupRawDraft = null
-                                        voiceCleanupCleanedDraft = null
-                                    }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
-                                        Text(L10n.tr("还原识别原文"), style = MaterialTheme.typography.labelSmall)
-                                    }
-                                }
-                            }
-                        }
-                    }
                     Row(
                         Modifier.fillMaxWidth().navigationBarsPadding()
                             .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 12.dp),
@@ -2847,35 +2671,25 @@ internal fun ChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                     if (canAttachFiles) {
-                        Box(Modifier.padding(bottom = 4.dp)) {
-                            NeumorphIconButton(
-                                onClick = { attachmentMenuExpanded = true },
-                                icon = OrbisSymbols.AttachFile,
-                                contentDescription = L10n.tr("添加附件"),
-                                enabled = attachedTaskIds.size < MAX_ATTACHMENTS_PER_MESSAGE,
-                            )
-                            DropdownMenu(
-                                expanded = attachmentMenuExpanded,
-                                onDismissRequest = { attachmentMenuExpanded = false },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text(L10n.tr("照片")) },
-                                    onClick = {
-                                        attachmentMenuExpanded = false
-                                        photoPicker.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
-                                        )
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(L10n.tr("文件")) },
-                                    onClick = {
-                                        attachmentMenuExpanded = false
-                                        filePicker.launch(arrayOf("*/*"))
-                                    },
-                                )
-                            }
-                        }
+                        ComposerAddMenu(
+                            attachmentEnabled = attachedTaskIds.size < MAX_ATTACHMENTS_PER_MESSAGE,
+                            conversationKey = sessionKey,
+                            onPick = queueSelectedAttachments,
+                            onError = { model.setComposerError(runtimeId, it) },
+                            onSkills = if (canPickSkill && !input.trimStart().startsWith("/")) ({
+                                val draft = input.trimEnd().let { if (it.isEmpty()) "$" else "$it $" }
+                                setComposerInput(draft)
+                                model.saveDraft(runtimeId, draft)
+                                composerFocusRequester.requestFocus()
+                            }) else null,
+                            onCommands = if (composerCommands.isNotEmpty() && input.isBlank()) ({
+                                selectedSlashCommandName = null
+                                setComposerInput("/")
+                                model.saveDraft(runtimeId, "/")
+                                composerFocusRequester.requestFocus()
+                            }) else null,
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
                     }
                     OutlinedTextField(
                         value = composerValue,
@@ -2887,7 +2701,6 @@ internal fun ChatScreen(
                                 markedText = value.composition != null,
                             )
                             showDeliveryChoices = false
-                            cancelVoiceCleanup()
                             if (conversation.operationError != null) model.clearComposerError(runtimeId)
                             composerValue = value
                             model.saveDraft(runtimeId, value.text)
@@ -2904,28 +2717,7 @@ internal fun ChatScreen(
                         modifier = Modifier.weight(1f).focusRequester(composerFocusRequester)
                             .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
                         placeholder = { Text(L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        trailingIcon = {
-                            NeumorphIconButton(
-                                onClick = {
-                                    when (voiceInput.phase) {
-                                        VoiceCapturePhase.Listening -> voiceInput.stop()
-                                        VoiceCapturePhase.Idle -> startVoiceInput()
-                                        VoiceCapturePhase.Finishing -> Unit
-                                    }
-                                },
-                                icon = if (voiceInput.phase == VoiceCapturePhase.Listening) Icons.Rounded.StopCircle else Icons.Rounded.Mic,
-                                contentDescription = L10n.tr(when (voiceInput.phase) {
-                                    VoiceCapturePhase.Listening -> "结束语音输入"
-                                    VoiceCapturePhase.Finishing -> "正在整理语音"
-                                    VoiceCapturePhase.Idle -> "开始语音输入"
-                                }),
-                                enabled = (runtime != null || launchOpen) && voiceInput.phase != VoiceCapturePhase.Finishing,
-                                tint = if (voiceInput.phase == VoiceCapturePhase.Listening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                                compact = true,
-                                modifier = Modifier.testTag("chat-voice-input"),
-                            )
-                        },
-                        enabled = (runtime != null || launchOpen) && voiceInput.phase == VoiceCapturePhase.Idle,
+                        enabled = runtime != null || launchOpen,
                         minLines = 1,
                         maxLines = 5,
                     )
@@ -3365,21 +3157,6 @@ internal fun ChatScreen(
             },
         )
     }
-    if (showVoicePrivacyNotice) {
-        AlertDialog(
-            onDismissRequest = { showVoicePrivacyNotice = false },
-            title = { Text(L10n.tr("语音识别说明")) },
-            text = { Text(L10n.tr("此设备没有可用的本机语音识别服务。继续后，Android 系统语音服务可能通过网络处理音频。请勿口述密码等敏感信息。识别结果只写入当前草稿，不会自动发送。")) },
-            confirmButton = {
-                TextButton(onClick = {
-                    systemSpeechExplained = true
-                    showVoicePrivacyNotice = false
-                    requestVoicePermission()
-                }) { Text(L10n.tr("继续")) }
-            },
-            dismissButton = { TextButton(onClick = { showVoicePrivacyNotice = false }) { Text(L10n.tr("取消")) } },
-        )
-    }
 
 }
 
@@ -3782,7 +3559,7 @@ private fun DownloadTaskCard(
         (task.sourcePath != null || task.sourceArtifactId != null)
     val canOpen = task.status == "completed" && task.savedLocation != null
     val actionHint = when {
-        canOpen -> L10n.tr("打开")
+        canOpen -> null
         !active && !canRetry -> null
         active -> L10n.tr("暂停")
         !connected -> L10n.tr("连接电脑后继续")
@@ -3839,6 +3616,9 @@ private fun DownloadTaskCard(
                 }
                 if (!selectionMode && actionHint != null) Text(actionHint, style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary)
+                if (canOpen && !selectionMode) {
+                    DownloadShareButton(task, Modifier.testTag("download-card-share-${task.taskId}"))
+                }
                 OrbisSelectionIndicator(selected, selectionMode)
             }
             if (active || task.status in setOf("paused", "cancelled", "failed")) {
@@ -3958,7 +3738,6 @@ internal fun ConnectionStatus(
     // SC53: background reads keep the transport label and capsule geometry stable.
     val label = when {
         failed -> L10n.tr("同步失败")
-        syncing -> L10n.tr("正在加载会话")
         secured -> transportPathLabel(path) ?: L10n.tr("中继")
         connection == RelayConnection.ONLINE -> L10n.tr("正在建立安全通道")
         else -> relayConnectionText(connection)
@@ -5671,7 +5450,7 @@ internal fun LaunchNotice(launch: LaunchState, onRetry: () -> Unit, onBack: () -
                 if (rejected && onAbandon != null) {
                     NeumorphTextButton(L10n.tr("返回新建"), onClick = onAbandon, enabled = !launch.endingWait, modifier = Modifier.testTag("launch-abandon"))
                 } else {
-                    NeumorphTextButton(if (onAbandon == null) L10n.tr("重试") else L10n.tr("核对原启动"),
+                    if (!launch.configured) NeumorphTextButton(L10n.tr("重试"),
                         onClick = onRetry, enabled = !launch.endingWait, icon = OrbisSymbols.Refresh, modifier = Modifier.testTag("launch-retry"))
                     if (onAbandon != null) NeumorphTextButton(L10n.tr("结束等待"), onClick = { confirmAbandon = true },
                         enabled = !launch.endingWait, modifier = Modifier.testTag("launch-abandon"))

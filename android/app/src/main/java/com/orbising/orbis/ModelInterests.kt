@@ -4,11 +4,25 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
-/** FT-G03: each view releases only its own interest; the lightweight home baseline
- * remains. Capabilities also authorize the home Close action until catalog paging. */
+/** Capabilities authorize the home Close action without reading execution or interactions. */
+internal val IDLE_HOME_AGENT_MODEL_DOMAINS = listOf("identity", "capabilities")
 internal val HOME_AGENT_MODEL_DOMAINS = listOf("identity", "execution", "interactions", "capabilities")
 internal val CHAT_AGENT_MODEL_DOMAINS = listOf("delivery", "model", "context", "permissions")
 internal val HOME_HOST_MODEL_DOMAINS = listOf("identity", "backends", "catalog", "providers")
+
+internal fun String?.isHomeActivityHint(): Boolean =
+    this == "running" || this == "waiting_local_interaction"
+
+internal fun RemoteState.homeModelPriority(runtime: RuntimeSummary): Boolean =
+    selectedRuntimeId == runtime.runtimeId || runtime.status.isHomeActivityHint() ||
+        runtime.presentationStatus in setOf("background", "background_commands", "compacting") ||
+        hasPendingInteraction(runtime.runtimeId)
+
+internal fun RemoteState.homeModelTargets(activeHints: Set<String>): Pair<List<RuntimeSummary>, List<RuntimeSummary>> {
+    val closing = closingRuntimeIds
+    return runtimes.values.filterNot { it.runtimeId in closing }
+        .partition { it.runtimeId in activeHints || homeModelPriority(it) }
+}
 
 internal fun AgentStateRead.matchesInterest(wanted: List<String>, now: Long): Boolean =
     domains == wanted.toSet() && (now - sentAt < 14_000 || scope == "host" && "catalog" in pendingDomains && now - sentAt < 45_000)

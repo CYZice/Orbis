@@ -96,7 +96,9 @@ Host↔Relay↔手机两段可分别选择ws/quic/auto，默认WS/shared；显�
 
 ### 2026-11-06 PERF-08 补充：首页与持续生成期间的发布、视口（待用户验证）
 
-沿用 S10–S11 / S18、V01 / V09–V10 / V21。首页标题、排序与卡片事实由两端后台 worker 派生，完整快照保留，聊天正文不是卡片视图的依赖。iOS 历史页合并与来源映射由独立 worker 处理，提交核对 Host、会话、分支、来源和输入代次；实时消息与乐观发送继续按既有身份对账。实现见 [HomePresentation.kt](../../android/app/src/main/java/com/orbising/orbis/HomePresentation.kt)、[OrbisStore.swift](../../ios/Orbis/Orbis/OrbisStore.swift)、[SessionHistory.swift](../../ios/Orbis/Orbis/SessionHistory.swift)。首页阶段证据 `.artifacts/ui-regression/20261106-home-history-publication/`。
+沿用 S10–S11 / S18、V01 / V09–V10 / V21。首页标题、排序与卡片事实由两端后台 worker 派生。iOS 历史页合并与来源映射由独立 worker 处理，提交核对 Host、会话、分支、来源和输入代次。实时消息与乐观发送继续按既有身份对账。实现见 [HomePresentation.kt](../../android/app/src/main/java/com/orbising/orbis/HomePresentation.kt)、[OrbisStore.swift](../../ios/Orbis/Orbis/OrbisStore.swift)、[SessionHistory.swift](../../ios/Orbis/Orbis/SessionHistory.swift)。首页阶段证据 `.artifacts/ui-regression/20261106-home-history-publication/`。
+
+Android 首页以认证后的在线目录为加载边界。目录一到即可显示具有会话身份的卡片，状态随对应模型更新。运行中、待确认及正在查看的会话优先读取模型，空闲会话只读身份和关闭能力，历史正文在打开或恢复选中的会话时读取。正在关闭的会话不发起新读取。首页按待处理交互、正在运行和最近活动排序，侧栏项目按当前可见会话的活动时间排序。
 
 iOS 转录与行内容版本由后台计算，相同派生结果复用，UI 使用版本标识比较长轮次；一次被拒绝的发布没有新输入时结束处理，避免同一快照反复计算。滚动保留原有底部尺寸锚点和阅读交互处理。本轮尝试的转录发布时冻结位置策略未通过阅读回归，已撤回；静止阅读时收到新提问的锚点偏移仍待修复，首次失败和原断言保留。实现与断言见 [Presentation.swift](../../ios/Orbis/Orbis/Presentation.swift)、[ChatView.swift](../../ios/Orbis/Orbis/ChatView.swift)、[HomeHistoryPublicationTests.swift](../../ios/Orbis/Tests/HomeHistoryPublicationTests.swift)、[ChatViewportInstrumentedTest.kt](../../android/app/src/androidTest/java/com/orbising/orbis/ChatViewportInstrumentedTest.kt)、[OrbisUITests.swift](../../ios/Orbis/UITests/OrbisUITests.swift)。键盘 / 持续生成阶段的自动结果、首次失败、环境限制和资源核验见 `.artifacts/ui-regression/20261106-keyboard-streaming/verification.json`。模拟器和源码结果不能作为现场卡死已消除的证据；真实 iOS 软键盘、真机体感与生产流量仍待用户验证。
 

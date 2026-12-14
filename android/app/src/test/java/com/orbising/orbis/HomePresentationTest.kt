@@ -6,16 +6,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HomePresentationTest {
-    @Test fun coldStartWaitsForTheDirectoryAndEveryCompleteCard() {
+    @Test fun authenticatedDirectoryPublishesBeforeAnyAgentRead() {
         val f = HomeLoadingFixture()
         assertTrue(f.state.homeRuntimesLoading)
         f.directory(f.runtime("a"), f.runtime("b"))
-        f.beginRead("a"); f.beginRead("b")
-        f.facts("a", setOf("identity", "execution")); f.facts("b")
-        assertTrue(f.state.homeCards.isEmpty())
-        f.facts("a", setOf("interactions"))
         assertEquals(2, f.state.homeCards.size)
-        assertFalse(f.state.homeRuntimesUpdating)
+        assertTrue(f.state.homeCards.all { it.runtime.status == "unknown" })
+        assertEquals(HomeSyncStatus.Idle, f.state.homeSyncStatus)
+        f.beginRead("a"); f.beginRead("b")
+        f.facts("a", setOf("identity", "execution"), phase = "running")
+        assertEquals(listOf("running", "unknown"), f.state.homeCards.map { it.runtime.status })
     }
 
     @Test fun emptyStateRequiresAnAuthenticatedDirectory() {
@@ -27,16 +27,13 @@ class HomePresentationTest {
         assertEquals(emptyList<HomeRuntimeCard>(), f.state.homeSnapshot)
     }
 
-    @Test fun refreshPublishesAllVisibleFieldsTogether() {
+    @Test fun refreshPublishesEachCardWithoutWaitingForOtherReads() {
         val f = HomeLoadingFixture(); f.complete("a", "b")
-        val before = f.state.homeCards
+        val before = f.state.homeCards.single { it.runtime.runtimeId == "b" }
         f.beginRead("a"); f.beginRead("b")
         f.facts("a", setOf("identity", "execution"), title = "更新后的完整会话", phase = "running", revision = 2)
-        f.facts("b", revision = 2)
-        assertEquals(before, f.state.homeCards)
-        assertTrue(f.state.homeRuntimesUpdating)
-        f.facts("a", setOf("interactions"), revision = 2)
         assertEquals("更新后的完整会话", f.state.homeCards.first { it.runtime.runtimeId == "a" }.title)
+        assertEquals(before, f.state.homeCards.single { it.runtime.runtimeId == "b" })
         assertFalse(f.state.homeRuntimesUpdating)
     }
 
@@ -52,18 +49,18 @@ class HomePresentationTest {
         assertFalse(f.state.homeRuntimesUpdating)
     }
 
-    @Test fun replacementRetainsTheOldCardButCannotOperateOnTheNewSession() {
+    @Test fun replacementPublishesItsOwnRouteWithoutReusingTheOldIdentity() {
         val f = HomeLoadingFixture(); f.complete("a")
         val before = f.state.homeCards.single()
         f.receive("""{"type":"runtime.online","runtime":{"runtimeId":"a","sessionId":"replacement","name":"Agent","cwd":"","status":"unknown"}}""")
-        assertEquals(before, f.state.homeCards.single())
+        assertEquals("replacement", f.state.homeCards.single().runtime.sessionId)
         assertFalse(f.state.homeCardIsCurrent(before))
         f.beginRead("a"); f.facts("a", title = "替换完成")
         assertEquals("替换完成", f.state.homeCards.single().title)
         assertTrue(f.state.homeCardIsCurrent(f.state.homeCards.single()))
     }
 
-    @Test fun reconnectAndHostEpochChangeKeepTheCompleteSnapshot() {
+    @Test fun reconnectKeepsCardsUntilTheNewDirectoryArrives() {
         val f = HomeLoadingFixture(); f.complete("a")
         val before = f.state.homeCards
         f.state = f.state.markReconnecting()
@@ -71,24 +68,24 @@ class HomePresentationTest {
         f.state = f.state.copy(e2eReady = true)
         assertTrue(f.state.homeRuntimesUpdating)
         f.directory(f.runtime("a"), epoch = "new-epoch")
-        assertEquals(before, f.state.homeCards)
-        f.beginRead("a"); f.facts("a", title = "重新连接完成")
         assertFalse(f.state.homeRuntimesUpdating)
+        f.receive("""{"type":"runtime.offline","runtimeId":"a"}""")
+        assertTrue(f.state.homeCards.isEmpty())
     }
 
-    @Test fun failureAndTimeoutKeepCardsAndRetryCanRecover() {
+    @Test fun individualReadFailuresAndTimeoutsDoNotBlockTheDirectory() {
         val f = HomeLoadingFixture(); f.complete("a", "b")
         val before = f.state.homeCards
         val request = f.beginRead("b")
         f.receive("""{"type":"protocol.error","code":"session_request_failed","requestId":"$request","message":"读取失败"}""")
-        assertEquals("读取失败", f.state.homeRuntimesError)
+        assertNull(f.state.homeRuntimesError)
         assertEquals(before, f.state.homeCards)
         val retry = f.beginRead("b")
         assertNull(f.state.homeRuntimesError)
         f.state = f.state.failHomeRead(retry, "会话读取超时，请重试")
-        assertEquals("会话读取超时，请重试", f.state.homeRuntimesError)
-        f.facts("b", revision = 2)
         assertNull(f.state.homeRuntimesError)
+        f.facts("b", title = "已恢复", revision = 2)
+        assertEquals("已恢复", f.state.homeCards.single { it.runtime.runtimeId == "b" }.title)
         assertFalse(f.state.homeRuntimesUpdating)
     }
 
@@ -97,41 +94,36 @@ class HomePresentationTest {
         assertEquals(HomeSyncStatus.Syncing, f.state.homeSyncStatus)
         f.complete("a")
         assertEquals(HomeSyncStatus.Idle, f.state.homeSyncStatus)
-        val request = f.beginRead("a")
-        assertEquals(HomeSyncStatus.Syncing, f.state.homeSyncStatus)
-        f.state = f.state.failHomeRead(request, "会话读取超时，请重试")
-        assertEquals(HomeSyncStatus.Failed("会话读取超时，请重试"), f.state.homeSyncStatus)
+        val disconnected = f.state.markReconnecting().copy(connection = RelayConnection.OFFLINE)
+        assertEquals(HomeSyncStatus.Failed("电脑未连接，请重试"), disconnected.homeSyncStatus)
         assertFalse(f.state.homeRuntimesLoading)
         f.beginRead("a"); f.facts("a", revision = 2)
         assertEquals(HomeSyncStatus.Idle, f.state.homeSyncStatus)
     }
 
-    @Test fun unknownOrPartialDomainsNeverProduceHalfLoadedCards() {
+    @Test fun unknownInteractionDataLeavesTheRoutableCardVisible() {
         val f = HomeLoadingFixture(); f.directory(f.runtime("a")); f.beginRead("a")
         f.facts("a", setOf("identity", "execution"))
         f.facts("a", setOf("interactions"), completeness = "partial", projectionComplete = false)
-        assertTrue(f.state.homeCards.isEmpty())
-        assertNotNull(f.state.homeRuntimesError)
+        assertFalse(f.state.homeCards.single().hasPendingInteraction)
+        assertNull(f.state.homeRuntimesError)
         f.facts("a", setOf("interactions"), revision = 2, availability = "unknown")
-        assertTrue(f.state.homeCards.isEmpty())
+        assertEquals(1, f.state.homeCards.size)
         f.facts("a", setOf("interactions"), revision = 3)
         assertEquals(1, f.state.homeCards.size)
     }
 
-    @Test fun newDesktopCodexSessionCompletesSplitHomeReadsAndRetryWithoutRestarting() {
+    @Test fun newDesktopCodexSessionIsVisibleBeforeItsSplitModelReadCompletes() {
         val f = HomeLoadingFixture(); f.complete("existing")
-        val before = f.state.homeCards
         val id = "codex-desktop:new-thread"
         f.receive("""{"type":"runtime.online","runtime":{"runtimeId":"$id","sessionId":"$id","name":"Agent","cwd":"","status":"unknown"}}""")
         f.beginRead(id, agentKind = null)
-        assertEquals(before, f.state.homeCards)
-        assertEquals(HomeSyncStatus.Syncing, f.state.homeSyncStatus)
+        assertEquals(2, f.state.homeCards.size)
+        assertEquals(HomeSyncStatus.Idle, f.state.homeSyncStatus)
         f.facts(id, setOf("execution"), agentKind = "codexDesktop")
-        assertEquals(before, f.state.homeCards)
         f.facts(id, setOf("identity"), agentKind = "codexDesktop")
         f.facts(id, setOf("interactions"), availability = "unknown", agentKind = "codexDesktop")
-        assertTrue(f.state.homeSyncStatus is HomeSyncStatus.Failed)
-        assertEquals(before, f.state.homeCards)
+        assertEquals(HomeSyncStatus.Idle, f.state.homeSyncStatus)
         f.facts(id, setOf("interactions"), revision = 2, agentKind = "codexDesktop")
         assertEquals(HomeSyncStatus.Idle, f.state.homeSyncStatus)
         assertEquals(2, f.state.homeCards.size)
@@ -233,12 +225,12 @@ class HomePresentationTest {
 
     @Test fun nativeCodexRecencyOutranksDiskModifiedAtAndToolOutput() {
         val active = RuntimeSummary("active", "Codex", "C:/Alpha", "running",
-            sessionId = "alpha", agentKind = "codex")
+            sessionId = "alpha", agentKind = "codex", codexCatalogId = "codex:alpha")
         val older = RuntimeSummary("older", "Codex", "C:/Beta", "idle",
             sessionId = "beta", agentKind = "codex")
         val state = RemoteState(
             sessions = mapOf(
-                "alpha" to SessionCatalogEntry("alpha", cwd = "C:/Alpha",
+                "codex:alpha" to SessionCatalogEntry("codex:alpha", cwd = "C:/Alpha",
                     modifiedAt = 900_000L, recencyAt = 5_000L),
                 "beta" to SessionCatalogEntry("beta", cwd = "C:/Beta",
                     modifiedAt = 100_000L, recencyAt = 8_000L),
@@ -251,9 +243,17 @@ class HomePresentationTest {
         )
         assertEquals(5_000L, state.homeActivityAt(active))
         assertEquals(8_000L, state.homeActivityAt(older))
-        assertEquals("older", state.orderHomeCards(listOf(
+        assertEquals("active", state.orderHomeCards(listOf(
             HomeRuntimeCard(active, "Alpha", false),
             HomeRuntimeCard(older, "Beta", false),
+        )).first().runtime.runtimeId)
+        assertEquals("older", state.orderHomeCards(listOf(
+            HomeRuntimeCard(active.copy(status = "idle"), "Alpha", false),
+            HomeRuntimeCard(older, "Beta", false),
+        )).first().runtime.runtimeId)
+        assertEquals("older", state.orderHomeCards(listOf(
+            HomeRuntimeCard(active, "Alpha", false),
+            HomeRuntimeCard(older, "Beta", true),
         )).first().runtime.runtimeId)
         val nextTurn = state.copy(conversations = state.conversations + ("active" to
             RuntimeConversation(turnTimings = mapOf("new-turn" to

@@ -166,9 +166,10 @@ class OptimisticPresentationInstrumentedTest {
 
     // SC73: abandoning uncertainty requires confirmation; cancel keeps the original guard.
     @Test fun uncertainLaunchCanOnlyBeAbandonedAfterConfirmation() {
-        val launch = LaunchState("request", "launch:request", emptyMap(), "app", "/repo", "claude", null, unconfirmed = true)
+        val launch = LaunchState("request", "launch:request", emptyMap(), "app", "/repo", "claude", null, unconfirmed = true, configured = true)
         var abandons = 0
         compose.setContent { OrbisTheme { LaunchNotice(launch, {}, {}, onAbandon = { abandons++ }) } }
+        compose.onNodeWithTag("launch-retry").assertDoesNotExist()
         compose.onNodeWithTag("launch-abandon").performClick()
         compose.runOnIdle { assertEquals(0, abandons) }
         compose.onNodeWithText("取消").performClick()

@@ -6,8 +6,8 @@ import org.junit.Test
 
 class HomePresentationWorkerTest {
     // A stream changes history, not the card's identity/status/title. Sorting must stay off UI
-    // and its unchanged result must be reused; partial model reads keep the last complete cards.
-    @Test fun `stream updates reuse cards and partial reads retain the complete snapshot`() = runBlocking {
+    // and its unchanged result must be reused.
+    @Test fun `stream updates and read bookkeeping reuse cards while new facts publish`() = runBlocking {
         val fixture = HomeLoadingFixture().also { it.complete("a", "b") }
         val caller = Thread.currentThread()
         var sorts = 0
@@ -23,7 +23,7 @@ class HomePresentationWorkerTest {
         assertEquals(1, sorts)
         assertEquals(1, facts)
         fixture.beginRead("a")
-        assertSame(fixture.state.homeSnapshot, worker.resolve(HomePresentationRequest(fixture.state, AppLanguage.Chinese)))
+        assertSame(cards, worker.resolve(HomePresentationRequest(fixture.state, AppLanguage.Chinese)))
         fixture.facts("a", title = "renamed", revision = 2)
         assertEquals("renamed", worker.resolve(HomePresentationRequest(fixture.state, AppLanguage.Chinese))!!.first { it.runtime.runtimeId == "a" }.title)
         assertEquals(2, sorts)

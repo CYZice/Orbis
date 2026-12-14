@@ -53,6 +53,28 @@ class DrawerCatalogWorkerTest {
         assertEquals(1, worker.resolve(request(state, filter.copy(query = "/other"))).content.directoryCount)
     }
 
+    @Test fun `projects reorder by the latest visible conversation and follow live activity`() = runBlocking {
+        val alpha = CodexSessionProject("alpha", "Alpha", "/alpha")
+        val beta = CodexSessionProject("beta", "Beta", "/beta")
+        val a = session.copy(sessionId = "codex-history:a", cwd = alpha.cwd, codexProject = alpha,
+            modifiedAt = 900, recencyAt = 100)
+        val hidden = a.copy(sessionId = "codex-history:hidden", recencyAt = 800, archived = true)
+        val b = session.copy(sessionId = "codex-history:b", cwd = beta.cwd, codexProject = beta,
+            modifiedAt = 100, recencyAt = 200)
+        val active = runtime.copy(sessionId = "desktop-a", codexCatalogId = a.sessionId, cwd = a.cwd,
+            agentKind = "codexDesktop")
+        val state = initial.copy(unifiedCodexHistory = true,
+            sessions = listOf(a, b, hidden).associateBy { it.sessionId }, runtimes = mapOf("r" to active))
+        val worker = DrawerCatalogWorker()
+        fun DrawerCatalogProjection.projectIds() = content.sections.single().directories.map { it.projectId }
+        assertEquals(listOf("beta", "alpha"), worker.resolve(request(state)).projectIds())
+        assertEquals(listOf("alpha"), worker.resolve(request(state, filter.copy(archived = true))).projectIds())
+        val turn = RuntimeConversation(turnTimings = mapOf("turn" to TurnTiming("turn", startedAt = 300)))
+        assertEquals(listOf("alpha", "beta"), worker.resolve(request(state.copy(
+            conversations = mapOf("r" to turn),
+        ))).projectIds())
+    }
+
     @Test fun `host enablement hides cached rows without deleting them and retires the old view`() = runBlocking {
         val worker = DrawerCatalogWorker()
         val cached = worker.resolve(request())

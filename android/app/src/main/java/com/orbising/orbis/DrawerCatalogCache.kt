@@ -27,7 +27,8 @@ internal class DrawerCatalogCache(private val titles: SessionTitleCache = Sessio
             previous.hostId == state.hostId && previous.hostName == state.hostName && previous.kimiCodeSupported == state.kimiCodeSupported && previous.kimiCodeDesktopSupported == state.kimiCodeDesktopSupported &&
             previous.unifiedCodexHistory == state.unifiedCodexHistory && previous.sessions === state.sessions && previous.runtimes === state.runtimes &&
             (previous.ledger === state.ledger || OperationKinds.archiveOverrides(previous.ledger) == OperationKinds.archiveOverrides(state.ledger)) &&
-            !catalogTranscriptChanged(previous, state, titles, counts = true)) {
+            !catalogTranscriptChanged(previous, state, titles, counts = true) &&
+            state.runtimes.values.all { previous.homeActivityAt(it) == state.homeActivityAt(it) }) {
             source = state
             return tree
         }

@@ -1426,6 +1426,7 @@ internal data class CachedSessionRow(
     val title: String,
     val messageCount: Int,
     val modifiedAt: Long,
+    val activityAt: Long = catalogEntry?.recencyAt ?: modifiedAt,
 )
 
 /** One directory node in the cached-history tree. */
@@ -1438,7 +1439,7 @@ internal data class CachedDirectoryGroup(
     val projectId: String? = null,
     val isRecentCodex: Boolean = false,
 ) {
-    val modifiedAt: Long = sessions.maxOfOrNull(CachedSessionRow::modifiedAt) ?: 0L
+    val activityAt: Long = sessions.maxOfOrNull(CachedSessionRow::activityAt) ?: 0L
     val key: String get() = projectId ?: when {
         isRecentCodex -> "codex-recent"
         else -> cwd
@@ -1531,6 +1532,7 @@ internal fun cachedHistoryRows(
             title = title(sessionId, runtime),
             messageCount = state.conversations[runtime.runtimeId]?.messages?.size ?: 0,
             modifiedAt = session?.modifiedAt ?: 0L,
+            activityAt = runtimes.maxOf(state::homeActivityAt),
         )
     }
     for (session in catalog.values) {
@@ -1574,7 +1576,7 @@ internal fun groupCachedHistoryRows(
                     CachedHistoryGroupKey.RecentCodex -> ""
                 },
                 sessions = directoryRows.sortedWith(
-                    compareByDescending<CachedSessionRow> { it.sortKey() }
+                    compareByDescending<CachedSessionRow> { it.activityAt }
                         .thenBy { it.sessionId },
                 ),
                 label = when (group) {
@@ -1586,10 +1588,7 @@ internal fun groupCachedHistoryRows(
                 isRecentCodex = group == CachedHistoryGroupKey.RecentCodex,
             )
         }
-        .sortedWith(
-            compareByDescending<CachedDirectoryGroup> { it.modifiedAt }
-                .thenBy { it.label ?: it.cwd },
-        )
+        .sortedWith(drawerDirectoryOrder)
     return listOf(CachedHostGroup(hostId, hostName, directories))
 }
 
@@ -1606,15 +1605,8 @@ private sealed interface CachedHistoryGroupKey {
 internal fun cachedHistoryTree(states: List<RemoteState>): List<CachedHostGroup> =
     states.flatMap(::cachedHistoryTree)
 
-/**
- * Newest-first sort key for a row. Online Sessions are treated as freshest (current time) so they
- * surface at the top of a directory even when the catalog has not seen their first message yet;
- * cached entries fall back to the catalog's `modifiedAt` and finally the sessionId hash.
- */
-private fun CachedSessionRow.sortKey(): Long = when {
-    isOnline && catalogEntry == null -> Long.MAX_VALUE
-    else -> catalogEntry?.modifiedAt ?: sessionId.hashCode().toLong()
-}
+internal val drawerDirectoryOrder = compareByDescending<CachedDirectoryGroup> { it.activityAt }
+    .thenBy { it.label ?: it.cwd }.thenBy { it.key }
 
 private fun RuntimeConversation.withoutActiveTurn(): RuntimeConversation {
     // Directory and ctl status are hints; only a source transaction can finish a replicated turn.

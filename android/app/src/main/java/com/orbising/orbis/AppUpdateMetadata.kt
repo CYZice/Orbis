@@ -13,12 +13,13 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
-internal const val ORBIS_DOWNLOAD_PAGE_URL = "https://github.com/CYZice/Orbis/releases/latest"
+internal const val ORBIS_RELEASES_URL = "https://github.com/CYZice/Orbis/releases"
+internal const val ORBIS_DOWNLOAD_PAGE_URL = "$ORBIS_RELEASES_URL/latest"
 internal const val APP_UPDATE_AUTO_CHECK_INTERVAL_MS = 4L * 60L * 60L * 1000L
 internal const val APP_UPDATE_SNOOZE_DURATION_MS = 24L * 60L * 60L * 1000L
 
 private val ALLOWED_UPDATE_HOSTS = setOf("orbising.com")
-private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+internal val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
 private val updateJson = Json { ignoreUnknownKeys = true }
 
 internal data class AndroidReleaseCandidate(
@@ -29,7 +30,7 @@ internal data class AndroidReleaseCandidate(
     val fallbackDownloadPageUrl: String = ORBIS_DOWNLOAD_PAGE_URL,
 )
 
-internal enum class AppUpdateManualNotice {
+internal enum class AppUpdateCheckNotice {
     UpToDate,
     CheckFailed,
 }

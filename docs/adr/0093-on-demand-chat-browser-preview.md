@@ -101,7 +101,7 @@ Web 阅读器是 App 按需创建的系统组件实例：iOS `WKWebView`、Andro
 - JPEG、PNG（8 MiB，最多 1600 万像素）：气泡内缩略图，全屏可缩放；iOS ImageIO、Android BitmapFactory 采样解码。
 - PDF（12 MiB，最多 100 页）：气泡内首屏，全屏逐页翻阅和缩放；iOS Core Graphics、Android PdfRenderer 只绘制当前页，不激活链接或表单。文本 `.txt/.log/.json/.csv`（256 KiB、UTF-8）保持只读等宽显示；`.md` 以相同上限交给原生 Markdown 阅读器渲染，不启动 WebView 或执行文档中的 HTML／代码，长内容限量展示（见 FILE-PREVIEW-07）。
 - MP4（16 MiB，最长 3 分钟）：由用户在原卡点「预览」，校验后进入全屏；文件暂存到 App 私有目录，使用 iOS AVKit (`AVPlayerViewController`) / Android `MediaPlayer`，不自动播放、不边下边播、不请求外部媒体资源。不能播放、超限或中断时保留独立下载。
-- Office (`.doc/.docx/.xls/.xlsx/.ppt/.pptx`) 聊天中先按「下载」。下载页在 iOS 用 Quick Look（最多 32 MiB 的已校验私有副本、禁用编辑），Android 可显式「用其他 App 打开」，只授予所选文件的读取权限；没有阅读器时原件仍可保存或分享。大文件不因进入下载页绕开 App 内置阅读器的限额。
+- Office (`.doc/.docx/.xls/.xlsx/.ppt/.pptx`) 聊天中先按「下载」。iOS 下载页用 Quick Look（最多 32 MiB 的已校验私有副本、禁用编辑）。Android 下载卡片和预览页各提供一个分享图标，通过系统分享面板把原件交给支持接收该文件的 App。大文件不因进入下载页绕开 App 内置阅读器的限额。
 - 原生格式需 Host 在加密握手声明 `file.preview-v2`，App 才发送标明格式的限额请求；网页需 `file.preview-web-v1`。Host 缺少某类能力时，该类文件卡保持原有下载卡，不显示预览入口、不发取件请求。不支持远程预览的文件仍可显式下载，支持的本机类型可离线读取。新格式只回应显式的限额请求，不主动推送。图片解码、PDF 绘制、文件读写和摘要校验移出 UI 线程；未校验或超限的文件不会交给阅读器。
 
 实现：[工作区链接识别](../../packages/host/src/workspace-output-references.ts)、[消息投影](../../packages/host/src/device-message-rendering.ts)、[格式协议](../../packages/protocol/src/file-preview.ts)、[iOS 阅读器](../../ios/Orbis/Orbis/NativeFileReader.swift)、[Android 阅读器](../../android/app/src/main/java/com/orbising/orbis/NativeFileReader.kt)。
@@ -115,7 +115,7 @@ Web 阅读器是 App 按需创建的系统组件实例：iOS `WKWebView`、Andro
 ## FILE-PREVIEW-05：阅读页与图片查看
 
 - 首次打开时阅读区先透明、再出现白底白框：Android 两个全屏阅读页（聊天全屏与下载页）未套共用页面框架，入场动画期间没有页面底色，顶栏也不避让状态栏；WebView 创建即铺白底，渲染完成前就露出白块。两端内嵌区在页面就绪时又从灰色底切成白色，加载圈压在白框里。
-- 两端全屏阅读页使用与其他整页相同的顶栏和底色（Android 改用共用 `Scaffold` + `RemoteTopAppBar`，避让系统栏；下载页的「用其他 App 打开」改为顶栏图标，与分享并列，打不开时才在阅读区顶部提示）。内嵌区在加载、渲染和结果阶段保持同一底色；网页在实际绘制前隐藏 WebView，绘制后淡入（减弱动态效果时直接显示）。
+- 两端全屏阅读页使用与其他整页相同的顶栏和底色（Android 改用共用 `Scaffold` + `RemoteTopAppBar`，避让系统栏，下载文件预览的分享图标位于顶栏）。内嵌区在加载、渲染和结果阶段保持同一底色；网页在实际绘制前隐藏 WebView，绘制后淡入（减弱动态效果时直接显示）。
 - 图片与 PDF 页全屏铺满阅读区，双指缩放至 4 倍，双击在点击处放大到 2.5 倍、再次双击复原；1 倍时单指横滑仍交给页面返回。气泡缩略图不变。
 
 实现：[Android 视图](../../android/app/src/main/java/com/orbising/orbis/ChatFilePreviewView.kt)、[Android 阅读器](../../android/app/src/main/java/com/orbising/orbis/NativeFileReader.kt)、[iOS 视图](../../ios/Orbis/Orbis/ChatFilePreviewView.swift)、[iOS 阅读器](../../ios/Orbis/Orbis/NativeFileReader.swift)。

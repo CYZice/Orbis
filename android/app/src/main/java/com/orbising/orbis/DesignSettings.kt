@@ -37,8 +37,8 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
     onOpenAgent: () -> Unit = {},
     onOpenResources: (() -> Unit)? = null) {
     var fallbackResourcesOpen by rememberSaveable { mutableStateOf(false) }
-    var languageOpen by rememberSaveable { mutableStateOf(false) }
     var voiceOpen by remember { mutableStateOf(false) }
+    var languageOpen by rememberSaveable { mutableStateOf(false) }
     var extensionsOpen by rememberSaveable { mutableStateOf(false) }
     var telemetryEnabled by remember(state.hostId) { mutableStateOf(false) }
     var telemetryStatus by remember(state.hostId) { mutableStateOf(L10n.tr("正在读取设置…")) }
@@ -185,16 +185,16 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(L10n.tr("当前版本"), style = MaterialTheme.typography.titleMedium)
                         val subtitle = when {
-                            availableUpdate != null -> L10n.tr("发现新版本 {0}", availableUpdate.versionTag)
                             checking -> L10n.tr("正在检查更新…")
-                            AppUpdateController.manualNotice == AppUpdateManualNotice.UpToDate -> L10n.tr("已是最新版本")
-                            AppUpdateController.manualNotice == AppUpdateManualNotice.CheckFailed -> L10n.tr("无法检查更新，请稍后重试")
+                            AppUpdateController.checkNotice == AppUpdateCheckNotice.CheckFailed -> L10n.tr("无法检查更新，请稍后重试")
+                            availableUpdate != null -> L10n.tr("发现新版本 {0}", availableUpdate.versionTag)
+                            AppUpdateController.checkNotice == AppUpdateCheckNotice.UpToDate -> L10n.tr("已是最新版本")
                             else -> ""
                         }
                         if (subtitle.isNotEmpty()) {
                             val subColor = when {
-                                availableUpdate != null -> LocalOrbisPalette.current.warning
-                                AppUpdateController.manualNotice == AppUpdateManualNotice.CheckFailed -> MaterialTheme.colorScheme.error
+                                !checking && AppUpdateController.checkNotice == AppUpdateCheckNotice.CheckFailed -> MaterialTheme.colorScheme.error
+                                !checking && availableUpdate != null -> LocalOrbisPalette.current.warning
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             }
                             Text(subtitle, style = MaterialTheme.typography.labelMedium, color = subColor)

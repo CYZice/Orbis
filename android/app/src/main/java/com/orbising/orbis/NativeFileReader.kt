@@ -1,6 +1,7 @@
 package com.orbising.orbis
 
 import android.widget.FrameLayout
+import android.widget.Toast
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
@@ -45,7 +46,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -504,24 +504,15 @@ internal fun DownloadedFileReaderPage(task: ArtifactDownload, onBack: () -> Unit
     val active = LocalPageActive.current && lifecycle.isAtLeast(Lifecycle.State.STARTED)
     var uri by remember(task.taskId) { mutableStateOf<Uri?>(null) }
     var checked by remember(task.taskId) { mutableStateOf(false) }
-    var cannotOpen by remember(task.taskId) { mutableStateOf(false) }
     LaunchedEffect(task.taskId, task.savedLocation) { uri = ownedDownloadUri(context, task); checked = true }
     val local = uri
     val kind = FilePreviewFormat.fromName(task.artifact?.fileName ?: task.displayName)
     val format = kind?.takeUnless { it.web }
-    // FILE-PREVIEW-05: handing the original to another App is a header action beside Share, not a footer button.
     FilePreviewPage(task.displayName, onBack = onBack, actions = {
         if (local != null) {
-            NeumorphIconButton(onClick = { cannotOpen = !handOffDownload(context, local, task, share = false) },
-                icon = Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = L10n.tr("用其他 App 打开"), compact = true,
-                enabled = active, modifier = Modifier.testTag("download-open-with"))
-            NeumorphIconButton(onClick = { cannotOpen = !handOffDownload(context, local, task, share = true) },
-                icon = Icons.Outlined.Share, contentDescription = L10n.tr("分享"), compact = true)
+            DownloadShareButton(task, Modifier.testTag("download-share"), enabled = active)
         }
     }) {
-        // Only a failed handoff speaks, and only until the next attempt.
-        if (cannotOpen) Text(L10n.tr("没有可打开此文件的 App"), Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
-            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Box(Modifier.fillMaxSize().testTag("download-local-reader"), contentAlignment = Alignment.Center) {
             when {
                 !checked -> CircularProgressIndicator()
@@ -529,7 +520,7 @@ internal fun DownloadedFileReaderPage(task: ArtifactDownload, onBack: () -> Unit
                 !active -> Unit
                 format != null -> NativeFileReader(NativeReaderSource.Download(local, task.artifact?.sha256), format, true, Modifier.fillMaxSize())
                 kind != null -> DownloadedWebPage(local, kind, task.artifact?.sha256, Modifier.fillMaxSize())
-                else -> Unit // Original remains available for explicit handoff.
+                else -> Unit // The original is available through Share.
             }
         }
     }
@@ -581,18 +572,45 @@ private fun DownloadedWebPage(uri: Uri, format: FilePreviewFormat, sha256: Strin
     }
 }
 
-private fun handOffDownload(context: Context, uri: Uri, task: ArtifactDownload, share: Boolean): Boolean = runCatching {
+@Composable
+internal fun DownloadShareButton(task: ArtifactDownload, modifier: Modifier = Modifier, enabled: Boolean = true) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    NeumorphIconButton(
+        icon = Icons.Outlined.Share,
+        contentDescription = L10n.tr("分享"),
+        modifier = modifier,
+        enabled = enabled,
+        compact = true,
+        onClick = {
+            scope.launch {
+                val uri = ownedDownloadUri(context, task)
+                if (uri == null) {
+                    Toast.makeText(context, L10n.tr("找不到下载的文件"), Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val chooser = Intent.createChooser(downloadShareIntent(uri, task), null).putExtra(
+                    Intent.EXTRA_EXCLUDE_COMPONENTS,
+                    arrayOf(android.content.ComponentName(context, MainActivity::class.java)),
+                )
+                try {
+                    context.startActivity(chooser)
+                } catch (_: android.content.ActivityNotFoundException) {
+                    Toast.makeText(context, L10n.tr("没有可处理此文件的 App"), Toast.LENGTH_SHORT).show()
+                }
+            }
+        },
+    )
+}
+
+internal fun downloadShareIntent(uri: Uri, task: ArtifactDownload): Intent {
     val mime = task.artifact?.mimeType?.takeIf { it != "application/octet-stream" }
         ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(task.displayName.substringAfterLast('.', "").lowercase())
         ?: "application/octet-stream"
-    val intent = Intent(if (share) Intent.ACTION_SEND else Intent.ACTION_VIEW).apply {
-        if (share) { type = mime; putExtra(Intent.EXTRA_STREAM, uri) } else setDataAndType(uri, mime)
+    return Intent(Intent.ACTION_SEND).apply {
+        type = mime
+        putExtra(Intent.EXTRA_STREAM, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         clipData = ClipData.newRawUri(task.displayName, uri)
     }
-    check(context.packageManager.queryIntentActivities(intent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
-        .any { it.activityInfo.packageName != context.packageName })
-    val chooser = Intent.createChooser(intent, null).putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
-        arrayOf(android.content.ComponentName(context, MainActivity::class.java)))
-    context.startActivity(chooser)
-}.isSuccess
+}

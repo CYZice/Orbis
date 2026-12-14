@@ -71,3 +71,8 @@ aqtinstall.log
 
 # Local design assets
 /docs/design/
+
+# Local toolchains
+/.android-sdk/
+/.scratch-android-sdk/
+/.scratch-go*/

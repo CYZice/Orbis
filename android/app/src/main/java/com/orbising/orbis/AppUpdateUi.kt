@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -60,13 +61,12 @@ internal object AppUpdateController {
         private set
     var promptVisible by mutableStateOf(false)
         private set
-    var manualNotice by mutableStateOf<AppUpdateManualNotice?>(null)
+    var checkNotice by mutableStateOf<AppUpdateCheckNotice?>(null)
         private set
     var phase by mutableStateOf<AppUpdateUiPhase>(AppUpdateUiPhase.Idle)
         private set
 
     private var configured = false
-    private var checkJob: Job? = null
     private var downloadJob: Job? = null
 
     fun configure(context: Context) {
@@ -127,12 +127,9 @@ internal object AppUpdateController {
     }
 
     private fun performCheck(appContext: Context, manual: Boolean) {
-        checkJob?.cancel()
         checking = true
-        if (manual) {
-            manualNotice = null
-        }
-        checkJob = scope.launch {
+        checkNotice = null
+        scope.launch {
             try {
                 val candidate = personalReleaseCandidate(appContext)
                 val now = System.currentTimeMillis()
@@ -141,28 +138,21 @@ internal object AppUpdateController {
 
                 availableUpdate = candidate
                 if (candidate != null) {
-                    manualNotice = null
-                    val shouldPrompt = manual || shouldShowProactiveUpdatePrompt(
+                    promptVisible = phase == AppUpdateUiPhase.Idle && (manual || shouldShowProactiveUpdatePrompt(
                         versionTag = candidate.versionTag,
                         snoozedVersion = prefs.getString(KEY_SNOOZED_VERSION, null),
                         snoozedUntilEpochMs = prefs.getLong(KEY_SNOOZED_UNTIL_MS, 0L),
                         nowEpochMs = now,
-                    )
-                    if (shouldPrompt && phase == AppUpdateUiPhase.Idle) {
-                        promptVisible = true
-                    }
+                    ))
                 } else {
                     promptVisible = false
-                    if (manual) {
-                        manualNotice = AppUpdateManualNotice.UpToDate
-                    }
+                    checkNotice = AppUpdateCheckNotice.UpToDate
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                if (manual) {
-                    manualNotice = AppUpdateManualNotice.CheckFailed
-                }
+            } catch (error: Exception) {
+                Log.w("OrbisAppUpdate", "Update check failed", error)
+                checkNotice = AppUpdateCheckNotice.CheckFailed
             } finally {
                 checking = false
             }
@@ -182,23 +172,28 @@ internal object AppUpdateController {
     fun triggerOneClickOrFallback(context: Context) {
         val appContext = context.applicationContext
         configure(appContext)
+        if (checking) return
         if (availableUpdate != null) {
             startUpdate(appContext)
             return
         }
+        checking = true
+        checkNotice = null
         scope.launch {
-            checking = true
             try {
                 val candidate = personalReleaseCandidate(appContext)
                 if (candidate != null) {
                     availableUpdate = candidate
                     startUpdate(appContext)
                 } else {
+                    checkNotice = AppUpdateCheckNotice.UpToDate
                     openFallbackDownloadPage(appContext, ORBIS_DOWNLOAD_PAGE_URL)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                Log.w("OrbisAppUpdate", "Update check failed", error)
+                checkNotice = AppUpdateCheckNotice.CheckFailed
                 openFallbackDownloadPage(appContext, ORBIS_DOWNLOAD_PAGE_URL)
             } finally {
                 checking = false

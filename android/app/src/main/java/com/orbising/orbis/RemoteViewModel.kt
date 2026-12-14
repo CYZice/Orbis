@@ -328,7 +328,6 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     // Every session, download and interaction command addresses exactly one paired computer; the
     // user selects which one with the Host switcher.
 
-    fun refreshSessions() = active()?.refreshSessions()
     fun refreshHome() = active()?.refreshHome()
 
     fun refreshDiagnostics(cursor: String? = null) = active()?.refreshDiagnostics(cursor)
@@ -462,7 +461,6 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun activateSession(sessionId: String) = active()?.activateSession(sessionId)
 
-    fun reviewPreviousLaunch() { active()?.reviewPreviousLaunch() }
 
     internal fun currentLaunchPresentation(): LaunchState? = active()?.state?.value?.launching
 

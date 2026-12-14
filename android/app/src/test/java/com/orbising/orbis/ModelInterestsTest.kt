@@ -37,10 +37,23 @@ class ModelInterestsTest {
 
     @Test fun `home retains decision facts and close target without unused domains`() {
         assertEquals(listOf("identity", "execution", "interactions", "capabilities"), domains(ModelInterests()))
+        assertEquals(listOf("identity", "capabilities"), IDLE_HOME_AGENT_MODEL_DOMAINS)
         assertEquals(listOf("identity", "backends", "catalog", "providers"), HOME_HOST_MODEL_DOMAINS)
         val chat = ModelInterests().replacing("r", "chat", CHAT_AGENT_MODEL_DOMAINS.toSet())
         assertTrue(domains(chat).containsAll(listOf("delivery", "model", "context", "permissions")))
         assertFalse(domains(chat).any { it in listOf("records", "resources", "artifacts", "workspaceRef") })
+    }
+
+    @Test fun `startup prefers selected and active routes before idle metadata`() {
+        val idle = RuntimeSummary("idle", "Idle", "/repo", "unknown", "idle-session")
+        val hinted = idle.copy(runtimeId = "hinted", sessionId = "hinted-session")
+        val selected = idle.copy(runtimeId = "selected", sessionId = "selected-session")
+        val waiting = idle.copy(runtimeId = "waiting", sessionId = "waiting-session", status = "waiting_local_interaction")
+        val state = RemoteState(selectedRuntimeId = "selected",
+            runtimes = listOf(idle, hinted, selected, waiting).associateBy { it.runtimeId })
+        val (active, quiet) = state.homeModelTargets(setOf("hinted"))
+        assertEquals(listOf("hinted", "selected", "waiting"), active.map { it.runtimeId })
+        assertEquals(listOf("idle"), quiet.map { it.runtimeId })
     }
 
     @Test fun `releasing one owner retains another and cannot affect a different runtime`() {

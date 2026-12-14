@@ -96,7 +96,7 @@ internal class DrawerCatalogWorker(
                         (matchesPath || row.title.contains(filter.query, ignoreCase = true))
                 }
                 sessions.takeIf { it.isNotEmpty() }?.let { directory.copy(sessions = it) }
-            }
+            }.sortedWith(drawerDirectoryOrder)
             directories.takeIf { it.isNotEmpty() }?.let { DrawerHostSection(host.hostId, host.hostname, it) }
         }
         val content = if (old != null && old.content.sections == sections) old.content else DrawerCatalogContent(sections)

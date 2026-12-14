@@ -22,8 +22,8 @@ import org.junit.Test
 
 class HomeLoadingInstrumentedTest {
     @get:Rule val compose = createComposeRule()
-    @Test fun lightHomeKeepsTheListDuringLoadingRefreshAndRetry() = exercise(false)
-    @Test fun darkHomeKeepsTheListDuringLoadingRefreshAndRetry() = exercise(true)
+    @Test fun lightHomePublishesDirectoryBeforeCardReads() = exercise(false)
+    @Test fun darkHomePublishesDirectoryBeforeCardReads() = exercise(true)
 
     private fun exercise(dark: Boolean) {
         var fixture = HomeLoadingFixture()
@@ -40,21 +40,16 @@ class HomeLoadingInstrumentedTest {
                         onOpenRuntime = { _, id -> opened += id }, onCloseRuntimes = { _, _, _, _ -> emptySet() }, onOpenDownloads = {}, onUnpairHost = {},
                         onOpenSession = { _, _ -> }, onOpenHistory = { _, _ -> }, onNewSession = { _, _ -> },
                         onSetArchived = { _, _, _ -> }, onSelectHost = {}, onAddHost = {}, onOpenStatus = {}, onRequestProviders = {},
-                        onRetryHome = {
-                            fixture.beginRead("b"); fixture.facts("b", revision = 2)
-                            state.value = fixture.state
-                        })
+                        onRetryHome = {})
                 }
             }
         }
         for (fontScale in listOf(1f, 1.5f)) {
-            // Nothing published yet: a failed read takes the empty list's place, with its full message.
+            // A connection failure before the first directory takes the empty list's place.
             compose.runOnIdle {
                 fixture = HomeLoadingFixture()
-                fixture.directory(fixture.runtime("a"))
-                val request = fixture.beginRead("a")
-                fixture.state = fixture.state.failHomeRead(request, "会话读取失败，请重试")
-                state.value = fixture.state; scale.value = fontScale
+                state.value = fixture.state.copy(connection = RelayConnection.OFFLINE, e2eReady = false)
+                scale.value = fontScale
             }
             val list = compose.onNodeWithTag("home-session-list")
             list.assertExists()
@@ -62,11 +57,11 @@ class HomeLoadingInstrumentedTest {
             val pillBounds = compose.onNodeWithTag("home-connection-status").fetchSemanticsNode().boundsInRoot
             // No status row between the computer row and the list.
             with(compose.density) { assertTrue(listBounds.top - pillBounds.bottom <= 8.dp.toPx()) }
-            compose.onNodeWithText("会话读取失败，请重试").assertIsDisplayed()
+            compose.onNodeWithText("电脑未连接，请重试").assertIsDisplayed()
             assertTrue(compose.onNodeWithTag("home-session-status").fetchSemanticsNode().boundsInRoot.top >= listBounds.top)
             compose.onNodeWithText("同步失败").assertDoesNotExist()
             compose.onNodeWithText("暂无在线会话").assertDoesNotExist()
-            compose.onNodeWithContentDescription("重新加载会话").assertIsDisplayed()
+            compose.onNodeWithContentDescription("重新连接").assertIsDisplayed()
                 .assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
             capture(dark, fontScale, "first-error")
 
@@ -83,44 +78,30 @@ class HomeLoadingInstrumentedTest {
                 fixture.facts("a"); fixture.facts("b", setOf("identity", "execution"))
                 state.value = fixture.state
             }
-            compose.onNodeWithTag("home-runtime-a").assertDoesNotExist()
-            compose.runOnIdle { fixture.facts("b", setOf("interactions")); state.value = fixture.state }
             compose.onNodeWithTag("home-runtime-a").assertIsDisplayed()
             compose.onNodeWithTag("home-runtime-b").assertIsDisplayed()
             compose.onNodeWithText("正在加载会话…").assertDoesNotExist()
             assertEquals(listBounds, list.fetchSemanticsNode().boundsInRoot)
             val cardBounds = compose.onNodeWithTag("home-runtime-a").fetchSemanticsNode().boundsInRoot
             with(compose.density) { assertTrue(cardBounds.top - listBounds.top <= 16.dp.toPx()) }
-            // SC53: after publication, only the raised dot reports sync; text and cards stay in place.
-            compose.runOnIdle { fixture.beginRead("a"); fixture.beginRead("b"); state.value = fixture.state }
-            compose.onNodeWithText("正在同步").assertDoesNotExist()
+            // Only the directory can put the home indicator back into sync.
+            compose.runOnIdle { state.value = fixture.state.copy(homeDirectoryReceived = false) }
             compose.onNodeWithTag("home-connection-indicator", useUnmergedTree = true).assert(
                 SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "正在同步"))
             compose.onNodeWithText("正在加载会话…").assertDoesNotExist()
             compose.onNodeWithTag("home-runtime-a").assertIsDisplayed()
             assertEquals(cardBounds, compose.onNodeWithTag("home-runtime-a").fetchSemanticsNode().boundsInRoot)
             capture(dark, fontScale, "updating")
-            // A directory refresh may clear readiness while the published identity remains valid.
-            compose.runOnIdle { state.value = fixture.state.copy(homeDirectoryReceived = false) }
             compose.onNodeWithTag("home-runtime-a").onChild().assertIsEnabled()
             compose.onNodeWithTag("home-runtime-a").performTouchInput { click() }
             compose.runOnIdle { assertEquals(1, opened.size); opened.clear(); state.value = fixture.state }
             compose.runOnIdle {
-                fixture.facts("a", revision = 2)
                 val request = fixture.state.agentStateReads.entries.first { it.value.runtimeId == "b" }.key
                 fixture.state = fixture.state.failHomeRead(request, "会话读取失败，请重试")
                 state.value = fixture.state
             }
-            compose.onNodeWithText("同步失败").assertIsDisplayed()
-            compose.onNodeWithText("会话读取失败，请重试").assertDoesNotExist()
-            compose.onNodeWithContentDescription("重新加载会话").assertIsDisplayed()
-                .assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
-            assertTrue(compose.onNodeWithContentDescription("重新加载会话").fetchSemanticsNode().boundsInRoot.bottom <= listBounds.top + 1f)
-            assertEquals(cardBounds, compose.onNodeWithTag("home-runtime-a").fetchSemanticsNode().boundsInRoot)
-            assertEquals(listBounds, list.fetchSemanticsNode().boundsInRoot)
-            capture(dark, fontScale, "error")
-            compose.onNodeWithContentDescription("重新加载会话").performClick()
-            compose.onNodeWithText("正在同步").assertDoesNotExist()
+            compose.onNodeWithTag("home-connection-indicator", useUnmergedTree = true).assert(
+                SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "中继"))
             compose.onNodeWithText("同步失败").assertDoesNotExist()
             compose.onNodeWithContentDescription("重新加载会话").assertDoesNotExist()
             assertEquals(listBounds, list.fetchSemanticsNode().boundsInRoot)
@@ -129,10 +110,10 @@ class HomeLoadingInstrumentedTest {
                 fixture.receive("""{"type":"runtime.online","runtime":{"runtimeId":"a","sessionId":"replacement","name":"Agent","cwd":"","status":"unknown"}}""")
                 state.value = fixture.state
             }
-            compose.onNodeWithText("完整会话 a").assertIsDisplayed()
-            compose.onNodeWithTag("home-runtime-a").onChild().assertIsNotEnabled()
+            compose.onNodeWithText("完整会话 a").assertDoesNotExist()
+            compose.onNodeWithTag("home-runtime-a").onChild().assertIsEnabled()
             compose.onNodeWithTag("home-runtime-a").performTouchInput { click() }
-            compose.runOnIdle { assertTrue(opened.isEmpty()) }
+            compose.runOnIdle { assertEquals(listOf("a"), opened); opened.clear() }
             compose.runOnIdle { fixture.beginRead("a"); fixture.facts("a", title = "替换完成"); state.value = fixture.state }
             compose.onNodeWithTag("home-runtime-a").onChild().assertIsEnabled()
             compose.onNodeWithText("替换完成").assertIsDisplayed()

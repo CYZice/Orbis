@@ -13,19 +13,14 @@ internal class HomeUiSnapshot(
 internal class HomeUiWorker {
     private val catalog = DrawerCatalogCache()
     private var previous: HomeUiSnapshot? = null
-    private var syncInput: HomePresentationRequest? = null
-    private var sync: HomeSyncStatus = HomeSyncStatus.Idle
+    private var previousInput: HomePresentationRequest? = null
     private var downloadInput: Map<String, ArtifactDownload>? = null
     private var active = 0
 
     fun resolve(source: RemoteState, hosts: List<HostSnapshot>, language: AppLanguage): HomeUiSnapshot {
-        val old = syncInput
-        if (old == null || old.language != language || old.state.hostId != source.hostId ||
-            old.state.connection != source.connection || old.state.e2eReady != source.e2eReady ||
-            old.state.homeDirectoryReceived != source.homeDirectoryReceived || old.state.agentModelEpoch != source.agentModelEpoch ||
-            old.state.runtimes !== source.runtimes || old.state.agentStateReads !== source.agentStateReads ||
-            old.state.agentStateSnapshots !== source.agentStateSnapshots) sync = source.homeSyncStatus
-        syncInput = HomePresentationRequest(source, language)
+        val old = previousInput
+        val sync = source.homeSyncStatus
+        previousInput = HomePresentationRequest(source, language)
         // Publish only the facts needed by the close dialog, never a conversation or an outbox.
         val closeImpacts = source.runtimes.keys.associateWith { id ->
             val previousState = old?.state
@@ -39,6 +34,7 @@ internal class HomeUiWorker {
         }
         val state = RemoteState(hostId = source.hostId, hostName = source.hostName,
             connection = source.connection, e2eReady = source.e2eReady, path = source.path,
+            homeDirectoryReceived = source.homeDirectoryReceived,
             runtimeCloseNegotiated = source.runtimeCloseNegotiated, homeCloseImpacts = closeImpacts, agentModelEpoch = source.agentModelEpoch,
             runtimes = source.runtimes, sessions = source.sessions, homeSnapshot = source.homeSnapshot?.map { card -> card.copy(error = source.sessionOperationErrors[card.runtime.runtimeId]) },
             sessionOperationErrors = source.sessionOperationErrors, sessionListError = source.sessionListError,

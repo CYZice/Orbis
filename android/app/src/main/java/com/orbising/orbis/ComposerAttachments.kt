@@ -54,7 +54,7 @@ internal fun ComposerAddMenu(
         if (granted) openCamera() else onError(L10n.tr("允许相机权限后才能拍照"))
     }
     val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_ATTACHMENTS_PER_MESSAGE), onPick)
-    val documents = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), onPick)
+    val documents = rememberLauncherForActivityResult(LocalDocumentsPicker(), onPick)
     Box(modifier) {
         NeumorphIconButton(onClick = { expanded = true }, icon = OrbisSymbols.Add,
             contentDescription = L10n.tr("添加附件或技能"))
@@ -66,7 +66,7 @@ internal fun ComposerAddMenu(
             })
             NeumorphMenuItem(text = { Text(L10n.tr("照片图库")) }, enabled = attachmentEnabled, onClick = {
                 expanded = false
-                try { photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                try { photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }
                 catch (_: ActivityNotFoundException) { onError(L10n.tr("无法打开照片图库")) }
             })
             NeumorphMenuItem(text = { Text(L10n.tr("浏览文件")) }, enabled = attachmentEnabled, onClick = {
