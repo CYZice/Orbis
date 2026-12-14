@@ -2071,6 +2071,8 @@ class RelayReducer(
             reduced.confirmSourceRead(input, commandId, response) else reduced
         val published = completed.markAuthoritative(input, runtimeId, event?.string("type"), commandId)
             .trackSessionReadDemands(input, changedTargets, setOfNotNull(commandId)).reconcileHistoryReads()
+        // A plaintext Relay receipt carries no Host directory to publish.
+        if (channel == null && envelope.string("type") == "device.ready") return published
         return if (publishHome) published.commitHomePresentation() else published
     }
 

@@ -1597,7 +1597,6 @@ internal object LocalizationCatalog {
         "没有发现未纳管的原生配置条目" to "No unmanaged native items found",
         "没有可发送的内容" to "Nothing to send",
         "没有可导入的内容" to "Nothing to import",
-        "没有可打开此文件的 App" to "No app can open this file",
         "没有可显示的 MCP 服务" to "No MCP servers to display",
         "没有可显示的 Skill" to "No Skills to display",
         "没有可用的模型列表，请手动填写模型名称" to "No models available. Enter a model name manually.",

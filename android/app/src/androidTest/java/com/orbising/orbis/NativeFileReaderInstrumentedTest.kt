@@ -111,6 +111,8 @@ class NativeFileReaderInstrumentedTest {
             compose.onNodeWithTag("download-card-done").performClick()
             compose.waitUntil(15_000) { compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithText(text).assertIsDisplayed()
+            compose.onNodeWithTag("download-share").assertIsDisplayed().assertHasClickAction()
+            compose.onNodeWithTag("download-open-with").assertDoesNotExist()
             compose.runOnIdle { assertEquals(0, transfers); assertFalse(hasWebView(compose.activity.window.decorView)) }
         } finally { resolver.delete(uri, null, null) }
     }
